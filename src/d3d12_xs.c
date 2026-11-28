@@ -97,6 +97,7 @@ struct com_object {
     struct com_object *parent;
     bool pageable;
     void (*destroy)(struct com_object *object);
+    atomic_uint fallback_hits[COM_SLOT_COUNT];
 };
 
 _Static_assert(offsetof(struct com_object, refs) == 0x600,
@@ -110,10 +111,162 @@ struct xbox_page_pool {
 struct xbox_device {
     struct com_object base;
     struct xbox_page_pool page_pool;
+    _Atomic uint32_t debug_flags;
 };
 
 _Static_assert(offsetof(struct com_object, methods) == 0, "COM vtable offset");
 _Static_assert(offsetof(struct xbox_device, base) == 0, "COM base offset");
+
+/* Discovery fallback: opt-in for unknown ABI. Returns integer zero only;
+ * no output parameters or floating/aggregate return values are synthesized. */
+static bool com_permissive(void)
+{
+    const char *v = getenv("LOADER_D3D12_PERMISSIVE");
+    if (!v) v = getenv("LOADER_D3D12_LIST_PERMISSIVE");
+    return v && strcmp(v, "1") == 0;
+}
+
+#define COM_STUB(n) \
+static uintptr_t PE_MS_ABI com_stub_##n(struct com_object *object) \
+{ \
+    unsigned count = atomic_fetch_add_explicit(&object->fallback_hits[n], 1, memory_order_relaxed) + 1; \
+    if (count <= 4 || (count && !(count & (count - 1)))) \
+        log_warn("D3D12 unsupported COM: interface=%s slot=%u offset=0x%x caller=%p object=%p hits=%u; skipped", \
+                 object->name, (unsigned)n, (unsigned)(n * SENTINEL_STRIDE), __builtin_return_address(0), (void *)object, count); \
+    return 0; \
+}
+COM_STUB(0) COM_STUB(1) COM_STUB(2) COM_STUB(3) COM_STUB(4) COM_STUB(5) COM_STUB(6) COM_STUB(7)
+COM_STUB(8) COM_STUB(9) COM_STUB(10) COM_STUB(11) COM_STUB(12) COM_STUB(13) COM_STUB(14) COM_STUB(15)
+COM_STUB(16) COM_STUB(17) COM_STUB(18) COM_STUB(19) COM_STUB(20) COM_STUB(21) COM_STUB(22) COM_STUB(23)
+COM_STUB(24) COM_STUB(25) COM_STUB(26) COM_STUB(27) COM_STUB(28) COM_STUB(29) COM_STUB(30) COM_STUB(31)
+COM_STUB(32) COM_STUB(33) COM_STUB(34) COM_STUB(35) COM_STUB(36) COM_STUB(37) COM_STUB(38) COM_STUB(39)
+COM_STUB(40) COM_STUB(41) COM_STUB(42) COM_STUB(43) COM_STUB(44) COM_STUB(45) COM_STUB(46) COM_STUB(47)
+COM_STUB(48) COM_STUB(49) COM_STUB(50) COM_STUB(51) COM_STUB(52) COM_STUB(53) COM_STUB(54) COM_STUB(55)
+COM_STUB(56) COM_STUB(57) COM_STUB(58) COM_STUB(59) COM_STUB(60) COM_STUB(61) COM_STUB(62) COM_STUB(63)
+COM_STUB(64) COM_STUB(65) COM_STUB(66) COM_STUB(67) COM_STUB(68) COM_STUB(69) COM_STUB(70) COM_STUB(71)
+COM_STUB(72) COM_STUB(73) COM_STUB(74) COM_STUB(75) COM_STUB(76) COM_STUB(77) COM_STUB(78) COM_STUB(79)
+COM_STUB(80) COM_STUB(81) COM_STUB(82) COM_STUB(83) COM_STUB(84) COM_STUB(85) COM_STUB(86) COM_STUB(87)
+COM_STUB(88) COM_STUB(89) COM_STUB(90) COM_STUB(91) COM_STUB(92) COM_STUB(93) COM_STUB(94) COM_STUB(95)
+COM_STUB(96) COM_STUB(97) COM_STUB(98) COM_STUB(99) COM_STUB(100) COM_STUB(101) COM_STUB(102) COM_STUB(103)
+COM_STUB(104) COM_STUB(105) COM_STUB(106) COM_STUB(107) COM_STUB(108) COM_STUB(109) COM_STUB(110) COM_STUB(111)
+COM_STUB(112) COM_STUB(113) COM_STUB(114) COM_STUB(115) COM_STUB(116) COM_STUB(117) COM_STUB(118) COM_STUB(119)
+COM_STUB(120) COM_STUB(121) COM_STUB(122) COM_STUB(123) COM_STUB(124) COM_STUB(125) COM_STUB(126) COM_STUB(127)
+COM_STUB(128) COM_STUB(129) COM_STUB(130) COM_STUB(131) COM_STUB(132) COM_STUB(133) COM_STUB(134) COM_STUB(135)
+COM_STUB(136) COM_STUB(137) COM_STUB(138) COM_STUB(139) COM_STUB(140) COM_STUB(141) COM_STUB(142) COM_STUB(143)
+COM_STUB(144) COM_STUB(145) COM_STUB(146) COM_STUB(147) COM_STUB(148) COM_STUB(149) COM_STUB(150) COM_STUB(151)
+COM_STUB(152) COM_STUB(153) COM_STUB(154) COM_STUB(155) COM_STUB(156) COM_STUB(157) COM_STUB(158) COM_STUB(159)
+COM_STUB(160) COM_STUB(161) COM_STUB(162) COM_STUB(163) COM_STUB(164) COM_STUB(165) COM_STUB(166) COM_STUB(167)
+COM_STUB(168) COM_STUB(169) COM_STUB(170) COM_STUB(171) COM_STUB(172) COM_STUB(173) COM_STUB(174) COM_STUB(175)
+COM_STUB(176) COM_STUB(177) COM_STUB(178) COM_STUB(179) COM_STUB(180) COM_STUB(181) COM_STUB(182) COM_STUB(183)
+COM_STUB(184) COM_STUB(185) COM_STUB(186) COM_STUB(187) COM_STUB(188) COM_STUB(189) COM_STUB(190) COM_STUB(191)
+COM_STUB(192) COM_STUB(193) COM_STUB(194) COM_STUB(195) COM_STUB(196) COM_STUB(197) COM_STUB(198) COM_STUB(199)
+COM_STUB(200) COM_STUB(201) COM_STUB(202) COM_STUB(203) COM_STUB(204) COM_STUB(205) COM_STUB(206) COM_STUB(207)
+COM_STUB(208) COM_STUB(209) COM_STUB(210) COM_STUB(211) COM_STUB(212) COM_STUB(213) COM_STUB(214) COM_STUB(215)
+COM_STUB(216) COM_STUB(217) COM_STUB(218) COM_STUB(219) COM_STUB(220) COM_STUB(221) COM_STUB(222) COM_STUB(223)
+COM_STUB(224) COM_STUB(225) COM_STUB(226) COM_STUB(227) COM_STUB(228) COM_STUB(229) COM_STUB(230) COM_STUB(231)
+COM_STUB(232) COM_STUB(233) COM_STUB(234) COM_STUB(235) COM_STUB(236) COM_STUB(237) COM_STUB(238) COM_STUB(239)
+COM_STUB(240) COM_STUB(241) COM_STUB(242) COM_STUB(243) COM_STUB(244) COM_STUB(245) COM_STUB(246) COM_STUB(247)
+COM_STUB(248) COM_STUB(249) COM_STUB(250) COM_STUB(251) COM_STUB(252) COM_STUB(253) COM_STUB(254) COM_STUB(255)
+COM_STUB(256) COM_STUB(257) COM_STUB(258) COM_STUB(259) COM_STUB(260) COM_STUB(261) COM_STUB(262) COM_STUB(263)
+COM_STUB(264) COM_STUB(265) COM_STUB(266) COM_STUB(267) COM_STUB(268) COM_STUB(269) COM_STUB(270) COM_STUB(271)
+COM_STUB(272) COM_STUB(273) COM_STUB(274) COM_STUB(275) COM_STUB(276) COM_STUB(277) COM_STUB(278) COM_STUB(279)
+COM_STUB(280) COM_STUB(281) COM_STUB(282) COM_STUB(283) COM_STUB(284) COM_STUB(285) COM_STUB(286) COM_STUB(287)
+COM_STUB(288) COM_STUB(289) COM_STUB(290) COM_STUB(291) COM_STUB(292) COM_STUB(293) COM_STUB(294) COM_STUB(295)
+COM_STUB(296) COM_STUB(297) COM_STUB(298) COM_STUB(299) COM_STUB(300) COM_STUB(301) COM_STUB(302) COM_STUB(303)
+COM_STUB(304) COM_STUB(305) COM_STUB(306) COM_STUB(307) COM_STUB(308) COM_STUB(309) COM_STUB(310) COM_STUB(311)
+COM_STUB(312) COM_STUB(313) COM_STUB(314) COM_STUB(315) COM_STUB(316) COM_STUB(317) COM_STUB(318) COM_STUB(319)
+COM_STUB(320) COM_STUB(321) COM_STUB(322) COM_STUB(323) COM_STUB(324) COM_STUB(325) COM_STUB(326) COM_STUB(327)
+COM_STUB(328) COM_STUB(329) COM_STUB(330) COM_STUB(331) COM_STUB(332) COM_STUB(333) COM_STUB(334) COM_STUB(335)
+COM_STUB(336) COM_STUB(337) COM_STUB(338) COM_STUB(339) COM_STUB(340) COM_STUB(341) COM_STUB(342) COM_STUB(343)
+COM_STUB(344) COM_STUB(345) COM_STUB(346) COM_STUB(347) COM_STUB(348) COM_STUB(349) COM_STUB(350) COM_STUB(351)
+COM_STUB(352) COM_STUB(353) COM_STUB(354) COM_STUB(355) COM_STUB(356) COM_STUB(357) COM_STUB(358) COM_STUB(359)
+COM_STUB(360) COM_STUB(361) COM_STUB(362) COM_STUB(363) COM_STUB(364) COM_STUB(365) COM_STUB(366) COM_STUB(367)
+COM_STUB(368) COM_STUB(369) COM_STUB(370) COM_STUB(371) COM_STUB(372) COM_STUB(373) COM_STUB(374) COM_STUB(375)
+COM_STUB(376) COM_STUB(377) COM_STUB(378) COM_STUB(379) COM_STUB(380) COM_STUB(381) COM_STUB(382) COM_STUB(383)
+COM_STUB(384) COM_STUB(385) COM_STUB(386) COM_STUB(387) COM_STUB(388) COM_STUB(389) COM_STUB(390) COM_STUB(391)
+COM_STUB(392) COM_STUB(393) COM_STUB(394) COM_STUB(395) COM_STUB(396) COM_STUB(397) COM_STUB(398) COM_STUB(399)
+COM_STUB(400) COM_STUB(401) COM_STUB(402) COM_STUB(403) COM_STUB(404) COM_STUB(405) COM_STUB(406) COM_STUB(407)
+COM_STUB(408) COM_STUB(409) COM_STUB(410) COM_STUB(411) COM_STUB(412) COM_STUB(413) COM_STUB(414) COM_STUB(415)
+COM_STUB(416) COM_STUB(417) COM_STUB(418) COM_STUB(419) COM_STUB(420) COM_STUB(421) COM_STUB(422) COM_STUB(423)
+COM_STUB(424) COM_STUB(425) COM_STUB(426) COM_STUB(427) COM_STUB(428) COM_STUB(429) COM_STUB(430) COM_STUB(431)
+COM_STUB(432) COM_STUB(433) COM_STUB(434) COM_STUB(435) COM_STUB(436) COM_STUB(437) COM_STUB(438) COM_STUB(439)
+COM_STUB(440) COM_STUB(441) COM_STUB(442) COM_STUB(443) COM_STUB(444) COM_STUB(445) COM_STUB(446) COM_STUB(447)
+COM_STUB(448) COM_STUB(449) COM_STUB(450) COM_STUB(451) COM_STUB(452) COM_STUB(453) COM_STUB(454) COM_STUB(455)
+COM_STUB(456) COM_STUB(457) COM_STUB(458) COM_STUB(459) COM_STUB(460) COM_STUB(461) COM_STUB(462) COM_STUB(463)
+COM_STUB(464) COM_STUB(465) COM_STUB(466) COM_STUB(467) COM_STUB(468) COM_STUB(469) COM_STUB(470) COM_STUB(471)
+COM_STUB(472) COM_STUB(473) COM_STUB(474) COM_STUB(475) COM_STUB(476) COM_STUB(477) COM_STUB(478) COM_STUB(479)
+COM_STUB(480) COM_STUB(481) COM_STUB(482) COM_STUB(483) COM_STUB(484) COM_STUB(485) COM_STUB(486) COM_STUB(487)
+COM_STUB(488) COM_STUB(489) COM_STUB(490) COM_STUB(491) COM_STUB(492) COM_STUB(493) COM_STUB(494) COM_STUB(495)
+COM_STUB(496) COM_STUB(497) COM_STUB(498) COM_STUB(499) COM_STUB(500) COM_STUB(501) COM_STUB(502) COM_STUB(503)
+COM_STUB(504) COM_STUB(505) COM_STUB(506) COM_STUB(507) COM_STUB(508) COM_STUB(509) COM_STUB(510) COM_STUB(511)
+#undef COM_STUB
+static const uintptr_t com_stubs[COM_SLOT_COUNT] = {
+    (uintptr_t)com_stub_0, (uintptr_t)com_stub_1, (uintptr_t)com_stub_2, (uintptr_t)com_stub_3, (uintptr_t)com_stub_4, (uintptr_t)com_stub_5, (uintptr_t)com_stub_6, (uintptr_t)com_stub_7,
+    (uintptr_t)com_stub_8, (uintptr_t)com_stub_9, (uintptr_t)com_stub_10, (uintptr_t)com_stub_11, (uintptr_t)com_stub_12, (uintptr_t)com_stub_13, (uintptr_t)com_stub_14, (uintptr_t)com_stub_15,
+    (uintptr_t)com_stub_16, (uintptr_t)com_stub_17, (uintptr_t)com_stub_18, (uintptr_t)com_stub_19, (uintptr_t)com_stub_20, (uintptr_t)com_stub_21, (uintptr_t)com_stub_22, (uintptr_t)com_stub_23,
+    (uintptr_t)com_stub_24, (uintptr_t)com_stub_25, (uintptr_t)com_stub_26, (uintptr_t)com_stub_27, (uintptr_t)com_stub_28, (uintptr_t)com_stub_29, (uintptr_t)com_stub_30, (uintptr_t)com_stub_31,
+    (uintptr_t)com_stub_32, (uintptr_t)com_stub_33, (uintptr_t)com_stub_34, (uintptr_t)com_stub_35, (uintptr_t)com_stub_36, (uintptr_t)com_stub_37, (uintptr_t)com_stub_38, (uintptr_t)com_stub_39,
+    (uintptr_t)com_stub_40, (uintptr_t)com_stub_41, (uintptr_t)com_stub_42, (uintptr_t)com_stub_43, (uintptr_t)com_stub_44, (uintptr_t)com_stub_45, (uintptr_t)com_stub_46, (uintptr_t)com_stub_47,
+    (uintptr_t)com_stub_48, (uintptr_t)com_stub_49, (uintptr_t)com_stub_50, (uintptr_t)com_stub_51, (uintptr_t)com_stub_52, (uintptr_t)com_stub_53, (uintptr_t)com_stub_54, (uintptr_t)com_stub_55,
+    (uintptr_t)com_stub_56, (uintptr_t)com_stub_57, (uintptr_t)com_stub_58, (uintptr_t)com_stub_59, (uintptr_t)com_stub_60, (uintptr_t)com_stub_61, (uintptr_t)com_stub_62, (uintptr_t)com_stub_63,
+    (uintptr_t)com_stub_64, (uintptr_t)com_stub_65, (uintptr_t)com_stub_66, (uintptr_t)com_stub_67, (uintptr_t)com_stub_68, (uintptr_t)com_stub_69, (uintptr_t)com_stub_70, (uintptr_t)com_stub_71,
+    (uintptr_t)com_stub_72, (uintptr_t)com_stub_73, (uintptr_t)com_stub_74, (uintptr_t)com_stub_75, (uintptr_t)com_stub_76, (uintptr_t)com_stub_77, (uintptr_t)com_stub_78, (uintptr_t)com_stub_79,
+    (uintptr_t)com_stub_80, (uintptr_t)com_stub_81, (uintptr_t)com_stub_82, (uintptr_t)com_stub_83, (uintptr_t)com_stub_84, (uintptr_t)com_stub_85, (uintptr_t)com_stub_86, (uintptr_t)com_stub_87,
+    (uintptr_t)com_stub_88, (uintptr_t)com_stub_89, (uintptr_t)com_stub_90, (uintptr_t)com_stub_91, (uintptr_t)com_stub_92, (uintptr_t)com_stub_93, (uintptr_t)com_stub_94, (uintptr_t)com_stub_95,
+    (uintptr_t)com_stub_96, (uintptr_t)com_stub_97, (uintptr_t)com_stub_98, (uintptr_t)com_stub_99, (uintptr_t)com_stub_100, (uintptr_t)com_stub_101, (uintptr_t)com_stub_102, (uintptr_t)com_stub_103,
+    (uintptr_t)com_stub_104, (uintptr_t)com_stub_105, (uintptr_t)com_stub_106, (uintptr_t)com_stub_107, (uintptr_t)com_stub_108, (uintptr_t)com_stub_109, (uintptr_t)com_stub_110, (uintptr_t)com_stub_111,
+    (uintptr_t)com_stub_112, (uintptr_t)com_stub_113, (uintptr_t)com_stub_114, (uintptr_t)com_stub_115, (uintptr_t)com_stub_116, (uintptr_t)com_stub_117, (uintptr_t)com_stub_118, (uintptr_t)com_stub_119,
+    (uintptr_t)com_stub_120, (uintptr_t)com_stub_121, (uintptr_t)com_stub_122, (uintptr_t)com_stub_123, (uintptr_t)com_stub_124, (uintptr_t)com_stub_125, (uintptr_t)com_stub_126, (uintptr_t)com_stub_127,
+    (uintptr_t)com_stub_128, (uintptr_t)com_stub_129, (uintptr_t)com_stub_130, (uintptr_t)com_stub_131, (uintptr_t)com_stub_132, (uintptr_t)com_stub_133, (uintptr_t)com_stub_134, (uintptr_t)com_stub_135,
+    (uintptr_t)com_stub_136, (uintptr_t)com_stub_137, (uintptr_t)com_stub_138, (uintptr_t)com_stub_139, (uintptr_t)com_stub_140, (uintptr_t)com_stub_141, (uintptr_t)com_stub_142, (uintptr_t)com_stub_143,
+    (uintptr_t)com_stub_144, (uintptr_t)com_stub_145, (uintptr_t)com_stub_146, (uintptr_t)com_stub_147, (uintptr_t)com_stub_148, (uintptr_t)com_stub_149, (uintptr_t)com_stub_150, (uintptr_t)com_stub_151,
+    (uintptr_t)com_stub_152, (uintptr_t)com_stub_153, (uintptr_t)com_stub_154, (uintptr_t)com_stub_155, (uintptr_t)com_stub_156, (uintptr_t)com_stub_157, (uintptr_t)com_stub_158, (uintptr_t)com_stub_159,
+    (uintptr_t)com_stub_160, (uintptr_t)com_stub_161, (uintptr_t)com_stub_162, (uintptr_t)com_stub_163, (uintptr_t)com_stub_164, (uintptr_t)com_stub_165, (uintptr_t)com_stub_166, (uintptr_t)com_stub_167,
+    (uintptr_t)com_stub_168, (uintptr_t)com_stub_169, (uintptr_t)com_stub_170, (uintptr_t)com_stub_171, (uintptr_t)com_stub_172, (uintptr_t)com_stub_173, (uintptr_t)com_stub_174, (uintptr_t)com_stub_175,
+    (uintptr_t)com_stub_176, (uintptr_t)com_stub_177, (uintptr_t)com_stub_178, (uintptr_t)com_stub_179, (uintptr_t)com_stub_180, (uintptr_t)com_stub_181, (uintptr_t)com_stub_182, (uintptr_t)com_stub_183,
+    (uintptr_t)com_stub_184, (uintptr_t)com_stub_185, (uintptr_t)com_stub_186, (uintptr_t)com_stub_187, (uintptr_t)com_stub_188, (uintptr_t)com_stub_189, (uintptr_t)com_stub_190, (uintptr_t)com_stub_191,
+    (uintptr_t)com_stub_192, (uintptr_t)com_stub_193, (uintptr_t)com_stub_194, (uintptr_t)com_stub_195, (uintptr_t)com_stub_196, (uintptr_t)com_stub_197, (uintptr_t)com_stub_198, (uintptr_t)com_stub_199,
+    (uintptr_t)com_stub_200, (uintptr_t)com_stub_201, (uintptr_t)com_stub_202, (uintptr_t)com_stub_203, (uintptr_t)com_stub_204, (uintptr_t)com_stub_205, (uintptr_t)com_stub_206, (uintptr_t)com_stub_207,
+    (uintptr_t)com_stub_208, (uintptr_t)com_stub_209, (uintptr_t)com_stub_210, (uintptr_t)com_stub_211, (uintptr_t)com_stub_212, (uintptr_t)com_stub_213, (uintptr_t)com_stub_214, (uintptr_t)com_stub_215,
+    (uintptr_t)com_stub_216, (uintptr_t)com_stub_217, (uintptr_t)com_stub_218, (uintptr_t)com_stub_219, (uintptr_t)com_stub_220, (uintptr_t)com_stub_221, (uintptr_t)com_stub_222, (uintptr_t)com_stub_223,
+    (uintptr_t)com_stub_224, (uintptr_t)com_stub_225, (uintptr_t)com_stub_226, (uintptr_t)com_stub_227, (uintptr_t)com_stub_228, (uintptr_t)com_stub_229, (uintptr_t)com_stub_230, (uintptr_t)com_stub_231,
+    (uintptr_t)com_stub_232, (uintptr_t)com_stub_233, (uintptr_t)com_stub_234, (uintptr_t)com_stub_235, (uintptr_t)com_stub_236, (uintptr_t)com_stub_237, (uintptr_t)com_stub_238, (uintptr_t)com_stub_239,
+    (uintptr_t)com_stub_240, (uintptr_t)com_stub_241, (uintptr_t)com_stub_242, (uintptr_t)com_stub_243, (uintptr_t)com_stub_244, (uintptr_t)com_stub_245, (uintptr_t)com_stub_246, (uintptr_t)com_stub_247,
+    (uintptr_t)com_stub_248, (uintptr_t)com_stub_249, (uintptr_t)com_stub_250, (uintptr_t)com_stub_251, (uintptr_t)com_stub_252, (uintptr_t)com_stub_253, (uintptr_t)com_stub_254, (uintptr_t)com_stub_255,
+    (uintptr_t)com_stub_256, (uintptr_t)com_stub_257, (uintptr_t)com_stub_258, (uintptr_t)com_stub_259, (uintptr_t)com_stub_260, (uintptr_t)com_stub_261, (uintptr_t)com_stub_262, (uintptr_t)com_stub_263,
+    (uintptr_t)com_stub_264, (uintptr_t)com_stub_265, (uintptr_t)com_stub_266, (uintptr_t)com_stub_267, (uintptr_t)com_stub_268, (uintptr_t)com_stub_269, (uintptr_t)com_stub_270, (uintptr_t)com_stub_271,
+    (uintptr_t)com_stub_272, (uintptr_t)com_stub_273, (uintptr_t)com_stub_274, (uintptr_t)com_stub_275, (uintptr_t)com_stub_276, (uintptr_t)com_stub_277, (uintptr_t)com_stub_278, (uintptr_t)com_stub_279,
+    (uintptr_t)com_stub_280, (uintptr_t)com_stub_281, (uintptr_t)com_stub_282, (uintptr_t)com_stub_283, (uintptr_t)com_stub_284, (uintptr_t)com_stub_285, (uintptr_t)com_stub_286, (uintptr_t)com_stub_287,
+    (uintptr_t)com_stub_288, (uintptr_t)com_stub_289, (uintptr_t)com_stub_290, (uintptr_t)com_stub_291, (uintptr_t)com_stub_292, (uintptr_t)com_stub_293, (uintptr_t)com_stub_294, (uintptr_t)com_stub_295,
+    (uintptr_t)com_stub_296, (uintptr_t)com_stub_297, (uintptr_t)com_stub_298, (uintptr_t)com_stub_299, (uintptr_t)com_stub_300, (uintptr_t)com_stub_301, (uintptr_t)com_stub_302, (uintptr_t)com_stub_303,
+    (uintptr_t)com_stub_304, (uintptr_t)com_stub_305, (uintptr_t)com_stub_306, (uintptr_t)com_stub_307, (uintptr_t)com_stub_308, (uintptr_t)com_stub_309, (uintptr_t)com_stub_310, (uintptr_t)com_stub_311,
+    (uintptr_t)com_stub_312, (uintptr_t)com_stub_313, (uintptr_t)com_stub_314, (uintptr_t)com_stub_315, (uintptr_t)com_stub_316, (uintptr_t)com_stub_317, (uintptr_t)com_stub_318, (uintptr_t)com_stub_319,
+    (uintptr_t)com_stub_320, (uintptr_t)com_stub_321, (uintptr_t)com_stub_322, (uintptr_t)com_stub_323, (uintptr_t)com_stub_324, (uintptr_t)com_stub_325, (uintptr_t)com_stub_326, (uintptr_t)com_stub_327,
+    (uintptr_t)com_stub_328, (uintptr_t)com_stub_329, (uintptr_t)com_stub_330, (uintptr_t)com_stub_331, (uintptr_t)com_stub_332, (uintptr_t)com_stub_333, (uintptr_t)com_stub_334, (uintptr_t)com_stub_335,
+    (uintptr_t)com_stub_336, (uintptr_t)com_stub_337, (uintptr_t)com_stub_338, (uintptr_t)com_stub_339, (uintptr_t)com_stub_340, (uintptr_t)com_stub_341, (uintptr_t)com_stub_342, (uintptr_t)com_stub_343,
+    (uintptr_t)com_stub_344, (uintptr_t)com_stub_345, (uintptr_t)com_stub_346, (uintptr_t)com_stub_347, (uintptr_t)com_stub_348, (uintptr_t)com_stub_349, (uintptr_t)com_stub_350, (uintptr_t)com_stub_351,
+    (uintptr_t)com_stub_352, (uintptr_t)com_stub_353, (uintptr_t)com_stub_354, (uintptr_t)com_stub_355, (uintptr_t)com_stub_356, (uintptr_t)com_stub_357, (uintptr_t)com_stub_358, (uintptr_t)com_stub_359,
+    (uintptr_t)com_stub_360, (uintptr_t)com_stub_361, (uintptr_t)com_stub_362, (uintptr_t)com_stub_363, (uintptr_t)com_stub_364, (uintptr_t)com_stub_365, (uintptr_t)com_stub_366, (uintptr_t)com_stub_367,
+    (uintptr_t)com_stub_368, (uintptr_t)com_stub_369, (uintptr_t)com_stub_370, (uintptr_t)com_stub_371, (uintptr_t)com_stub_372, (uintptr_t)com_stub_373, (uintptr_t)com_stub_374, (uintptr_t)com_stub_375,
+    (uintptr_t)com_stub_376, (uintptr_t)com_stub_377, (uintptr_t)com_stub_378, (uintptr_t)com_stub_379, (uintptr_t)com_stub_380, (uintptr_t)com_stub_381, (uintptr_t)com_stub_382, (uintptr_t)com_stub_383,
+    (uintptr_t)com_stub_384, (uintptr_t)com_stub_385, (uintptr_t)com_stub_386, (uintptr_t)com_stub_387, (uintptr_t)com_stub_388, (uintptr_t)com_stub_389, (uintptr_t)com_stub_390, (uintptr_t)com_stub_391,
+    (uintptr_t)com_stub_392, (uintptr_t)com_stub_393, (uintptr_t)com_stub_394, (uintptr_t)com_stub_395, (uintptr_t)com_stub_396, (uintptr_t)com_stub_397, (uintptr_t)com_stub_398, (uintptr_t)com_stub_399,
+    (uintptr_t)com_stub_400, (uintptr_t)com_stub_401, (uintptr_t)com_stub_402, (uintptr_t)com_stub_403, (uintptr_t)com_stub_404, (uintptr_t)com_stub_405, (uintptr_t)com_stub_406, (uintptr_t)com_stub_407,
+    (uintptr_t)com_stub_408, (uintptr_t)com_stub_409, (uintptr_t)com_stub_410, (uintptr_t)com_stub_411, (uintptr_t)com_stub_412, (uintptr_t)com_stub_413, (uintptr_t)com_stub_414, (uintptr_t)com_stub_415,
+    (uintptr_t)com_stub_416, (uintptr_t)com_stub_417, (uintptr_t)com_stub_418, (uintptr_t)com_stub_419, (uintptr_t)com_stub_420, (uintptr_t)com_stub_421, (uintptr_t)com_stub_422, (uintptr_t)com_stub_423,
+    (uintptr_t)com_stub_424, (uintptr_t)com_stub_425, (uintptr_t)com_stub_426, (uintptr_t)com_stub_427, (uintptr_t)com_stub_428, (uintptr_t)com_stub_429, (uintptr_t)com_stub_430, (uintptr_t)com_stub_431,
+    (uintptr_t)com_stub_432, (uintptr_t)com_stub_433, (uintptr_t)com_stub_434, (uintptr_t)com_stub_435, (uintptr_t)com_stub_436, (uintptr_t)com_stub_437, (uintptr_t)com_stub_438, (uintptr_t)com_stub_439,
+    (uintptr_t)com_stub_440, (uintptr_t)com_stub_441, (uintptr_t)com_stub_442, (uintptr_t)com_stub_443, (uintptr_t)com_stub_444, (uintptr_t)com_stub_445, (uintptr_t)com_stub_446, (uintptr_t)com_stub_447,
+    (uintptr_t)com_stub_448, (uintptr_t)com_stub_449, (uintptr_t)com_stub_450, (uintptr_t)com_stub_451, (uintptr_t)com_stub_452, (uintptr_t)com_stub_453, (uintptr_t)com_stub_454, (uintptr_t)com_stub_455,
+    (uintptr_t)com_stub_456, (uintptr_t)com_stub_457, (uintptr_t)com_stub_458, (uintptr_t)com_stub_459, (uintptr_t)com_stub_460, (uintptr_t)com_stub_461, (uintptr_t)com_stub_462, (uintptr_t)com_stub_463,
+    (uintptr_t)com_stub_464, (uintptr_t)com_stub_465, (uintptr_t)com_stub_466, (uintptr_t)com_stub_467, (uintptr_t)com_stub_468, (uintptr_t)com_stub_469, (uintptr_t)com_stub_470, (uintptr_t)com_stub_471,
+    (uintptr_t)com_stub_472, (uintptr_t)com_stub_473, (uintptr_t)com_stub_474, (uintptr_t)com_stub_475, (uintptr_t)com_stub_476, (uintptr_t)com_stub_477, (uintptr_t)com_stub_478, (uintptr_t)com_stub_479,
+    (uintptr_t)com_stub_480, (uintptr_t)com_stub_481, (uintptr_t)com_stub_482, (uintptr_t)com_stub_483, (uintptr_t)com_stub_484, (uintptr_t)com_stub_485, (uintptr_t)com_stub_486, (uintptr_t)com_stub_487,
+    (uintptr_t)com_stub_488, (uintptr_t)com_stub_489, (uintptr_t)com_stub_490, (uintptr_t)com_stub_491, (uintptr_t)com_stub_492, (uintptr_t)com_stub_493, (uintptr_t)com_stub_494, (uintptr_t)com_stub_495,
+    (uintptr_t)com_stub_496, (uintptr_t)com_stub_497, (uintptr_t)com_stub_498, (uintptr_t)com_stub_499, (uintptr_t)com_stub_500, (uintptr_t)com_stub_501, (uintptr_t)com_stub_502, (uintptr_t)com_stub_503,
+    (uintptr_t)com_stub_504, (uintptr_t)com_stub_505, (uintptr_t)com_stub_506, (uintptr_t)com_stub_507, (uintptr_t)com_stub_508, (uintptr_t)com_stub_509, (uintptr_t)com_stub_510, (uintptr_t)com_stub_511,
+};
+
 
 static uint32_t PE_MS_ABI com_add_ref(struct com_object *object)
 {
@@ -231,8 +384,12 @@ static struct com_object *com_create(size_t size, const char *name,
     object->parent = parent;
     object->pageable = pageable;
 
-    for (size_t i = 0; i < COM_SLOT_COUNT; ++i)
-        object->methods[i] = (uintptr_t)object->sentinels + i * SENTINEL_STRIDE;
+    bool permissive = com_permissive();
+    for (size_t i = 0; i < COM_SLOT_COUNT; ++i) {
+        atomic_init(&object->fallback_hits[i], 0);
+        object->methods[i] = permissive ? com_stubs[i] :
+            (uintptr_t)object->sentinels + i * SENTINEL_STRIDE;
+    }
 
     COM_METHOD(object, 0, com_query);
     COM_METHOD(object, 1, com_add_ref);
@@ -340,9 +497,15 @@ struct xbox_fence {
     uint32_t flags;
 };
 
+struct xbox_upload_block {
+    struct xbox_upload_block *next;
+    void *memory;
+};
+
 struct xbox_command_allocator {
     struct com_object base;
     uint32_t type;
+    struct xbox_upload_block *uploads;
 };
 
 _Static_assert(offsetof(struct xbox_command_queue, base) == 0, "COM base offset");
@@ -764,8 +927,24 @@ static int32_t PE_MS_ABI device_create_query_heap(struct xbox_device *device, co
     return S_OK;
 }
 
+static void allocator_free_uploads(struct xbox_command_allocator *allocator)
+{
+    while (allocator->uploads) {
+        struct xbox_upload_block *block = allocator->uploads;
+        allocator->uploads = block->next;
+        free(block->memory);
+        free(block);
+    }
+}
+
+static void allocator_destroy(struct com_object *object)
+{
+    allocator_free_uploads((struct xbox_command_allocator *)object);
+}
+
 static int32_t PE_MS_ABI allocator_reset(struct xbox_command_allocator *allocator)
 {
+    allocator_free_uploads(allocator);
     log_dbg("D3D12CommandAllocator::Reset: object=%p", (void *)allocator);
     return S_OK;
 }
@@ -809,6 +988,7 @@ static int32_t PE_MS_ABI device_create_command_allocator(
         return E_OUTOFMEMORY;
 
     allocator->type = type;
+    allocator->base.destroy = allocator_destroy;
     COM_METHOD(&allocator->base, 8, allocator_reset);
     COM_METHOD(&allocator->base, 9, allocator_set_allocation_callback_x);
     *out = allocator;
@@ -842,6 +1022,75 @@ struct deferred_gpu_write {
     uint32_t width;
     bool is_wait;
     uint32_t comparison;
+    uint64_t mask;
+    uint64_t size, source;
+    uint8_t pattern[16];
+    unsigned bulk_kind; /* 1 copy, 2 fill */
+};
+
+struct d3d12_rect {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+};
+
+/* Standard D3D12 argument layouts for the mapped console slots below. */
+struct discovery_viewport {
+    float x, y, width, height, min_depth, max_depth;
+};
+
+struct discovery_buffer_view {
+    uint64_t address;
+    uint32_t size;
+    uint32_t stride_or_format;
+};
+
+_Static_assert(sizeof(struct discovery_viewport) == 24, "Viewport ABI");
+_Static_assert(sizeof(struct d3d12_rect) == 16, "Rect ABI");
+_Static_assert(sizeof(struct discovery_buffer_view) == 16, "Buffer view ABI");
+
+#define DISCOVERY_ROOT_SLOTS 64u
+#define DISCOVERY_VIEWPORTS 16u
+#define DISCOVERY_VERTEX_SLOTS 32u
+#define DISCOVERY_RENDER_TARGETS 8u
+
+enum discovery_root_kind {
+    DISCOVERY_ROOT_NONE, DISCOVERY_ROOT_TABLE, DISCOVERY_ROOT_CONSTANTS,
+    DISCOVERY_ROOT_CBV, DISCOVERY_ROOT_SRV, DISCOVERY_ROOT_UAV
+};
+
+struct discovery_root_binding {
+    enum discovery_root_kind kind;
+    uint64_t address;
+    uint64_t constant_mask;
+    uint32_t constants[64];
+};
+
+/* Current recording state, not a replayable command stream. No GPU effects. */
+struct discovery_graphics_state {
+    struct discovery_root_binding graphics[DISCOVERY_ROOT_SLOTS];
+    struct discovery_root_binding compute[DISCOVERY_ROOT_SLOTS];
+    struct xbox_root_signature *compute_root_signature;
+    struct discovery_viewport viewports[DISCOVERY_VIEWPORTS];
+    struct d3d12_rect scissors[DISCOVERY_VIEWPORTS];
+    uint32_t viewport_count, scissor_count;
+    float blend_factor[4];
+    uint32_t stencil_ref;
+    float min_depth_bounds, max_depth_bounds;
+    float depth_bias, depth_bias_clamp, slope_scaled_depth_bias;
+    struct discovery_buffer_view index_buffer;
+    struct discovery_buffer_view vertex_buffers[DISCOVERY_VERTEX_SLOTS];
+    bool has_index_buffer;
+    uintptr_t render_targets[DISCOVERY_RENDER_TARGETS];
+    uintptr_t depth_target;
+    uint32_t render_target_count;
+    uint64_t draw_count, dispatch_count, indirect_count;
+    uint64_t mesh_dispatch_count;
+    struct xbox_resource *shading_rate_image;
+    struct xbox_resource *predicate_buffer;
+    uint64_t predicate_offset;
+    uint32_t predicate_operation;
 };
 
 struct xbox_command_list {
@@ -866,7 +1115,20 @@ struct xbox_command_list {
     uint32_t shading_rate_combiners[2];
 
     struct xbox_root_signature *graphics_root_signature;
+    struct discovery_graphics_state graphics;
+
+    bool slot_75_enabled;
+
+    uint64_t compute_unit_mask;
 };
+
+static void command_list_reset_discovery_state(struct xbox_command_list *list)
+{
+    memset(&list->graphics, 0, sizeof(list->graphics));
+    list->graphics.max_depth_bounds = 1.0f;
+    for (unsigned i = 0; i < 4; ++i)
+        list->graphics.blend_factor[i] = 1.0f;
+}
 
 static void command_list_destroy(struct com_object *object)
 {
@@ -919,6 +1181,9 @@ static int32_t PE_MS_ABI command_list_reset_x(
     list->shading_rate_combiners[0] = 0;
     list->shading_rate_combiners[1] = 0;
     list->graphics_root_signature = NULL;
+    command_list_reset_discovery_state(list);
+    list->slot_75_enabled = false;
+    list->compute_unit_mask = 0;
 
     log_info(
         "D3D12CommandList::ResetX: "
@@ -1052,6 +1317,7 @@ static void PE_MS_ABI command_list_wait64_x(
             .width = 8,
             .is_wait = true,
             .comparison = comparison,
+            .mask = UINT64_MAX,
         });
 }
 
@@ -1092,12 +1358,6 @@ static void PE_MS_ABI command_list_barrier(
     }
 }
 
-struct d3d12_rect {
-    int32_t left;
-    int32_t top;
-    int32_t right;
-    int32_t bottom;
-};
 
 static void PE_MS_ABI command_list_clear_render_target_view(
     struct xbox_command_list *list,
@@ -1160,16 +1420,18 @@ static bool execute_gpu_wait(
         return false;
     }
 
+    value &= op->mask;
+    uint64_t reference = op->value & op->mask;
     bool satisfied;
 
     switch (op->comparison) {
     case 1: satisfied = false; break;
-    case 2: satisfied = value < op->value; break;
-    case 3: satisfied = value == op->value; break;
-    case 4: satisfied = value <= op->value; break;
-    case 5: satisfied = value > op->value; break;
-    case 6: satisfied = value != op->value; break;
-    case 7: satisfied = value >= op->value; break;
+    case 2: satisfied = value < reference; break;
+    case 3: satisfied = value == reference; break;
+    case 4: satisfied = value <= reference; break;
+    case 5: satisfied = value > reference; break;
+    case 6: satisfied = value != reference; break;
+    case 7: satisfied = value >= reference; break;
     case 8: satisfied = true; break;
     default:
         log_warn("GPU wait: unknown comparison=%u",
@@ -1190,9 +1452,36 @@ static bool execute_gpu_wait(
     return satisfied;
 }
 
+static bool execute_gpu_bulk(const struct deferred_gpu_write *op)
+{
+    unsigned char buf[4096];
+    if (!op->size || op->size > UINT64_MAX - op->address ||
+        (op->bulk_kind == 1 && op->size > UINT64_MAX - op->source))
+        return false;
+    bool backward = op->bulk_kind == 1 && op->address > op->source &&
+                    op->address - op->source < op->size;
+    if (op->bulk_kind == 2)
+        for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = op->pattern[i % 16];
+    for (uint64_t done = 0; done < op->size;) {
+        size_t n = op->size - done > sizeof(buf) ? sizeof(buf) : (size_t)(op->size - done);
+        uint64_t off = backward ? op->size - done - n : done;
+        struct iovec local = {buf, n};
+        struct iovec remote = {(void *)(uintptr_t)(op->source + off), n};
+        if (op->bulk_kind == 1 && process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != (ssize_t)n)
+            return false;
+        remote.iov_base = (void *)(uintptr_t)(op->address + off);
+        if (process_vm_writev(getpid(), &local, 1, &remote, 1, 0) != (ssize_t)n)
+            return false;
+        done += n;
+    }
+    return true;
+}
+
 static bool execute_gpu_write(
     const struct deferred_gpu_write *write)
 {
+    if (write->bulk_kind)
+        return execute_gpu_bulk(write);
     if (write->is_wait)
         return execute_gpu_wait(write);
 
@@ -1201,7 +1490,7 @@ static bool execute_gpu_write(
     if (write->width != 4 && write->width != 8)
         return false;
 
-    if (write->flags == 1 && write->width == 8)
+    if ((write->flags & 3) && write->width == 8)
         value = gpu_timestamp_now();
     else if (write->flags != 0)
         return false;
@@ -1280,12 +1569,20 @@ static void PE_MS_ABI queue_execute_command_lists_x(
             list->write_count
         );
 
+        log_info("Command list discovery counts: list=%p draws=%llu dispatches=%llu indirect=%llu (no GPU execution)",
+                 (void *)list, (unsigned long long)list->graphics.draw_count,
+                 (unsigned long long)list->graphics.dispatch_count,
+                 (unsigned long long)list->graphics.indirect_count);
+
         if (!list->closed)
             log_warn("Submitting an open command list");
 
         for (size_t j = 0; j < list->write_count; ++j) {
-            if (!execute_gpu_write(&list->writes[j]))
-                abort();
+            if (!execute_gpu_write(&list->writes[j])) {
+                const char *v = getenv("LOADER_D3D12_SKIP_FAILED_OPS");
+                log_warn("Deferred GPU operation failed: list=%p index=%zu", (void *)list, j);
+                if (!v || strcmp(v, "1") != 0) abort();
+            }
         }
     }
 
@@ -1295,45 +1592,9 @@ static void PE_MS_ABI queue_execute_command_lists_x(
     );
 }
 
-static int32_t PE_MS_ABI command_list_slot_132(
-    struct xbox_command_list *list,
-    uint64_t arg1,
-    uint64_t arg2,
-    uint64_t arg3)
-{
-    log_info(
-        "D3D12CommandListX::Slot132: "
-        "caller=%p object=%p "
-        "args=[0x%llx, 0x%llx, 0x%llx]",
-        __builtin_return_address(0),
-        (void *)list,
-        (unsigned long long)arg1,
-        (unsigned long long)arg2,
-        (unsigned long long)arg3
-    );
 
-    return S_OK;
-}
 
-static int32_t PE_MS_ABI command_list_slot_131(
-    struct xbox_command_list *list,
-    uint64_t arg1,
-    uint64_t arg2,
-    uint64_t arg3)
-{
-    log_info(
-        "D3D12CommandListX::Slot131: "
-        "caller=%p object=%p "
-        "args=[0x%llx, 0x%llx, 0x%llx]",
-        __builtin_return_address(0),
-        (void *)list,
-        (unsigned long long)arg1,
-        (unsigned long long)arg2,
-        (unsigned long long)arg3
-    );
 
-    return S_OK;
-}
 
 static uint32_t PE_MS_ABI command_list_get_type(
     struct xbox_command_list *list)
@@ -1400,6 +1661,8 @@ static void PE_MS_ABI command_list_set_graphics_root_signature(
     struct xbox_command_list *list,
     struct xbox_root_signature *signature)
 {
+    if (list->graphics_root_signature != signature)
+        memset(list->graphics.graphics, 0, sizeof(list->graphics.graphics));
     list->graphics_root_signature = signature;
 
     log_info(
@@ -1409,6 +1672,559 @@ static void PE_MS_ABI command_list_set_graphics_root_signature(
         (void *)list,
         (void *)signature
     );
+}
+
+
+/* Console slot mapping: 0-27 match PC; 32-55 correspond to PC 28-51.
+ * See XCL HANDOFF.md (real::console_remap). These discovery handlers retain
+ * state or log arguments only; they do not execute graphics/compute work. */
+static void PE_MS_ABI command_list_draw_instanced(
+    struct xbox_command_list *list, uint32_t vertices, uint32_t instances,
+    uint32_t first_vertex, uint32_t first_instance)
+{
+    ++list->graphics.draw_count;
+    log_info("D3D12CommandList::DrawInstanced: caller=%p list=%p vertices=%u instances=%u first_vertex=%u first_instance=%u topology=%u pipeline=%p (discovery only)",
+             __builtin_return_address(0), (void *)list, vertices, instances,
+             first_vertex, first_instance, list->primitive_topology, list->pipeline_state);
+}
+
+static void PE_MS_ABI command_list_draw_indexed_instanced(
+    struct xbox_command_list *list, uint32_t indices, uint32_t instances,
+    uint32_t first_index, int32_t base_vertex, uint32_t first_instance)
+{
+    ++list->graphics.draw_count;
+    log_info("D3D12CommandList::DrawIndexedInstanced: caller=%p list=%p indices=%u instances=%u first_index=%u base_vertex=%d first_instance=%u topology=%u pipeline=%p (discovery only)",
+             __builtin_return_address(0), (void *)list, indices, instances,
+             first_index, base_vertex, first_instance, list->primitive_topology, list->pipeline_state);
+}
+
+static void PE_MS_ABI command_list_dispatch(
+    struct xbox_command_list *list, uint32_t x, uint32_t y, uint32_t z)
+{
+    ++list->graphics.dispatch_count;
+    log_info("D3D12CommandList::Dispatch: caller=%p list=%p groups=[%u,%u,%u] pipeline=%p (discovery only)",
+             __builtin_return_address(0), (void *)list, x, y, z, list->pipeline_state);
+}
+
+static void PE_MS_ABI command_list_rs_set_viewports(
+    struct xbox_command_list *list, uint32_t count, const struct discovery_viewport *views)
+{
+    log_info("D3D12CommandList::RSSetViewports: caller=%p list=%p count=%u views=%p",
+             __builtin_return_address(0), (void *)list, count, (const void *)views);
+    if (count > DISCOVERY_VIEWPORTS || (count && !views))
+        abort();
+    list->graphics.viewport_count = count;
+    memset(list->graphics.viewports, 0, sizeof(list->graphics.viewports));
+    if (count)
+        memcpy(list->graphics.viewports, views, count * sizeof(*views));
+    for (uint32_t i = 0; i < count; ++i)
+        log_info("Viewport[%u]: xy=[%f,%f] size=[%f,%f] depth=[%f,%f]", i,
+                 views[i].x, views[i].y, views[i].width, views[i].height,
+                 views[i].min_depth, views[i].max_depth);
+}
+
+static void PE_MS_ABI command_list_rs_set_scissor_rects(
+    struct xbox_command_list *list, uint32_t count, const struct d3d12_rect *rects)
+{
+    log_info("D3D12CommandList::RSSetScissorRects: caller=%p list=%p count=%u rects=%p",
+             __builtin_return_address(0), (void *)list, count, (const void *)rects);
+    if (count > DISCOVERY_VIEWPORTS || (count && !rects))
+        abort();
+    list->graphics.scissor_count = count;
+    memset(list->graphics.scissors, 0, sizeof(list->graphics.scissors));
+    if (count)
+        memcpy(list->graphics.scissors, rects, count * sizeof(*rects));
+    for (uint32_t i = 0; i < count; ++i)
+        log_info("Scissor[%u]: [%d,%d,%d,%d]", i, rects[i].left, rects[i].top,
+                 rects[i].right, rects[i].bottom);
+}
+
+static void PE_MS_ABI command_list_om_set_blend_factor(
+    struct xbox_command_list *list, const float *factor)
+{
+    for (unsigned i = 0; i < 4; ++i)
+        list->graphics.blend_factor[i] = factor ? factor[i] : 1.0f;
+    const float *f = list->graphics.blend_factor;
+    log_info("D3D12CommandList::OMSetBlendFactor: caller=%p list=%p factor=[%f,%f,%f,%f]",
+             __builtin_return_address(0), (void *)list, f[0], f[1], f[2], f[3]);
+}
+
+/* Newer Scarlett layout: slot 70 (older layout: slot 68). */
+static void PE_MS_ABI command_list_om_set_depth_bounds_x(
+    struct xbox_command_list *list, float min_depth, float max_depth)
+{
+    list->graphics.min_depth_bounds = min_depth;
+    list->graphics.max_depth_bounds = max_depth;
+    log_info("D3D12CommandList::OMSetDepthBoundsX: caller=%p list=%p min=%f max=%f (discovery only)",
+             __builtin_return_address(0), (void *)list, min_depth, max_depth);
+}
+
+static void PE_MS_ABI command_list_om_set_stencil_ref(
+    struct xbox_command_list *list, uint32_t ref)
+{
+    list->graphics.stencil_ref = ref;
+    log_info("D3D12CommandList::OMSetStencilRef: caller=%p list=%p ref=%u",
+             __builtin_return_address(0), (void *)list, ref);
+}
+
+static void PE_MS_ABI command_list_set_compute_root_signature(
+    struct xbox_command_list *list, struct xbox_root_signature *signature)
+{
+    if (list->graphics.compute_root_signature != signature)
+        memset(list->graphics.compute, 0, sizeof(list->graphics.compute));
+    list->graphics.compute_root_signature = signature;
+    log_info("D3D12CommandList::SetComputeRootSignature: caller=%p list=%p signature=%p",
+             __builtin_return_address(0), (void *)list, (void *)signature);
+}
+
+static struct discovery_root_binding *command_list_root_binding(
+    struct xbox_command_list *list, bool compute, uint32_t index,
+    enum discovery_root_kind kind)
+{
+    if (index >= DISCOVERY_ROOT_SLOTS) {
+        log_warn("Root parameter index out of bounds: %u", index);
+        abort();
+    }
+    struct discovery_root_binding *binding = compute ?
+        &list->graphics.compute[index] : &list->graphics.graphics[index];
+    if (binding->kind != kind) {
+        memset(binding, 0, sizeof(*binding));
+        binding->kind = kind;
+    }
+    return binding;
+}
+
+static void command_list_root_address(struct xbox_command_list *list,
+    bool compute, uint32_t index, uint64_t address, enum discovery_root_kind kind)
+{
+    command_list_root_binding(list, compute, index, kind)->address = address;
+}
+
+static void command_list_root_constants(struct xbox_command_list *list,
+    bool compute, uint32_t index, uint32_t count, const void *values,
+    uint32_t offset)
+{
+    if (offset > 64 || count > 64 - offset || (count && !values)) {
+        log_warn("Root constants: invalid index=%u offset=%u count=%u", index, offset, count);
+        abort();
+    }
+    struct discovery_root_binding *binding = command_list_root_binding(
+        list, compute, index, DISCOVERY_ROOT_CONSTANTS);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t value;
+        memcpy(&value, (const uint8_t *)values + i * sizeof(value), sizeof(value));
+        binding->constants[offset + i] = value;
+        binding->constant_mask |= UINT64_C(1) << (offset + i);
+        log_info("Root constant: %s parameter=%u offset=%u value=0x%x",
+                 compute ? "compute" : "graphics", index, offset + i, value);
+    }
+}
+
+static void PE_MS_ABI command_list_set_compute_root_descriptor_table(
+    struct xbox_command_list *list, uint32_t index, uint64_t address)
+{
+    log_info("D3D12CommandList::SetComputeRootDescriptorTable: caller=%p list=%p index=%u address=0x%llx",
+             __builtin_return_address(0), (void *)list, index, (unsigned long long)address);
+    command_list_root_address(list, true, index, address, DISCOVERY_ROOT_TABLE);
+}
+
+static void PE_MS_ABI command_list_set_compute_root_constant_buffer_view(
+    struct xbox_command_list *list, uint32_t index, uint64_t address)
+{
+    log_info("D3D12CommandList::SetComputeRootConstantBufferView: caller=%p list=%p index=%u address=0x%llx",
+             __builtin_return_address(0), (void *)list, index, (unsigned long long)address);
+    command_list_root_address(list, true, index, address, DISCOVERY_ROOT_CBV);
+}
+
+static void PE_MS_ABI command_list_set_compute_root_shader_resource_view(
+    struct xbox_command_list *list, uint32_t index, uint64_t address)
+{
+    log_info("D3D12CommandList::SetComputeRootShaderResourceView: caller=%p list=%p index=%u address=0x%llx",
+             __builtin_return_address(0), (void *)list, index, (unsigned long long)address);
+    command_list_root_address(list, true, index, address, DISCOVERY_ROOT_SRV);
+}
+
+static void PE_MS_ABI command_list_set_compute_root_unordered_access_view(
+    struct xbox_command_list *list, uint32_t index, uint64_t address)
+{
+    log_info("D3D12CommandList::SetComputeRootUnorderedAccessView: caller=%p list=%p index=%u address=0x%llx",
+             __builtin_return_address(0), (void *)list, index, (unsigned long long)address);
+    command_list_root_address(list, true, index, address, DISCOVERY_ROOT_UAV);
+}
+
+static void PE_MS_ABI command_list_set_compute_root_32bit_constant(
+    struct xbox_command_list *list, uint32_t index, uint32_t value, uint32_t offset)
+{
+    log_info("D3D12CommandList::SetComputeRoot32BitConstant: caller=%p list=%p index=%u offset=%u",
+             __builtin_return_address(0), (void *)list, index, offset);
+    command_list_root_constants(list, true, index, 1, &value, offset);
+}
+
+static void PE_MS_ABI command_list_set_compute_root_32bit_constants(
+    struct xbox_command_list *list, uint32_t index, uint32_t count, const void *values, uint32_t offset)
+{
+    log_info("D3D12CommandList::SetComputeRoot32BitConstants: caller=%p list=%p index=%u offset=%u",
+             __builtin_return_address(0), (void *)list, index, offset);
+    command_list_root_constants(list, true, index, count, values, offset);
+}
+
+static void PE_MS_ABI command_list_set_graphics_root_descriptor_table(
+    struct xbox_command_list *list, uint32_t index, uint64_t address)
+{
+    log_info("D3D12CommandList::SetGraphicsRootDescriptorTable: caller=%p list=%p index=%u address=0x%llx",
+             __builtin_return_address(0), (void *)list, index, (unsigned long long)address);
+    command_list_root_address(list, false, index, address, DISCOVERY_ROOT_TABLE);
+}
+
+static void PE_MS_ABI command_list_set_graphics_root_constant_buffer_view(
+    struct xbox_command_list *list, uint32_t index, uint64_t address)
+{
+    log_info("D3D12CommandList::SetGraphicsRootConstantBufferView: caller=%p list=%p index=%u address=0x%llx",
+             __builtin_return_address(0), (void *)list, index, (unsigned long long)address);
+    command_list_root_address(list, false, index, address, DISCOVERY_ROOT_CBV);
+}
+
+static void PE_MS_ABI command_list_set_graphics_root_shader_resource_view(
+    struct xbox_command_list *list, uint32_t index, uint64_t address)
+{
+    log_info("D3D12CommandList::SetGraphicsRootShaderResourceView: caller=%p list=%p index=%u address=0x%llx",
+             __builtin_return_address(0), (void *)list, index, (unsigned long long)address);
+    command_list_root_address(list, false, index, address, DISCOVERY_ROOT_SRV);
+}
+
+static void PE_MS_ABI command_list_set_graphics_root_unordered_access_view(
+    struct xbox_command_list *list, uint32_t index, uint64_t address)
+{
+    log_info("D3D12CommandList::SetGraphicsRootUnorderedAccessView: caller=%p list=%p index=%u address=0x%llx",
+             __builtin_return_address(0), (void *)list, index, (unsigned long long)address);
+    command_list_root_address(list, false, index, address, DISCOVERY_ROOT_UAV);
+}
+
+static void PE_MS_ABI command_list_set_graphics_root_32bit_constant(
+    struct xbox_command_list *list, uint32_t index, uint32_t value, uint32_t offset)
+{
+    log_info("D3D12CommandList::SetGraphicsRoot32BitConstant: caller=%p list=%p index=%u offset=%u",
+             __builtin_return_address(0), (void *)list, index, offset);
+    command_list_root_constants(list, false, index, 1, &value, offset);
+}
+
+static void PE_MS_ABI command_list_set_graphics_root_32bit_constants(
+    struct xbox_command_list *list, uint32_t index, uint32_t count, const void *values, uint32_t offset)
+{
+    log_info("D3D12CommandList::SetGraphicsRoot32BitConstants: caller=%p list=%p index=%u offset=%u",
+             __builtin_return_address(0), (void *)list, index, offset);
+    command_list_root_constants(list, false, index, count, values, offset);
+}
+
+static void PE_MS_ABI command_list_ia_set_index_buffer(
+    struct xbox_command_list *list, const struct discovery_buffer_view *view)
+{
+    list->graphics.has_index_buffer = view != NULL;
+    list->graphics.index_buffer = view ? *view : (struct discovery_buffer_view){0};
+    const struct discovery_buffer_view *v = &list->graphics.index_buffer;
+    log_info("D3D12CommandList::IASetIndexBuffer: caller=%p list=%p address=0x%llx size=%u format=%u bound=%d",
+             __builtin_return_address(0), (void *)list, (unsigned long long)v->address,
+             v->size, v->stride_or_format, list->graphics.has_index_buffer);
+}
+
+static void PE_MS_ABI command_list_ia_set_vertex_buffers(
+    struct xbox_command_list *list, uint32_t start, uint32_t count,
+    const struct discovery_buffer_view *views)
+{
+    log_info("D3D12CommandList::IASetVertexBuffers: caller=%p list=%p start=%u count=%u views=%p",
+             __builtin_return_address(0), (void *)list, start, count, (const void *)views);
+    if (start > DISCOVERY_VERTEX_SLOTS || count > DISCOVERY_VERTEX_SLOTS - start ||
+        (count && !views))
+        abort();
+    for (uint32_t i = 0; i < count; ++i) {
+        list->graphics.vertex_buffers[start + i] = views[i];
+        log_info("VertexBuffer[%u]: address=0x%llx size=%u stride=%u", start + i,
+                 (unsigned long long)views[i].address, views[i].size, views[i].stride_or_format);
+    }
+}
+
+static void PE_MS_ABI command_list_om_set_render_targets(
+    struct xbox_command_list *list, uint32_t count, const uintptr_t *targets,
+    int32_t contiguous, const uintptr_t *depth)
+{
+    log_info("D3D12CommandList::OMSetRenderTargets: caller=%p list=%p count=%u targets=%p contiguous=%d depth=%p",
+             __builtin_return_address(0), (void *)list, count, (const void *)targets,
+             contiguous, (const void *)depth);
+    if (count > DISCOVERY_RENDER_TARGETS || (count && !targets))
+        abort();
+    memset(list->graphics.render_targets, 0, sizeof(list->graphics.render_targets));
+    list->graphics.render_target_count = count;
+    list->graphics.depth_target = depth ? *depth : 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        /* The existing software RTV heap uses a 32-byte increment. */
+        uintptr_t target = contiguous ? targets[0] + (uintptr_t)i * 32 : targets[i];
+        list->graphics.render_targets[i] = target;
+        log_info("RenderTarget[%u]: handle=0x%llx", i, (unsigned long long)target);
+    }
+    log_info("DepthTarget: handle=0x%llx", (unsigned long long)list->graphics.depth_target);
+}
+
+static void PE_MS_ABI command_list_clear_depth_stencil_view(
+    struct xbox_command_list *list, uintptr_t target, uint32_t flags,
+    float depth, uint8_t stencil, uint32_t count, const struct d3d12_rect *rects)
+{
+    log_info("D3D12CommandList::ClearDepthStencilView: caller=%p list=%p target=0x%llx flags=0x%x depth=%f stencil=%u rect_count=%u rects=%p (discovery only)",
+             __builtin_return_address(0), (void *)list, (unsigned long long)target,
+             flags, depth, (unsigned)stencil, count, (const void *)rects);
+    if (!target || (count && !rects))
+        abort();
+}
+
+static void PE_MS_ABI command_list_set_marker(
+    struct xbox_command_list *list, uint32_t metadata, const void *data, uint32_t size)
+{
+    log_info("D3D12CommandList::SetMarker: caller=%p list=%p metadata=%u data=%p size=%u",
+             __builtin_return_address(0), (void *)list, metadata, data, size);
+}
+
+static void PE_MS_ABI command_list_begin_event(
+    struct xbox_command_list *list, uint32_t metadata, const void *data, uint32_t size)
+{
+    log_info("D3D12CommandList::BeginEvent: caller=%p list=%p metadata=%u data=%p size=%u",
+             __builtin_return_address(0), (void *)list, metadata, data, size);
+}
+
+static void PE_MS_ABI command_list_end_event(struct xbox_command_list *list)
+{
+    log_info("D3D12CommandList::EndEvent: caller=%p list=%p",
+             __builtin_return_address(0), (void *)list);
+}
+
+static void PE_MS_ABI command_list_execute_indirect(
+    struct xbox_command_list *list, struct xbox_command_signature *signature,
+    uint32_t max_count, struct xbox_resource *arguments, uint64_t argument_offset,
+    struct xbox_resource *count_buffer, uint64_t count_offset)
+{
+    ++list->graphics.indirect_count;
+    log_info("D3D12CommandList::ExecuteIndirect: caller=%p list=%p signature=%p max_count=%u arguments=%p argument_offset=0x%llx count_buffer=%p count_offset=0x%llx (discovery only)",
+             __builtin_return_address(0), (void *)list, (void *)signature, max_count,
+             (void *)arguments, (unsigned long long)argument_offset,
+             (void *)count_buffer, (unsigned long long)count_offset);
+}
+
+static void PE_MS_ABI command_list_slot_75(
+    struct xbox_command_list *list,
+    uint32_t enabled)
+{
+    list->slot_75_enabled = enabled != 0;
+
+    log_info(
+        "D3D12CommandListX::Slot75: "
+        "caller=%p list=%p enabled=%u",
+        __builtin_return_address(0),
+        (void *)list,
+        enabled
+    );
+}
+
+static void PE_MS_ABI command_list_slot_142(
+    struct xbox_command_list *list,
+    uint64_t mask)
+{
+    list->compute_unit_mask = mask;
+
+    log_info(
+        "D3D12CommandListX::Slot142: "
+        "caller=%p list=%p mask=0x%016llx",
+        __builtin_return_address(0),
+        (void *)list,
+        (unsigned long long)mask
+    );
+}
+
+/* XCL newer Scarlett layout: 127 shading-rate image, 129 mesh dispatch,
+ * 148 upload memory. Slots 10 and 31 retain standard D3D12 semantics.
+ * These are independent software/discovery implementations, not a GPU backend. */
+static int32_t PE_MS_ABI command_list_reset(
+    struct xbox_command_list *list, struct xbox_command_allocator *allocator,
+    void *pipeline_state)
+{
+    return command_list_reset_x(list, allocator, pipeline_state, 0);
+}
+
+static void PE_MS_ABI command_list_rs_set_shading_rate_image(
+    struct xbox_command_list *list, struct xbox_resource *resource)
+{
+    list->graphics.shading_rate_image = resource;
+    log_info("RSSetShadingRateImage: list=%p resource=%p",
+             (void *)list, (void *)resource);
+}
+
+static void PE_MS_ABI command_list_dispatch_mesh(
+    struct xbox_command_list *list, uint32_t x, uint32_t y, uint32_t z)
+{
+    ++list->graphics.mesh_dispatch_count;
+    log_info("DispatchMesh: list=%p groups=[%u,%u,%u] (discovery only)",
+             (void *)list, x, y, z);
+}
+
+static void PE_MS_ABI command_list_set_predication(
+    struct xbox_command_list *list, struct xbox_resource *buffer,
+    uint64_t offset, uint32_t operation)
+{
+    list->graphics.predicate_buffer = buffer;
+    list->graphics.predicate_offset = offset;
+    list->graphics.predicate_operation = operation;
+    log_info("SetPredication: list=%p buffer=%p offset=%llu op=%u (discovery only)",
+             (void *)list, (void *)buffer, (unsigned long long)offset, operation);
+}
+
+static void *PE_MS_ABI command_list_allocate_upload_memory(
+    struct xbox_command_list *list, uint64_t size, uint64_t alignment)
+{
+    if (!list->allocator || !size || !alignment ||
+        (alignment & (alignment - 1)) || size > SIZE_MAX || alignment > SIZE_MAX)
+        return NULL;
+    if (alignment < sizeof(void *))
+        alignment = sizeof(void *);
+
+    struct xbox_upload_block *block = malloc(sizeof(*block));
+    if (!block)
+        return NULL;
+    if (posix_memalign(&block->memory, (size_t)alignment, (size_t)size)) {
+        free(block);
+        return NULL;
+    }
+    block->next = list->allocator->uploads;
+    list->allocator->uploads = block;
+    log_info("AllocateUploadMemory: list=%p size=%llu align=%llu address=%p",
+             (void *)list, (unsigned long long)size,
+             (unsigned long long)alignment, block->memory);
+    return block->memory;
+}
+
+
+static void PE_MS_ABI list_clear_state(struct xbox_command_list *list, void *pipeline)
+{
+    uint64_t draws=list->graphics.draw_count, dispatches=list->graphics.dispatch_count;
+    uint64_t indirect=list->graphics.indirect_count, mesh=list->graphics.mesh_dispatch_count;
+    command_list_reset_discovery_state(list);
+    list->graphics.draw_count=draws; list->graphics.dispatch_count=dispatches;
+    list->graphics.indirect_count=indirect; list->graphics.mesh_dispatch_count=mesh;
+    list->pipeline_state = pipeline;
+    list->graphics_root_signature = NULL;
+    list->descriptor_heap_count = 0;
+    memset(list->descriptor_heaps, 0, sizeof(list->descriptor_heaps));
+    list->primitive_topology = 0;
+    list->shading_rate = 0;
+    memset(list->shading_rate_combiners, 0, sizeof(list->shading_rate_combiners));
+    list->slot_75_enabled = false;
+    list->compute_unit_mask = 0;
+    /* ClearState does not discard commands already recorded. */
+}
+
+static void PE_MS_ABI list_copy_memory(struct xbox_command_list *list, uint64_t dst,
+                                     uint64_t src, uint64_t size, uint32_t flags)
+{
+    if (flags || !size || (size & 3)) {
+        log_warn("CopyMemoryToMemoryX: unsupported size/flags");
+        return;
+    }
+    command_list_record_memory_op(list, (struct deferred_gpu_write){
+        .address=dst, .source=src, .size=size, .bulk_kind=1});
+}
+static void list_fill(struct xbox_command_list *list, uint64_t dst, uint64_t size,
+                      const void *pattern, unsigned width)
+{
+    if (!pattern || !size || size % width || size > (UINT64_C(256) << 20)) {
+        log_warn("FillMemoryX: invalid size/pattern"); return;
+    }
+    struct deferred_gpu_write op = {.address=dst, .size=size, .bulk_kind=2};
+    for (unsigned i=0; i<16; i+=width) memcpy(op.pattern+i, pattern, width);
+    command_list_record_memory_op(list, op);
+}
+static void PE_MS_ABI list_fill32(struct xbox_command_list *l, uint64_t a, uint64_t n, uint32_t v)
+{ list_fill(l,a,n,&v,4); }
+static void PE_MS_ABI list_fill64(struct xbox_command_list *l, uint64_t a, uint64_t n, uint64_t v)
+{ list_fill(l,a,n,&v,8); }
+static void PE_MS_ABI list_fill128(struct xbox_command_list *l, uint64_t a, uint64_t n, const void *v)
+{ list_fill(l,a,n,v,16); }
+static void PE_MS_ABI list_wait32(struct xbox_command_list *l, uint64_t a, uint32_t cmp,
+                                uint32_t v, uint32_t mask, uint32_t flags)
+{
+    command_list_record_memory_op(l,(struct deferred_gpu_write){.address=a,.value=v,
+        .width=4,.is_wait=true,.comparison=cmp,.mask=mask,.flags=flags});
+}
+static void PE_MS_ABI list_dispatch_x(struct xbox_command_list *l, uint32_t x,
+                                    uint32_t y, uint32_t z, uint32_t flags)
+{
+    log_dbg("DispatchX flags=%#x", flags);
+    command_list_dispatch(l,x,y,z);
+}
+static void PE_MS_ABI list_write32_top(struct xbox_command_list *l, uint64_t a, uint32_t v, uint32_t flags)
+{ command_list_write32_bottom_of_pipe_x(l,a,v,0,0); (void)flags; }
+static void PE_MS_ABI list_write64_top(struct xbox_command_list *l, uint64_t a, uint64_t v, uint32_t flags)
+{ command_list_write64_bottom_of_pipe_x(l,a,v,0,(flags & 0xC) ? 1 : 0); }
+static void PE_MS_ABI list_write32_shader(struct xbox_command_list *l, uint64_t a, uint32_t v, uint32_t stage)
+{ command_list_write32_bottom_of_pipe_x(l,a,v,0,0); (void)stage; }
+static void PE_MS_ABI list_copy_buffer(struct xbox_command_list *, struct xbox_resource *, uint64_t,
+                                     struct xbox_resource *, uint64_t, uint64_t);
+static void PE_MS_ABI list_copy_resource(struct xbox_command_list *, struct xbox_resource *, struct xbox_resource *);
+
+static void PE_MS_ABI list_depth_bias(struct xbox_command_list *l, float b, float clamp, float slope)
+{
+    l->graphics.depth_bias=b; l->graphics.depth_bias_clamp=clamp;
+    l->graphics.slope_scaled_depth_bias=slope;
+    log_dbg("RSSetDepthBiasX: %f %f %f", b, clamp, slope);
+}
+static void PE_MS_ABI list_flush_pipeline(struct xbox_command_list *l, uint32_t flags,
+                                         uint64_t address, uint64_t bytes)
+{
+    log_dbg("FlushPipelineX: list=%p flags=%#x address=%llx bytes=%llu (software ordering)",
+            (void *)l, flags, (unsigned long long)address, (unsigned long long)bytes);
+}
+static void PE_MS_ABI list_flush_cache(struct xbox_command_list *l, uint32_t flags,
+                                      uint32_t wait, uint64_t address, uint64_t bytes)
+{
+    log_dbg("FlushCacheRangeX: wait=%#x", wait);
+    list_flush_pipeline(l, flags, address, bytes);
+}
+static void PE_MS_ABI list_copy_resource_flags(struct xbox_command_list *l,
+    struct xbox_resource *dst, struct xbox_resource *src, uint32_t flags)
+{
+    if (flags) log_warn("CopyResourceX: flags %#x not emulated", flags);
+    if (dst != src) list_copy_resource(l,dst,src);
+}
+/* HRESULT-returning metadata methods must not pretend to succeed. */
+static int32_t PE_MS_ABI list_metadata_unsupported(struct xbox_command_list *l)
+{
+    log_warn("D3D12 list metadata unsupported: list=%p caller=%p", (void *)l, __builtin_return_address(0));
+    return E_NOTIMPL;
+}
+
+/* Known void methods without a working GPU backend. Their arguments are not
+ * interpreted; their side effects are intentionally absent. */
+static void list_install_extra(struct xbox_command_list *list)
+{
+    static const unsigned skipped[] = {16,18,19,26,27,28,29,30,49,53,54,55,
+        59,60,68,78,81,83,84,85,87,88,89,93,94,128};
+    for (size_t i=0;i<sizeof(skipped)/sizeof(skipped[0]);++i)
+        list->base.methods[skipped[i]]=com_stubs[skipped[i]];
+    for (unsigned i=3;i<=6;++i) COM_METHOD(&list->base,i,list_metadata_unsupported);
+    COM_METHOD(&list->base,69,list_flush_pipeline);
+    COM_METHOD(&list->base,86,list_copy_resource_flags);
+    COM_METHOD(&list->base,96,list_depth_bias);
+    COM_METHOD(&list->base,131,list_flush_cache);
+    COM_METHOD(&list->base,132,list_flush_cache);
+    COM_METHOD(&list->base,11,list_clear_state);
+    COM_METHOD(&list->base,15,list_copy_buffer);
+    COM_METHOD(&list->base,17,list_copy_resource);
+    COM_METHOD(&list->base,61,command_list_execute_indirect);
+    COM_METHOD(&list->base,62,list_copy_memory);
+    COM_METHOD(&list->base,63,list_fill32);
+    COM_METHOD(&list->base,64,list_fill64);
+    COM_METHOD(&list->base,65,list_fill128);
+    COM_METHOD(&list->base,73,list_wait32);
+    COM_METHOD(&list->base,80,list_dispatch_x);
+    COM_METHOD(&list->base,90,list_write32_top);
+    COM_METHOD(&list->base,91,list_write64_top);
+    COM_METHOD(&list->base,92,list_write32_shader);
+
 }
 
 static int32_t PE_MS_ABI device_create_command_list_x(
@@ -1467,29 +2283,66 @@ static int32_t PE_MS_ABI device_create_command_list_x(
     list->pipeline_state = pipeline_state;
     list->closed = false;
 
+    command_list_reset_discovery_state(list);
     list->base.destroy = command_list_destroy;
 
     com_add_ref(&allocator->base);
 
     COM_METHOD(&list->base, 8, command_list_get_type);
     COM_METHOD(&list->base, 9, command_list_close);
+    COM_METHOD(&list->base, 10, command_list_reset);
+    COM_METHOD(&list->base, 31, command_list_set_predication);
+
+    /* Standard methods using the console vtable mapping. */
+    COM_METHOD(&list->base, 12, command_list_draw_instanced);
+    COM_METHOD(&list->base, 13, command_list_draw_indexed_instanced);
+    COM_METHOD(&list->base, 14, command_list_dispatch);
+    COM_METHOD(&list->base, 21, command_list_rs_set_viewports);
+    COM_METHOD(&list->base, 22, command_list_rs_set_scissor_rects);
+    COM_METHOD(&list->base, 23, command_list_om_set_blend_factor);
+    COM_METHOD(&list->base, 24, command_list_om_set_stencil_ref);
+    COM_METHOD(&list->base, 33, command_list_set_compute_root_signature);
+    COM_METHOD(&list->base, 35, command_list_set_compute_root_descriptor_table);
+    COM_METHOD(&list->base, 36, command_list_set_graphics_root_descriptor_table);
+    COM_METHOD(&list->base, 37, command_list_set_compute_root_32bit_constant);
+    COM_METHOD(&list->base, 38, command_list_set_graphics_root_32bit_constant);
+    COM_METHOD(&list->base, 39, command_list_set_compute_root_32bit_constants);
+    COM_METHOD(&list->base, 40, command_list_set_graphics_root_32bit_constants);
+    COM_METHOD(&list->base, 41, command_list_set_compute_root_constant_buffer_view);
+    COM_METHOD(&list->base, 42, command_list_set_graphics_root_constant_buffer_view);
+    COM_METHOD(&list->base, 43, command_list_set_compute_root_shader_resource_view);
+    COM_METHOD(&list->base, 44, command_list_set_graphics_root_shader_resource_view);
+    COM_METHOD(&list->base, 45, command_list_set_compute_root_unordered_access_view);
+    COM_METHOD(&list->base, 46, command_list_set_graphics_root_unordered_access_view);
+    COM_METHOD(&list->base, 47, command_list_ia_set_index_buffer);
+    COM_METHOD(&list->base, 48, command_list_ia_set_vertex_buffers);
+    COM_METHOD(&list->base, 50, command_list_om_set_render_targets);
+    COM_METHOD(&list->base, 51, command_list_clear_depth_stencil_view);
+    COM_METHOD(&list->base, 56, command_list_set_marker);
+    COM_METHOD(&list->base, 57, command_list_begin_event);
+    COM_METHOD(&list->base, 58, command_list_end_event);
     COM_METHOD(&list->base, 20, command_list_ia_set_primitive_topology);
     COM_METHOD(&list->base, 25, command_list_set_pipeline_state);
     COM_METHOD(&list->base, 34, command_list_set_graphics_root_signature);
     COM_METHOD(&list->base, 32, command_list_set_descriptor_heaps);
     COM_METHOD(&list->base, 52, command_list_clear_render_target_view);
+    COM_METHOD(&list->base, 70, command_list_om_set_depth_bounds_x);
     COM_METHOD(&list->base, 71, command_list_write32_bottom_of_pipe_x);
     COM_METHOD(&list->base, 72, command_list_write64_bottom_of_pipe_x);
     COM_METHOD(&list->base, 74, command_list_wait64_x);
+    COM_METHOD(&list->base, 75, command_list_slot_75);
+    COM_METHOD(&list->base, 142, command_list_slot_142);
     COM_METHOD(&list->base, 126, command_list_rs_set_shading_rate);
+    COM_METHOD(&list->base, 127, command_list_rs_set_shading_rate_image);
+    COM_METHOD(&list->base, 129, command_list_dispatch_mesh);
+    COM_METHOD(&list->base, 148, command_list_allocate_upload_memory);
     COM_METHOD(&list->base, 139, command_list_reset_x);
     COM_METHOD(&list->base, 146, command_list_barrier);
 
     // if (is_extended) {
-        COM_METHOD(&list->base, 131, command_list_slot_131);
-        COM_METHOD(&list->base, 132, command_list_slot_132);
     // }
 
+    list_install_extra(list);
     *out = list;
 
     com_log_created(&list->base);
@@ -1671,6 +2524,29 @@ struct xbox_resource {
     struct d3d12_resource_desc desc;
     uint32_t initial_state;
 };
+
+static void PE_MS_ABI list_copy_buffer(struct xbox_command_list *list,
+    struct xbox_resource *dst, uint64_t doff, struct xbox_resource *src,
+    uint64_t soff, uint64_t size)
+{
+    if (!dst || !src || dst->desc.dimension != 1 || src->desc.dimension != 1 ||
+        doff > dst->desc.width || size > dst->desc.width-doff ||
+        soff > src->desc.width || size > src->desc.width-soff ||
+        doff > UINT64_MAX-dst->gpu_address || soff > UINT64_MAX-src->gpu_address) {
+        log_warn("CopyBufferRegion: unsupported or out of bounds"); return;
+    }
+    if (size) command_list_record_memory_op(list,(struct deferred_gpu_write){
+        .address=dst->gpu_address+doff,.source=src->gpu_address+soff,.size=size,.bulk_kind=1});
+}
+static void PE_MS_ABI list_copy_resource(struct xbox_command_list *list,
+    struct xbox_resource *dst, struct xbox_resource *src)
+{
+    if (!dst || !src || dst->desc.width != src->desc.width ||
+        dst->desc.dimension != 1 || src->desc.dimension != 1) {
+        log_warn("CopyResource: only equal-sized buffers supported"); return;
+    }
+    list_copy_buffer(list,dst,0,src,0,src->desc.width);
+}
 
 static int32_t PE_MS_ABI queue_present_x(
     struct xbox_command_queue *queue,
@@ -3322,6 +4198,259 @@ static int32_t PE_MS_ABI device_deserialize_graphics_pipeline_state_x(
     return S_OK;
 }
 
+/* Device ABI coverage: XCL console_slots(Device), independently implemented
+ * for the CPU-only discovery backend. Known HRESULT methods fail explicitly
+ * rather than letting the generic permissive stub report false success. */
+static int32_t PE_MS_ABI device_get_frame_statistics_x(
+    struct xbox_device *device, uint64_t token, uint32_t type,
+    uint32_t *count, void *statistics)
+{
+    log_dbg("GetFrameStatisticsX: device=%p token=%llu type=%#x (no actual flip)",
+            (void *)device, (unsigned long long)token, type);
+    if (!count || !statistics)
+        return E_INVALIDARG;
+    *count = 0;
+    return (int32_t)UINT32_C(0x80004005); /* E_FAIL: frame not flipped */
+}
+
+static uint32_t PE_MS_ABI device_get_node_count(struct xbox_device *device)
+{
+    (void)device;
+    return 1;
+}
+
+static int32_t PE_MS_ABI device_set_debug_flags_x(struct xbox_device *device, uint32_t flags)
+{
+    atomic_store_explicit(&device->debug_flags, flags, memory_order_relaxed);
+    log_dbg("SetDebugFlagsX: flags=%#x (stored only)", flags);
+    return S_OK;
+}
+
+static int32_t PE_MS_ABI device_serialize_pso_x(struct xbox_device *device, void *pipeline)
+{
+    log_dbg("SerializePipelineStateX: device=%p pipeline=%p unavailable", (void *)device, pipeline);
+    return (int32_t)UINT32_C(0x80070005); /* E_ACCESSDENIED */
+}
+
+static int32_t PE_MS_ABI device_unregister_page_pool_x(struct xbox_device *device, uint64_t handle)
+{
+    /* Existing loader #74 returns a pointer; XCL documents a zero-based index.
+     * Keep the observed registration path and accept either representation. */
+    if (!device->page_pool.page_count ||
+        (handle != 0 && handle != (uintptr_t)&device->page_pool))
+        return E_INVALIDARG;
+    device->page_pool = (struct xbox_page_pool){0};
+    log_info("UnregisterPagePoolX: handle=%#llx", (unsigned long long)handle);
+    return S_OK;
+}
+
+static int32_t PE_MS_ABI device_create_command_list_pc(
+    struct xbox_device *device, uint32_t node, uint32_t type,
+    struct xbox_command_allocator *allocator, void *pipeline,
+    const uint8_t *iid, void **out)
+{
+    struct d3d12_command_list_desc_x desc = {.type = type, .reserved = {0, node, 0}};
+    if (node > 1 || type == 0x10) {
+        if (out) *out = NULL;
+        return E_NOTIMPL; /* separate DMA vtable not implemented */
+    }
+    return device_create_command_list_x(device, &desc, allocator, pipeline, iid, out);
+}
+
+struct software_cbv {
+    uint64_t address;
+    uint32_t size;
+    uint32_t reserved[5];
+};
+_Static_assert(sizeof(struct software_cbv) == 32, "software CBV stride");
+
+static void PE_MS_ABI device_create_cbv(struct xbox_device *device,
+    const void *desc, uintptr_t destination)
+{
+    (void)device;
+    struct software_cbv cbv = {0};
+    if (desc) {
+        memcpy(&cbv.address, desc, 8);
+        memcpy(&cbv.size, (const uint8_t *)desc + 8, 4);
+    }
+    if (destination) memcpy((void *)destination, &cbv, sizeof(cbv));
+    log_dbg("CreateConstantBufferView: va=%#llx size=%u dst=%p (software descriptor)",
+            (unsigned long long)cbv.address, cbv.size, (void *)destination);
+}
+
+static void PE_MS_ABI device_create_sampler_pc(struct xbox_device *device,
+    const void *desc, uintptr_t destination)
+{
+    (void)device;
+    /* Standard sampler has a different layout from #61; do not read it as X. */
+    if (destination && desc) memset((void *)destination, 0, 16);
+    log_dbg("CreateSampler: desc=%p dst=%p (placeholder)", desc, (void *)destination);
+}
+
+static void PE_MS_ABI device_create_raw_uav_x(struct xbox_device *device,
+    const void *resource_desc, const void *view_desc, uint64_t destination)
+{
+    (void)device;
+    uint64_t address = 0, counter = 0;
+    if (view_desc) {
+        memcpy(&address, (const uint8_t *)view_desc + 0x28, 8);
+        memcpy(&counter, (const uint8_t *)view_desc + 0x30, 8);
+    }
+    if (destination) memset((void *)(uintptr_t)destination, 0, 32);
+    log_dbg("CreateRawUAVX: resource=%p view=%p va=%#llx counter=%#llx dst=%#llx (placeholder)",
+            resource_desc, view_desc, (unsigned long long)address,
+            (unsigned long long)counter, (unsigned long long)destination);
+}
+
+static void PE_MS_ABI device_copy_descriptors(struct xbox_device *device,
+    uint32_t nd, const uintptr_t *dsts, const uint32_t *dsizes,
+    uint32_t ns, const uintptr_t *srcs, const uint32_t *ssizes, uint32_t type)
+{
+    uint32_t stride = descriptor_increment_size(type);
+    if (!stride || (nd && !dsts) || (ns && !srcs)) return;
+    uint64_t dn = 0, sn = 0;
+    for (uint32_t i = 0; i < nd; ++i) dn += dsizes ? dsizes[i] : 1;
+    for (uint32_t i = 0; i < ns; ++i) sn += ssizes ? ssizes[i] : 1;
+    if (dn != sn || dn > SIZE_MAX / stride) {
+        log_warn("CopyDescriptors: unequal or oversized ranges"); return;
+    }
+    uint32_t d = 0, t = 0, di = 0, si = 0;
+    while (d < nd && t < ns) {
+        uint32_t dc = dsizes ? dsizes[d] : 1, sc = ssizes ? ssizes[t] : 1;
+        if (di == dc) { ++d; di = 0; continue; }
+        if (si == sc) { ++t; si = 0; continue; }
+        uint32_t n = dc-di < sc-si ? dc-di : sc-si;
+        uint64_t doff = (uint64_t)di * stride, soff = (uint64_t)si * stride;
+        uint64_t bytes = (uint64_t)n * stride;
+        if (!dsts[d] || !srcs[t] || doff > UINTPTR_MAX-dsts[d] ||
+            soff > UINTPTR_MAX-srcs[t] || bytes > UINTPTR_MAX-dsts[d]-doff ||
+            bytes > UINTPTR_MAX-srcs[t]-soff) {
+            log_warn("CopyDescriptors: invalid address range"); return;
+        }
+        device_copy_descriptors_simple(device,n,dsts[d]+doff,srcs[t]+soff,type);
+        di += n; si += n;
+    }
+}
+
+/* PSO creation is discovery-only, just like the existing stream PSO path.
+ * No caller descriptor pointers survive the call. */
+static int32_t create_discovery_pso(struct xbox_device *device, const void *desc,
+    const uint8_t *iid, void **out, const char *name)
+{
+    static const uint8_t pipeline_iid[16] = {
+        0xf3,0x30,0x5a,0x76,0x24,0xf6,0x6f,0x4c,0xa8,0x28,0xac,0xe9,0x48,0x62,0x24,0x45
+    };
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!desc || !iid) return E_POINTER;
+    if (!iid_equal(iid,pipeline_iid)) return E_NOINTERFACE;
+    struct xbox_pipeline_state *p = (struct xbox_pipeline_state *)
+        com_create(sizeof(*p), name, pipeline_iid, &device->base, true);
+    if (!p) return E_OUTOFMEMORY;
+    *out = p;
+    com_log_created(&p->base);
+    log_info("%s: desc=%p (placeholder PSO, no shader compilation)", name, desc);
+    return S_OK;
+}
+static int32_t PE_MS_ABI device_create_graphics_pso_pc(struct xbox_device *d,
+    const void *desc, const uint8_t *iid, void **out)
+{ return create_discovery_pso(d,desc,iid,out,"GraphicsPipelineState"); }
+static int32_t PE_MS_ABI device_create_compute_pso_pc(struct xbox_device *d,
+    const void *desc, const uint8_t *iid, void **out)
+{ return create_discovery_pso(d,desc,iid,out,"ComputePipelineState"); }
+static int32_t PE_MS_ABI device_create_graphics_pso_x(struct xbox_device *d,
+    const void *desc, uint32_t count, const void *extensions, const uint8_t *iid, void **out)
+{
+    log_dbg("CreateGraphicsPipelineStateX: extensions=%u ptr=%p (ignored)",count,extensions);
+    return device_create_graphics_pso_pc(d,desc,iid,out);
+}
+static int32_t PE_MS_ABI device_create_compute_pso_x(struct xbox_device *d,
+    const void *desc, uintptr_t a, uintptr_t b, const uint8_t *iid, void **out)
+{
+    log_dbg("CreateComputePipelineStateX: extensions=%#llx/%#llx (ignored)",
+            (unsigned long long)a,(unsigned long long)b);
+    return device_create_compute_pso_pc(d,desc,iid,out);
+}
+
+static int32_t PE_MS_ABI device_create_placed_resource_pc(struct xbox_device *d,
+    void *heap, uint64_t offset, const struct d3d12_resource_desc *desc,
+    uint32_t state, const void *clear, const uint8_t *iid, void **out)
+{
+    (void)d; (void)desc; (void)state; (void)clear; (void)iid;
+    if (!out) return E_POINTER;
+    *out = NULL;
+    log_warn("CreatePlacedResource: heap=%p offset=%#llx (heap backing not implemented)",
+             heap,(unsigned long long)offset);
+    return E_NOTIMPL;
+}
+
+static int32_t PE_MS_ABI device_create_committed_resource_76(struct xbox_device *d,
+    const struct d3d12_heap_properties *heap, uint32_t flags,
+    const struct d3d12_resource_desc *desc, uint32_t state,
+    const void *clear, const uint8_t *iid, void **out)
+{
+    (void)clear;
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!heap || !desc || !iid) return E_POINTER;
+    if (!iid_equal(iid,resource_iid)) return E_NOINTERFACE;
+    if (heap->type < 1 || heap->type > 3) return E_NOTIMPL;
+    log_dbg("CreateCommittedResourceX #76: heap=%u flags=%#x (CPU storage)",heap->type,flags);
+    return create_committed_storage(d,desc,state,iid,out,false);
+}
+
+/* D3D12's linear copy footprint is not the Scarlett tiled allocation.
+ * Support buffers and ordinary single-plane uncompressed/BC textures. */
+struct software_footprint {
+    uint64_t offset;
+    uint32_t format, width, height, depth, row_pitch;
+};
+_Static_assert(sizeof(struct software_footprint) == 32, "placed footprint ABI");
+static void PE_MS_ABI device_get_copyable_footprints(struct xbox_device *d,
+    const struct d3d12_resource_desc *desc, uint32_t first, uint32_t num,
+    uint64_t base, struct software_footprint *layouts, uint32_t *rows,
+    uint64_t *row_sizes, uint64_t *total)
+{
+    (void)d;
+    if (total) *total = UINT64_MAX;
+    if (!desc || !desc->width || desc->sample_count != 1) return;
+    if (!num) { if(total) *total=0; return; }
+    struct d3d12_format_block block = {1,1,1};
+    if (desc->dimension != 1) {
+        if (desc->dimension < 2 || desc->dimension > 4 || !desc->height ||
+            !desc->depth_or_array_size || !desc->mip_levels ||
+            !format_block_info(desc->format,&block)) return;
+        /* Do not guess multi-plane/packed/depth format layouts. */
+        if ((desc->format >= 19 && desc->format <= 22) ||
+            (desc->format >= 39 && desc->format <= 47) || desc->format == 55 ||
+            desc->format == 66 || desc->format == 68 || desc->format == 69 ||
+            desc->format >= 100) return;
+    }
+    uint32_t mips = desc->dimension == 1 ? 1 : desc->mip_levels;
+    uint32_t arrays = desc->dimension == 1 || desc->dimension == 4 ? 1 : desc->depth_or_array_size;
+    if ((uint64_t)first+num > (uint64_t)mips*arrays) return;
+    uint64_t cursor=base, initial=0;
+    for (uint32_t i=0;i<num;++i) {
+        uint32_t mip=(first+i)%mips;
+        uint64_t w=desc->width, h=desc->dimension<=2?1:desc->height;
+        uint64_t z=desc->dimension==4?desc->depth_or_array_size:1;
+        for (uint32_t j=0;j<mip;++j) { if(w>1)w>>=1; if(h>1)h>>=1; if(z>1)z>>=1; }
+        if (w>UINT32_MAX || h>UINT32_MAX || z>UINT32_MAX) return;
+        uint64_t row=1+(w-1)/block.width, nrows=1+(h-1)/block.height;
+        uint64_t pitch, offset, bytes, slice;
+        if (!multiply_u64(&row,block.bytes) || !align_up_u64(row,256,&pitch) ||
+            pitch>UINT32_MAX || !align_up_u64(cursor,512,&offset)) return;
+        if (!i) initial=offset;
+        slice=pitch; if(!multiply_u64(&slice,nrows)) return;
+        bytes=slice; if(!multiply_u64(&bytes,z)) return;
+        bytes-=pitch-row; cursor=offset; if(!add_u64(&cursor,bytes)) return;
+        if(layouts) layouts[i]=(struct software_footprint){offset,desc->format,(uint32_t)w,(uint32_t)h,(uint32_t)z,(uint32_t)pitch};
+        if(rows) rows[i]=(uint32_t)nrows;
+        if(row_sizes) row_sizes[i]=row;
+    }
+    if(total) *total=cursor-initial;
+}
+
 static struct xbox_device *host_create_device(void)
 {
     struct xbox_device *device = (struct xbox_device *)
@@ -3329,6 +4458,26 @@ static struct xbox_device *host_create_device(void)
     if (device == NULL)
         return NULL;
 
+    atomic_init(&device->debug_flags, 0);
+    COM_METHOD(&device->base, 7, device_get_node_count);
+    COM_METHOD(&device->base, 10, device_create_graphics_pso_pc);
+    COM_METHOD(&device->base, 11, device_create_compute_pso_pc);
+    COM_METHOD(&device->base, 12, device_create_command_list_pc);
+    COM_METHOD(&device->base, 17, device_create_cbv);
+    COM_METHOD(&device->base, 22, device_create_sampler_pc);
+    COM_METHOD(&device->base, 23, device_copy_descriptors);
+    COM_METHOD(&device->base, 29, device_create_placed_resource_pc);
+    COM_METHOD(&device->base, 38, device_get_copyable_footprints);
+    COM_METHOD(&device->base, 44, device_create_placed_resource_x);
+    COM_METHOD(&device->base, 52, device_set_debug_flags_x);
+    COM_METHOD(&device->base, 56, device_serialize_pso_x);
+    COM_METHOD(&device->base, 60, device_create_graphics_pso_x);
+    COM_METHOD(&device->base, 62, device_create_compute_pso_x);
+    COM_METHOD(&device->base, 66, device_serialize_pso_x);
+    COM_METHOD(&device->base, 71, device_create_raw_uav_x);
+    COM_METHOD(&device->base, 75, device_unregister_page_pool_x);
+    COM_METHOD(&device->base, 76, device_create_committed_resource_76);
+    COM_METHOD(&device->base, 81, device_get_frame_statistics_x);
     COM_METHOD(&device->base, 8, device_create_command_queue);
     COM_METHOD(&device->base, 9, device_create_command_allocator);
     COM_METHOD(&device->base, 14, device_create_descriptor_heap);
@@ -3361,6 +4510,7 @@ static struct xbox_device *host_create_device(void)
     COM_METHOD(&device->base, 127, device_create_committed_resource_x);
     COM_METHOD(&device->base, 133, device_create_placed_resource_x);
 
+    log_info("D3D12 COM mode: %s (all interfaces)", com_permissive() ? "permissive" : "strict");
     com_log_created(&device->base);
     return device;
 }

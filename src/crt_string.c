@@ -49,6 +49,27 @@ static char *PE_MS_ABI runtime_strncpy(char *destination, const char *source, si
     return strncpy(destination, source, count);
 }
 
+static int32_t PE_MS_ABI runtime_strncpy_s(char *destination, size_t destination_size, const char *source, size_t count)
+{
+    if (destination == NULL || source == NULL || destination_size == 0) {
+        if (destination != NULL && destination_size != 0)
+            destination[0] = '\0';
+        return 22;
+    }
+
+    size_t source_length = strnlen(source, destination_size);
+    size_t copy_length = count < source_length ? count : source_length;
+
+    if (source_length == destination_size || copy_length >= destination_size) {
+        destination[0] = '\0';
+        return 34;
+    }
+
+    memcpy(destination, source, copy_length);
+    destination[copy_length] = '\0';
+    return 0;
+}
+
 static char *PE_MS_ABI runtime_strpbrk(const char *text, const char *accept)
 {
     return (char *)strpbrk(text, accept);
@@ -132,6 +153,7 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "strcspn", runtime_strcspn, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "strncat", runtime_strncat, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "strncmp", runtime_strncmp, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "strncpy_s", runtime_strncpy_s, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "strncpy", runtime_strncpy, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "strpbrk", runtime_strpbrk, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "strtok", runtime_strtok, IAT_PATCH_FULL),

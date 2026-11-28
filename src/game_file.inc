@@ -255,6 +255,79 @@ static int32_t PE_MS_ABI GetFileTime(void *handle, void *created, void *accessed
     return 1;
 }
 
+struct guest_file_attribute_data {
+    uint32_t attributes;
+    uint32_t creation_time[2];
+    uint32_t access_time[2];
+    uint32_t write_time[2];
+    uint32_t size_high;
+    uint32_t size_low;
+};
+
+_Static_assert(sizeof(struct guest_file_attribute_data) == 36,
+               "Invalid WIN32_FILE_ATTRIBUTE_DATA layout");
+
+static int32_t PE_MS_ABI GetFileAttributesExW(
+    const uint16_t *path,
+    uint32_t level,
+    struct guest_file_attribute_data *out)
+{
+    if (!out)
+        return 0;
+
+    memset(out, 0, sizeof(*out));
+
+    if (!path || level != 0)
+        return 0;
+
+    int fd = open_game_path(path, O_PATH, 0);
+    if (fd < 0)
+        return 0;
+
+    struct statx info = {0};
+
+    int result = statx(
+        fd, "", AT_EMPTY_PATH,
+        STATX_BASIC_STATS | STATX_BTIME,
+        &info
+    );
+
+    close(fd);
+
+    if (result < 0)
+        return 0;
+
+    if (S_ISDIR(info.stx_mode)) {
+        out->attributes = 0x10; /* FILE_ATTRIBUTE_DIRECTORY */
+    } else {
+        out->attributes = 0x20; /* FILE_ATTRIBUTE_ARCHIVE */
+        out->size_high = (uint32_t)(info.stx_size >> 32);
+        out->size_low = (uint32_t)info.stx_size;
+    }
+
+    if (!(info.stx_mode & 0222))
+        out->attributes |= 0x01; /* FILE_ATTRIBUTE_READONLY */
+
+    if (info.stx_mask & STATX_BTIME)
+        store_file_time(out->creation_time, info.stx_btime);
+
+    if (info.stx_mask & STATX_ATIME)
+        store_file_time(out->access_time, info.stx_atime);
+
+    if (info.stx_mask & STATX_MTIME)
+        store_file_time(out->write_time, info.stx_mtime);
+
+    log_info(
+        "GetFileAttributesExW: caller=%p "
+        "size=%llu attributes=0x%x",
+        __builtin_return_address(0),
+        (unsigned long long)info.stx_size,
+        out->attributes
+    );
+
+    return 1;
+}
+
 /* Resolve the parent under the SSD root and mutate only its final directory entry. */
 static int local_entry_change(const uint16_t *path, int create, int directory)
 {

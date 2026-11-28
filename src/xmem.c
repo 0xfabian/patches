@@ -635,25 +635,91 @@ static int32_t PE_MS_ABI VirtualFree(void *address, size_t size, uint32_t flags)
  */
 struct default_allocation {
     void *address;
+    size_t mapped_size; /* 0 for posix_memalign blocks */
     struct default_allocation *next;
 };
 
 static struct default_allocation *default_allocations;
 
+typedef void *(PE_MS_ABI *xmem_alloc_hook_t)(size_t, uint64_t);
+typedef void (PE_MS_ABI *xmem_free_hook_t)(void *, uint64_t);
+static xmem_alloc_hook_t xmem_alloc_hook;
+static xmem_free_hook_t xmem_free_hook;
+
+static void *xmem_map_aligned(size_t size, size_t alignment, size_t *mapped_size)
+{
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    if (page == 0 || page == SIZE_MAX || (page & (page - 1)) != 0)
+        return NULL;
+    if (alignment < page)
+        alignment = page;
+    if (size > SIZE_MAX - (page - 1))
+        return NULL;
+    size_t rounded = (size + page - 1) & ~(page - 1);
+    if (rounded > SIZE_MAX - alignment)
+        return NULL;
+    size_t total = rounded + alignment;
+    void *raw = mmap(NULL, total, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED)
+        return NULL;
+    uintptr_t aligned = ((uintptr_t)raw + alignment - 1) & ~(alignment - 1);
+    size_t prefix = aligned - (uintptr_t)raw;
+    size_t suffix = total - prefix - rounded;
+    if (prefix && munmap(raw, prefix) != 0) {
+        munmap(raw, total);
+        return NULL;
+    }
+    if (suffix && munmap((void *)(aligned + rounded), suffix) != 0) {
+        munmap((void *)aligned, rounded + suffix);
+        return NULL;
+    }
+    *mapped_size = rounded;
+    return (void *)aligned;
+}
+
+
 static __attribute__((sysv_abi, noipa)) void *default_display_alloc(size_t size, uint64_t attributes)
 {
-    if (attributes != UINT64_C(0x808000) || size == 0) {
-        log_warn("XMemAllocDefault: unsupported size %#zx attributes %#llx", size, (unsigned long long)attributes);
-        return NULL;
+    const bool display_pool = attributes == UINT64_C(0x808000);
+    unsigned page_class = (unsigned)((attributes >> 14) & 3u);
+    unsigned align_log2 = (unsigned)((attributes >> 24) & 31u);
+    unsigned memory_type = (unsigned)((attributes >> 29) & 15u);
+    size_t alignment = (size_t)1 << (align_log2 < 4 ? 4 : align_log2);
+    size_t bytes = size ? size : 1;
+
+    /* Preserve the original display-pool allocation path exactly. */
+    if (display_pool) {
+        if (!size)
+            return NULL;
+        alignment = 4u << 20;
+    } else if (memory_type || page_class) {
+        size_t grain = page_class == 2 ? (size_t)0x400000 : XMEM_PAGE_SIZE;
+        if (alignment < grain)
+            alignment = grain;
+        if (bytes > SIZE_MAX - (grain - 1))
+            return NULL;
+        bytes = (bytes + grain - 1) & ~(grain - 1);
     }
 
     struct default_allocation *allocation = malloc(sizeof(*allocation));
-
-    if (allocation == NULL)
+    if (!allocation)
         return NULL;
+    allocation->mapped_size = 0;
+    allocation->address = NULL;
 
-    if (posix_memalign(&allocation->address, 4u << 20, size) != 0) {
+    if (!display_pool && (bytes >= XMEM_PAGE_SIZE || alignment >= XMEM_PAGE_SIZE)) {
+        allocation->address = xmem_map_aligned(bytes, alignment, &allocation->mapped_size);
+    } else if (posix_memalign(&allocation->address, alignment, bytes) == 0) {
+        if (!display_pool)
+            memset(allocation->address, 0, bytes);
+    } else {
+        allocation->address = NULL;
+    }
+    if (!allocation->address) {
         free(allocation);
+        log_warn("XMemAllocDefault: failed size=%#zx attributes=%#llx", size,
+                 (unsigned long long)attributes);
         return NULL;
     }
 
@@ -663,7 +729,11 @@ static __attribute__((sysv_abi, noipa)) void *default_display_alloc(size_t size,
     allocation->next = default_allocations;
     default_allocations = allocation;
     pthread_mutex_unlock(&xmem_lock);
-    log_info("XMemAllocDefault: allocated display pool %p, %#zx bytes", address, size);
+    if (display_pool)
+        log_info("XMemAllocDefault: allocated display pool %p, %#zx bytes", address, size);
+    else
+        log_info("XMemAllocDefault: size=%#zx attributes=%#llx alignment=%#zx result=%p",
+                 size, (unsigned long long)attributes, alignment, address);
     return address;
 }
 
@@ -695,7 +765,12 @@ static __attribute__((sysv_abi, noipa)) void default_display_free(void *address,
         return;
     }
 
-    free(address);
+    if (allocation->mapped_size) {
+        if (munmap(address, allocation->mapped_size) != 0)
+            log_warn("XMemFreeDefault: munmap failed address=%p errno=%d", address, errno);
+    } else {
+        free(address);
+    }
     free(allocation);
 }
 
@@ -704,7 +779,38 @@ static void PE_MS_ABI XMemFreeDefault(void *address, uint64_t attributes)
     default_display_free(address, attributes);
 }
 
+static void *PE_MS_ABI XMemAlloc(size_t size, uint64_t attributes)
+{
+    pthread_mutex_lock(&xmem_lock);
+    xmem_alloc_hook_t hook = xmem_alloc_hook;
+    pthread_mutex_unlock(&xmem_lock);
+    return hook ? hook(size, attributes) : XMemAllocDefault(size, attributes);
+}
+
+static void PE_MS_ABI XMemFree(void *address, uint64_t attributes)
+{
+    pthread_mutex_lock(&xmem_lock);
+    xmem_free_hook_t hook = xmem_free_hook;
+    pthread_mutex_unlock(&xmem_lock);
+    if (hook)
+        hook(address, attributes);
+    else
+        XMemFreeDefault(address, attributes);
+}
+
+static void PE_MS_ABI XMemSetAllocationHooks(xmem_alloc_hook_t alloc, xmem_free_hook_t release)
+{
+    pthread_mutex_lock(&xmem_lock);
+    xmem_alloc_hook = alloc;
+    xmem_free_hook = alloc ? release : NULL;
+    pthread_mutex_unlock(&xmem_lock);
+    log_info("XMemSetAllocationHooks: %s", alloc ? "installed" : "cleared");
+}
+
 static const struct iat_patch_export exports[] = {
+    IAT_PATCH_EXPORT("xmem.dll", "XMemAlloc", XMemAlloc, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("xmem.dll", "XMemFree", XMemFree, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("xmem.dll", "XMemSetAllocationHooks", XMemSetAllocationHooks, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("xmem.dll", "XMemAllocDefault", XMemAllocDefault, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("xmem.dll", "XMemFreeDefault", XMemFreeDefault, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("xmem.dll", "XMemVirtualAlloc", XMemVirtualAlloc, IAT_PATCH_PARTIAL),

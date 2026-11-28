@@ -2076,6 +2076,7 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-core-libraryloader-l1-2-0.dll", "GetProcAddress", GetProcAddress, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-libraryloader-l1-2-0.dll", "GetModuleFileNameA", GetModuleFileNameA, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-libraryloader-l1-2-0.dll", "GetModuleFileNameW", GetModuleFileNameW, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "GetFileAttributesExW", GetFileAttributesExW, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };
 
