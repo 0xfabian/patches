@@ -1,0 +1,585 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <ctype.h>
+#include <inttypes.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <iat_patch.h>
+#include <log.h>
+
+typedef int32_t(PE_MS_ABI *pe_initializer_fn)(void);
+typedef void(PE_MS_ABI *pe_void_initializer_fn)(void);
+typedef void(PE_MS_ABI *pe_thread_exit_callback_fn)(void);
+
+static _Atomic int32_t crt_app_type;
+static _Atomic int32_t crt_file_mode = 0x4000;
+static _Atomic int32_t crt_new_mode;
+static int32_t crt_commit_mode;
+static _Atomic int32_t crt_narrow_argv_mode;
+static _Thread_local int32_t crt_thread_locale_mode = 2;
+static char **crt_argv_pointer;
+static int32_t crt_argc;
+static char *crt_environment[] = {NULL};
+static int crt_arguments_initialized;
+static char crt_command_line_a[32768];
+static pthread_once_t crt_command_line_once = PTHREAD_ONCE_INIT;
+static void(PE_MS_ABI *crt_exit_callbacks[256])(void);
+static size_t crt_exit_callback_count;
+static _Thread_local pe_thread_exit_callback_fn crt_thread_exit_callbacks[256];
+static _Thread_local size_t crt_thread_exit_callback_count;
+
+static int32_t PE_MS_ABI _initterm_e(pe_initializer_fn *first, pe_initializer_fn *last)
+{
+    pe_initializer_fn *volatile cursor = first;
+    pe_initializer_fn *volatile end = last;
+    size_t invoked = 0;
+
+    log_info("CRT fallible initializer table started");
+
+    while (cursor != end) {
+        pe_initializer_fn initializer = *cursor;
+        cursor += 1;
+
+        if (initializer == NULL)
+            continue;
+
+        int32_t result = initializer();
+        ++invoked;
+
+        if (result != 0) {
+            log_warn("CRT fallible initializer #%zu returned 0x%08" PRIx32, invoked, (uint32_t)result);
+            return result;
+        }
+    }
+
+    log_info("CRT fallible initializer table completed: %zu callbacks", invoked);
+
+    return 0;
+}
+
+static void PE_MS_ABI _initterm(pe_void_initializer_fn *first, pe_void_initializer_fn *last)
+{
+    pe_void_initializer_fn *volatile cursor = first;
+    pe_void_initializer_fn *volatile end = last;
+    size_t invoked = 0;
+
+    log_info("CRT initializer table started");
+
+    while (cursor != end) {
+        pe_void_initializer_fn initializer = *cursor;
+        cursor += 1;
+
+        if (initializer != NULL) {
+            initializer();
+            ++invoked;
+        }
+    }
+
+    log_info("CRT initializer table completed: %zu callbacks", invoked);
+}
+
+static void *PE_MS_ABI runtime_memset(void *destination, int value, size_t size)
+{
+    return memset(destination, value, size);
+}
+
+static void *PE_MS_ABI runtime_memcpy(void *destination, const void *source, size_t size)
+{
+    return memcpy(destination, source, size);
+}
+
+static void *PE_MS_ABI runtime_memmove(void *destination, const void *source, size_t size)
+{
+    return memmove(destination, source, size);
+}
+
+static void *PE_MS_ABI runtime_memchr(const void *memory, int value, size_t size)
+{
+    return memchr(memory, value, size);
+}
+
+static int32_t PE_MS_ABI runtime_memcmp(const void *left, const void *right, size_t size)
+{
+    return memcmp(left, right, size);
+}
+
+static char *PE_MS_ABI runtime_strchr(const char *text, int value)
+{
+    return (char *)strchr(text, value);
+}
+
+static char *PE_MS_ABI runtime_strrchr(const char *text, int value)
+{
+    return (char *)strrchr(text, value);
+}
+
+static char *PE_MS_ABI runtime_strstr(const char *text, const char *needle)
+{
+    return (char *)strstr(text, needle);
+}
+
+static uint16_t *PE_MS_ABI runtime_wcsrchr(const uint16_t *text, int value)
+{
+    if (text == NULL || value < 0 || value > UINT16_MAX)
+        return NULL;
+
+    uint16_t character = (uint16_t)value;
+    const uint16_t *match = NULL;
+
+    do {
+        if (*text == character)
+            match = text;
+    } while (*text++ != 0);
+
+    return (uint16_t *)match;
+}
+
+static size_t PE_MS_ABI runtime_strlen(const char *text)
+{
+    return strlen(text);
+}
+
+static size_t PE_MS_ABI runtime_wcslen(const uint16_t *text)
+{
+    const uint16_t *cursor = text;
+
+    while (*cursor != 0)
+        ++cursor;
+
+    return (size_t)(cursor - text);
+}
+
+static int32_t PE_MS_ABI runtime_strnicmp(const char *left, const char *right, size_t count)
+{
+    for (size_t index = 0; index < count; ++index) {
+        int left_value = tolower((unsigned char)left[index]);
+        int right_value = tolower((unsigned char)right[index]);
+
+        if (left_value != right_value)
+            return left_value - right_value;
+
+        if (left_value == '\0')
+            return 0;
+    }
+
+    return 0;
+}
+
+static int32_t PE_MS_ABI runtime_strcmp(const char *left, const char *right)
+{
+    return strcmp(left, right);
+}
+
+static void PE_MS_ABI _set_app_type(int32_t app_type)
+{
+    atomic_store_explicit(&crt_app_type, app_type, memory_order_relaxed);
+}
+
+static int32_t PE_MS_ABI _set_fmode(int32_t mode)
+{
+    if (mode != 0x4000 && mode != 0x8000 && mode != 0x10000)
+        return 22;
+
+    atomic_store_explicit(&crt_file_mode, mode, memory_order_relaxed);
+
+    return 0;
+}
+
+static int32_t PE_MS_ABI _set_new_mode(int32_t mode)
+{
+    if (mode != 0 && mode != 1)
+        return -1;
+
+    return atomic_exchange_explicit(&crt_new_mode, mode, memory_order_relaxed);
+}
+
+static int32_t *PE_MS_ABI __p__commode(void)
+{
+    return &crt_commit_mode;
+}
+
+static int32_t PE_MS_ABI _crt_atexit(void(PE_MS_ABI *callback)(void))
+{
+    if (callback == NULL || crt_exit_callback_count == sizeof(crt_exit_callbacks) / sizeof(crt_exit_callbacks[0]))
+        return -1;
+
+    crt_exit_callbacks[crt_exit_callback_count++] = callback;
+
+    return 0;
+}
+
+static __attribute__((sysv_abi, noipa)) int32_t host_register_thread_exit_callback(pe_thread_exit_callback_fn callback)
+{
+    if (callback == NULL || crt_thread_exit_callback_count == sizeof(crt_thread_exit_callbacks) / sizeof(crt_thread_exit_callbacks[0]))
+        return -1;
+
+    crt_thread_exit_callbacks[crt_thread_exit_callback_count++] = callback;
+
+    return 0;
+}
+
+static int32_t PE_MS_ABI _register_thread_local_exe_atexit_callback(pe_thread_exit_callback_fn callback)
+{
+    return host_register_thread_exit_callback(callback);
+}
+
+static int32_t PE_MS_ABI _configure_narrow_argv(int32_t mode)
+{
+    atomic_store_explicit(&crt_narrow_argv_mode, mode, memory_order_relaxed);
+
+    return 0;
+}
+
+static __attribute__((sysv_abi, noipa)) int32_t host_configthreadlocale(int32_t mode)
+{
+    int32_t previous_mode = crt_thread_locale_mode;
+
+    if (mode == 0)
+        return previous_mode;
+
+    if (mode != 1 && mode != 2)
+        return -1;
+
+    crt_thread_locale_mode = mode;
+
+    return previous_mode;
+}
+
+static int32_t PE_MS_ABI _configthreadlocale(int32_t mode)
+{
+    return host_configthreadlocale(mode);
+}
+
+static bool is_command_line_space(char value)
+{
+    return value == ' ' || value == '\t';
+}
+
+static bool command_line_append_char(size_t *length, char value)
+{
+    if (*length + 1 >= sizeof(crt_command_line_a))
+        return false;
+
+    crt_command_line_a[(*length)++] = value;
+
+    return true;
+}
+
+static bool command_line_append_repeated(size_t *length, char value, size_t count)
+{
+    for (size_t index = 0; index < count; ++index) {
+        if (!command_line_append_char(length, value))
+            return false;
+    }
+
+    return true;
+}
+
+static bool command_line_append_quoted_program_name(size_t *length, const char *program_name)
+{
+    if (!command_line_append_char(length, '"'))
+        return false;
+
+    const char *cursor = program_name;
+
+    while (*cursor != '\0') {
+        size_t backslash_count = 0;
+
+        while (cursor[backslash_count] == '\\')
+            ++backslash_count;
+
+        cursor += backslash_count;
+
+        if (*cursor == '\0') {
+            if (!command_line_append_repeated(length, '\\', backslash_count * 2))
+                return false;
+
+            break;
+        }
+
+        if (*cursor == '"') {
+            if (!command_line_append_repeated(length, '\\', backslash_count * 2 + 1) || !command_line_append_char(length, '"'))
+                return false;
+
+            ++cursor;
+            continue;
+        }
+
+        if (!command_line_append_repeated(length, '\\', backslash_count))
+            return false;
+
+        if (!command_line_append_char(length, *cursor++))
+            return false;
+    }
+
+    if (!command_line_append_char(length, '"'))
+        return false;
+
+    return true;
+}
+
+static void initialize_command_line_a(void)
+{
+    const char *program_name = getenv("PE_LOADER_ARGV0");
+    const char *arguments = getenv("PE_LOADER_ARGS");
+
+    if (program_name == NULL)
+        program_name = "";
+
+    if (arguments == NULL)
+        arguments = "";
+
+    size_t length = 0;
+
+    if (!command_line_append_quoted_program_name(&length, program_name)) {
+        crt_command_line_a[0] = '\0';
+        return;
+    }
+
+    if (*arguments != '\0' && !command_line_append_char(&length, ' ')) {
+        crt_command_line_a[0] = '\0';
+        return;
+    }
+
+    size_t argument_length = strlen(arguments);
+
+    if (argument_length >= sizeof(crt_command_line_a) - length) {
+        crt_command_line_a[0] = '\0';
+        return;
+    }
+
+    memcpy(&crt_command_line_a[length], arguments, argument_length + 1);
+}
+
+static char *PE_MS_ABI GetCommandLineA(void)
+{
+    (void)pthread_once(&crt_command_line_once, initialize_command_line_a);
+
+    return crt_command_line_a;
+}
+
+static char *PE_MS_ABI _get_narrow_winmain_command_line(void)
+{
+    char *cursor = GetCommandLineA();
+    int in_quotes = 0;
+
+    while (*cursor != '\0') {
+        if (*cursor == ' ' || *cursor == '\t') {
+            if (!in_quotes)
+                break;
+
+            ++cursor;
+            continue;
+        }
+
+        if (*cursor == '\\') {
+            size_t backslashes = 0;
+
+            while (cursor[backslashes] == '\\')
+                ++backslashes;
+
+            cursor += backslashes;
+
+            if (*cursor == '"') {
+                if ((backslashes & 1u) == 0)
+                    in_quotes = !in_quotes;
+
+                ++cursor;
+            }
+
+            continue;
+        }
+
+        if (*cursor == '"')
+            in_quotes = !in_quotes;
+
+        ++cursor;
+    }
+
+    while (*cursor == ' ' || *cursor == '\t')
+        ++cursor;
+
+    return cursor;
+}
+
+static size_t parse_windows_arguments(char *text, char **arguments, size_t capacity)
+{
+    char *read = text;
+    char *write = text;
+    size_t count = 0;
+
+    while (*read != '\0') {
+        while (is_command_line_space(*read))
+            ++read;
+
+        if (*read == '\0')
+            break;
+
+        if (count >= capacity)
+            return SIZE_MAX;
+
+        arguments[count++] = write;
+        bool quoted = false;
+
+        while (*read != '\0') {
+            size_t backslash_count = 0;
+
+            while (read[backslash_count] == '\\')
+                ++backslash_count;
+
+            read += backslash_count;
+
+            if (*read == '"') {
+                for (size_t index = 0; index < backslash_count / 2; ++index)
+                    *write++ = '\\';
+
+                if ((backslash_count & 1u) != 0) {
+                    *write++ = '"';
+                    ++read;
+                } else {
+                    ++read;
+
+                    if (quoted && *read == '"') {
+                        *write++ = '"';
+                        ++read;
+                    } else {
+                        quoted = !quoted;
+                    }
+                }
+
+                continue;
+            }
+
+            for (size_t index = 0; index < backslash_count; ++index)
+                *write++ = '\\';
+
+            if (*read == '\0')
+                break;
+
+            if (!quoted && is_command_line_space(*read)) {
+                while (is_command_line_space(*read))
+                    ++read;
+
+                break;
+            }
+
+            *write++ = *read++;
+        }
+
+        *write++ = '\0';
+    }
+
+    arguments[count] = NULL;
+
+    return count;
+}
+
+static int initialize_crt_arguments(void)
+{
+    if (crt_arguments_initialized)
+        return 0;
+
+    const char *argv0 = getenv("PE_LOADER_ARGV0");
+    const char *raw_arguments = getenv("PE_LOADER_ARGS");
+
+    if (argv0 == NULL)
+        argv0 = "";
+
+    if (raw_arguments == NULL)
+        raw_arguments = "";
+
+    size_t arguments_size = strlen(raw_arguments);
+
+    if (arguments_size > 32767)
+        return -1;
+
+    char *arguments_copy = malloc(arguments_size + 1);
+    size_t argument_capacity = arguments_size + 1;
+    char **argument_vector = calloc(argument_capacity + 2, sizeof(*argument_vector));
+    char *program_name = strdup(argv0);
+
+    if (arguments_copy == NULL || argument_vector == NULL || program_name == NULL) {
+        free(arguments_copy);
+        free(argument_vector);
+        free(program_name);
+        return -1;
+    }
+
+    memcpy(arguments_copy, raw_arguments, arguments_size + 1);
+    argument_vector[0] = program_name;
+    size_t parsed_count = parse_windows_arguments(arguments_copy, &argument_vector[1], argument_capacity);
+
+    if (parsed_count == SIZE_MAX || parsed_count >= INT32_MAX) {
+        free(arguments_copy);
+        free(argument_vector);
+        free(program_name);
+        return -1;
+    }
+
+    crt_argv_pointer = argument_vector;
+    crt_argc = (int32_t)parsed_count + 1;
+    crt_arguments_initialized = 1;
+
+    return 0;
+}
+
+static int32_t PE_MS_ABI _initialize_narrow_environment(void)
+{
+    (void)crt_environment;
+
+    return initialize_crt_arguments() == 0 ? 0 : 12;
+}
+
+static char ***PE_MS_ABI __p___argv(void)
+{
+    (void)initialize_crt_arguments();
+
+    return &crt_argv_pointer;
+}
+
+static int32_t *PE_MS_ABI __p___argc(void)
+{
+    (void)initialize_crt_arguments();
+
+    return &crt_argc;
+}
+
+static const struct iat_patch_export exports[] = {
+    IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm_e", _initterm_e, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm", _initterm, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("VCRUNTIME140.dll", "memset", runtime_memset, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("VCRUNTIME140.dll", "memcpy", runtime_memcpy, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("VCRUNTIME140.dll", "memmove", runtime_memmove, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("VCRUNTIME140.dll", "memchr", runtime_memchr, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("VCRUNTIME140.dll", "memcmp", runtime_memcmp, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("VCRUNTIME140.dll", "strchr", runtime_strchr, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("VCRUNTIME140.dll", "strrchr", runtime_strrchr, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("VCRUNTIME140.dll", "strstr", runtime_strstr, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("VCRUNTIME140.dll", "wcsrchr", runtime_wcsrchr, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "strlen", runtime_strlen, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "wcslen", runtime_wcslen, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "_strnicmp", runtime_strnicmp, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "strcmp", runtime_strcmp, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-core-processenvironment-l1-1-0.dll", "GetCommandLineA", GetCommandLineA, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_get_narrow_winmain_command_line", _get_narrow_winmain_command_line, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_set_app_type", _set_app_type, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "_set_fmode", _set_fmode, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-heap-l1-1-0.dll", "_set_new_mode", _set_new_mode, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__p__commode", __p__commode, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_crt_atexit", _crt_atexit, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_register_thread_local_exe_atexit_callback", _register_thread_local_exe_atexit_callback, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_configure_narrow_argv", _configure_narrow_argv, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-locale-l1-1-0.dll", "_configthreadlocale", _configthreadlocale, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_initialize_narrow_environment", _initialize_narrow_environment, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "__p___argv", __p___argv, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "__p___argc", __p___argc, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT_END,
+};
+
+IAT_PATCH_MODULE(exports);

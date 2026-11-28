@@ -1,0 +1,578 @@
+#define _GNU_SOURCE
+
+#include <ctype.h>
+#include <inttypes.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <log.h>
+
+#include <iat_patch.h>
+
+struct format_output {
+    char *buffer;
+    size_t capacity;
+    size_t length;
+};
+
+union format_argument {
+    uint64_t bits;
+    int64_t signed_value;
+    uint64_t unsigned_value;
+    void *pointer;
+    double floating_value;
+};
+
+static void output_append(struct format_output *output, const char *text, size_t length)
+{
+    if (output->length < output->capacity) {
+        size_t available = output->capacity - output->length;
+        size_t copied = length < available ? length : available;
+        memcpy(output->buffer + output->length, text, copied);
+    }
+
+    output->length += length;
+}
+
+static size_t utf16_to_utf8(char *output, size_t capacity, const uint16_t *input)
+{
+    size_t length = 0;
+
+    if (input == NULL)
+        return 0;
+
+    while (*input != 0) {
+        uint32_t codepoint = *input++;
+
+        if (codepoint >= 0xd800 && codepoint <= 0xdbff && *input >= 0xdc00 && *input <= 0xdfff) {
+            codepoint = 0x10000 + ((codepoint - 0xd800) << 10) + (*input++ - 0xdc00);
+        } else if (codepoint >= 0xd800 && codepoint <= 0xdfff) {
+            codepoint = 0xfffd;
+        }
+
+        char encoded[4];
+        size_t encoded_length;
+
+        if (codepoint <= 0x7f) {
+            encoded[0] = (char)codepoint;
+            encoded_length = 1;
+        } else if (codepoint <= 0x7ff) {
+            encoded[0] = (char)(0xc0 | (codepoint >> 6));
+            encoded[1] = (char)(0x80 | (codepoint & 0x3f));
+            encoded_length = 2;
+        } else if (codepoint <= 0xffff) {
+            encoded[0] = (char)(0xe0 | (codepoint >> 12));
+            encoded[1] = (char)(0x80 | ((codepoint >> 6) & 0x3f));
+            encoded[2] = (char)(0x80 | (codepoint & 0x3f));
+            encoded_length = 3;
+        } else {
+            encoded[0] = (char)(0xf0 | (codepoint >> 18));
+            encoded[1] = (char)(0x80 | ((codepoint >> 12) & 0x3f));
+            encoded[2] = (char)(0x80 | ((codepoint >> 6) & 0x3f));
+            encoded[3] = (char)(0x80 | (codepoint & 0x3f));
+            encoded_length = 4;
+        }
+
+        if (length + encoded_length > capacity)
+            break;
+
+        memcpy(output + length, encoded, encoded_length);
+        length += encoded_length;
+    }
+
+    if (capacity != 0)
+        output[length < capacity ? length : capacity - 1] = '\0';
+
+    return length;
+}
+
+static int format_conversion(struct format_output *output, const char *specification, char conversion, char length_modifier, union format_argument argument)
+{
+    char temporary[4096];
+    int result;
+
+    if (conversion == 's' && length_modifier == 'l') {
+        char wide_string[4096];
+        (void)utf16_to_utf8(wide_string, sizeof(wide_string), argument.pointer);
+
+        char narrow_specification[128];
+        size_t narrow_length = 0;
+
+        for (const char *cursor = specification; *cursor != '\0'; ++cursor) {
+            if (*cursor == 'l' && cursor[1] == 's')
+                continue;
+
+            narrow_specification[narrow_length++] = *cursor;
+        }
+
+        narrow_specification[narrow_length] = '\0';
+        result = snprintf(temporary, sizeof(temporary), narrow_specification, wide_string);
+
+        if (result < 0)
+            return result;
+
+        size_t used = (size_t)result;
+        if (used >= sizeof(temporary))
+            used = sizeof(temporary) - 1;
+        output_append(output, temporary, used);
+        output->length += (size_t)result - used;
+        return result;
+    }
+
+    if (conversion == 's') {
+        result = snprintf(temporary, sizeof(temporary), specification, (const char *)argument.pointer);
+    } else if (conversion == 'c') {
+        result = snprintf(temporary, sizeof(temporary), specification, (int)argument.bits);
+    } else if (conversion == 'p') {
+        result = snprintf(temporary, sizeof(temporary), specification, argument.pointer);
+    } else if (strchr("di", conversion) != NULL) {
+        if (length_modifier == 'q' || length_modifier == 'z' || length_modifier == 'j' || length_modifier == 't')
+            result = snprintf(temporary, sizeof(temporary), specification, (long long)argument.signed_value);
+        else
+            result = snprintf(temporary, sizeof(temporary), specification, (int)argument.signed_value);
+    } else if (strchr("uoxX", conversion) != NULL) {
+        if (length_modifier == 'q' || length_modifier == 'z' || length_modifier == 'j' || length_modifier == 't')
+            result = snprintf(temporary, sizeof(temporary), specification, (unsigned long long)argument.unsigned_value);
+        else
+            result = snprintf(temporary, sizeof(temporary), specification, (unsigned int)argument.unsigned_value);
+    } else if (strchr("fFeEgGaA", conversion) != NULL) {
+        result = snprintf(temporary, sizeof(temporary), specification, argument.floating_value);
+    } else {
+        return -1;
+    }
+
+    if (result < 0)
+        return result;
+
+    size_t used = (size_t)result;
+    if (used >= sizeof(temporary))
+        used = sizeof(temporary) - 1;
+    output_append(output, temporary, used);
+    output->length += (size_t)result - used;
+
+    return result;
+}
+
+static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *buffer, size_t buffer_count, const char *format, void *locale, const uint64_t *arguments)
+{
+    (void)options;
+    (void)locale;
+
+    if (buffer == NULL || format == NULL || arguments == NULL || buffer_count == 0)
+        return -1;
+
+    struct format_output output = {
+        .buffer = buffer,
+        .capacity = buffer_count - 1,
+        .length = 0,
+    };
+    size_t argument_index = 0;
+
+    for (const char *cursor = format; *cursor != '\0';) {
+        if (*cursor != '%') {
+            output_append(&output, cursor, 1);
+            ++cursor;
+            continue;
+        }
+
+        const char *token_start = cursor++;
+
+        if (*cursor == '%') {
+            output_append(&output, "%", 1);
+            ++cursor;
+            continue;
+        }
+
+        char specification[128];
+        size_t spec_length = 0;
+        specification[spec_length++] = '%';
+
+        while (strchr("-+ #0'", *cursor) != NULL && *cursor != '\0')
+            specification[spec_length++] = *cursor++;
+
+        if (*cursor == '*') {
+            int32_t width = (int32_t)arguments[argument_index++];
+            ++cursor;
+
+            if (width < 0) {
+                specification[spec_length++] = '-';
+                width = width == INT32_MIN ? 4096 : -width;
+            }
+
+            if (width > 4096)
+                width = 4096;
+
+            spec_length += (size_t)snprintf(specification + spec_length, sizeof(specification) - spec_length, "%d", width);
+        } else {
+            while (isdigit((unsigned char)*cursor) && spec_length + 1 < sizeof(specification))
+                specification[spec_length++] = *cursor++;
+        }
+
+        if (*cursor == '.') {
+            specification[spec_length++] = *cursor++;
+
+            if (*cursor == '*') {
+                int32_t precision = (int32_t)arguments[argument_index++];
+                ++cursor;
+
+                if (precision < 0) {
+                    --spec_length;
+                } else {
+                    if (precision > 4096)
+                        precision = 4096;
+                    spec_length += (size_t)snprintf(specification + spec_length, sizeof(specification) - spec_length, "%d", precision);
+                }
+            } else {
+                while (isdigit((unsigned char)*cursor) && spec_length + 1 < sizeof(specification))
+                    specification[spec_length++] = *cursor++;
+            }
+        }
+
+        char length_modifier = '\0';
+
+        if (cursor[0] == 'h' && cursor[1] == 'h') {
+            length_modifier = 'H';
+            cursor += 2;
+        } else if (cursor[0] == 'l' && cursor[1] == 'l') {
+            length_modifier = 'q';
+            cursor += 2;
+        } else if (cursor[0] == 'I' && cursor[1] == '6' && cursor[2] == '4') {
+            length_modifier = 'q';
+            cursor += 3;
+        } else if (cursor[0] == 'I' && cursor[1] == '3' && cursor[2] == '2') {
+            length_modifier = '\0';
+            cursor += 3;
+        } else if (strchr("hlzjtLw", *cursor) != NULL && *cursor != '\0') {
+            length_modifier = *cursor++;
+        }
+
+        char conversion = *cursor;
+
+        if (conversion == '\0') {
+            output_append(&output, token_start, strlen(token_start));
+            break;
+        }
+
+        ++cursor;
+
+        if (length_modifier == 'q') {
+            specification[spec_length++] = 'l';
+            specification[spec_length++] = 'l';
+        } else if (length_modifier == 'H') {
+            specification[spec_length++] = 'h';
+            specification[spec_length++] = 'h';
+        } else if (length_modifier == 'h') {
+            specification[spec_length++] = 'h';
+        } else if (length_modifier == 'h' || length_modifier == 'l') {
+            if (strchr("diuoxX", conversion) != NULL) {
+                if (length_modifier == 'l') {
+                    conversion = conversion;
+                } else {
+                    specification[spec_length++] = length_modifier;
+                }
+            } else if (strchr("sScC", conversion) != NULL && length_modifier == 'l') {
+                length_modifier = 'l';
+            }
+        } else if (strchr("zjt", length_modifier) != NULL) {
+            specification[spec_length++] = 'l';
+            specification[spec_length++] = 'l';
+        } else if (length_modifier == 'L') {
+            length_modifier = '\0';
+        } else if (length_modifier == 'w') {
+            length_modifier = 'l';
+        }
+
+        if (conversion == 'S') {
+            conversion = 's';
+            length_modifier = 'l';
+        } else if (conversion == 'C') {
+            conversion = 'c';
+            length_modifier = 'l';
+        }
+
+        specification[spec_length++] = conversion;
+        specification[spec_length] = '\0';
+
+        if (conversion == 'n') {
+            void *target = (void *)(uintptr_t)arguments[argument_index++];
+
+            if (target != NULL) {
+                if (length_modifier == 'h')
+                    *(short *)target = (short)output.length;
+                else if (length_modifier == 'l')
+                    *(int32_t *)target = (int32_t)output.length;
+                else if (length_modifier == 'q')
+                    *(int64_t *)target = (int64_t)output.length;
+                else
+                    *(int32_t *)target = (int32_t)output.length;
+            }
+
+            continue;
+        }
+
+        union format_argument argument = {.bits = arguments[argument_index++]};
+
+        if (strchr("fFeEgGaA", conversion) != NULL) {
+            uint64_t bits = argument.bits;
+            memcpy(&argument.floating_value, &bits, sizeof(argument.floating_value));
+        }
+
+        if (strchr("di", conversion) != NULL) {
+            if (length_modifier == '\0' || length_modifier == 'H' || length_modifier == 'h' || length_modifier == 'l')
+                argument.signed_value = (int32_t)argument.bits;
+        }
+
+        if (length_modifier == 'l' && strchr("diuoxX", conversion) != NULL) {
+            specification[spec_length - 1] = conversion;
+            specification[spec_length] = '\0';
+        }
+
+        int result = format_conversion(&output, specification, conversion, length_modifier, argument);
+
+        if (result < 0) {
+            output_append(&output, token_start, (size_t)(cursor - token_start));
+        }
+    }
+
+    buffer[output.length < buffer_count ? output.length : buffer_count - 1] = '\0';
+
+    if (output.length >= buffer_count)
+        return -1;
+
+    return output.length > INT32_MAX ? -1 : (int32_t)output.length;
+}
+
+static int host_vsscanf(
+    const char *input,
+    const char *format,
+    const uint64_t *arguments)
+{
+    struct {
+        unsigned int gp_offset;
+        unsigned int fp_offset;
+        void *overflow_arg_area;
+        void *reg_save_area;
+    } state = {
+        .gp_offset = 48,
+        .fp_offset = 176,
+        .overflow_arg_area = (void *)arguments,
+        .reg_save_area = NULL,
+    };
+
+    va_list ap;
+
+    _Static_assert(sizeof(ap) == sizeof(state),
+                   "Unexpected SysV va_list layout");
+
+    memcpy(&ap, &state, sizeof(ap));
+
+    int result = vsscanf(input, format, ap);
+
+    va_end(ap);
+
+    return result;
+}
+
+static int translate_scan_format(
+    char *output,
+    const char *format)
+{
+    const char *p = format;
+    char *out = output;
+
+    while (*p) {
+        if (*p != '%') {
+            *out++ = *p++;
+            continue;
+        }
+
+        *out++ = *p++;
+
+        if (*p == '%') {
+            *out++ = *p++;
+            continue;
+        }
+
+        if (*p == '*')
+            *out++ = *p++;
+
+        while (isdigit((unsigned char)*p))
+            *out++ = *p++;
+
+        char length = 0;
+
+        if (strncmp(p, "I64", 3) == 0) {
+            length = 'q';
+            p += 3;
+        } else if (strncmp(p, "I32", 3) == 0) {
+            p += 3;
+        } else if (strncmp(p, "ll", 2) == 0) {
+            length = 'q';
+            p += 2;
+        } else if (strncmp(p, "hh", 2) == 0) {
+            length = 'H';
+            p += 2;
+        } else if (*p && strchr("hlLjztI", *p)) {
+            length = *p++;
+        }
+
+        char conversion = *p;
+
+        if (!conversion)
+            return -1;
+
+        ++p;
+
+        if (strchr("diuoxXn", conversion)) {
+            switch (length) {
+            case 'q':
+            case 'I':
+                *out++ = 'l';
+                *out++ = 'l';
+                break;
+            case 'H':
+                *out++ = 'h';
+                *out++ = 'h';
+                break;
+            case 'h':
+            case 'j':
+            case 'z':
+            case 't':
+                *out++ = length;
+                break;
+            case 'l':
+            case 0:
+                break;
+            default:
+                return -1;
+            }
+        } else if (strchr("fFeEgGaA", conversion)) {
+            if (length == 'l' || length == 'L')
+                *out++ = 'l';
+            else if (length)
+                return -1;
+        } else if (strchr("sc[", conversion)) {
+            if (length && length != 'h')
+                return -1;
+        } else if (conversion == 'p') {
+            if (length)
+                return -1;
+        } else {
+            return -1;
+        }
+
+        *out++ = conversion;
+
+        if (conversion == '[') {
+            if (*p == '^')
+                *out++ = *p++;
+
+            if (*p == ']')
+                *out++ = *p++;
+
+            while (*p && *p != ']')
+                *out++ = *p++;
+
+            if (!*p)
+                return -1;
+
+            *out++ = *p++;
+        }
+    }
+
+    *out = '\0';
+    return 0;
+}
+
+static int32_t PE_MS_ABI runtime_stdio_common_vsscanf(
+    uint64_t options,
+    const char *input,
+    size_t input_count,
+    const char *format,
+    void *locale,
+    const uint64_t *arguments)
+{
+    if (!input || !format)
+        return -1;
+
+    log_dbg(
+        "vsscanf: caller=%p options=0x%lx "
+        "format=\"%s\" input_count=%zu",
+        __builtin_return_address(0),
+        (unsigned long)options,
+        format,
+        input_count
+    );
+
+    /* Secure scanf variants have additional arguments. */
+    if ((options & 1) || locale != NULL) {
+        log_err("vsscanf: unsupported options or locale");
+        return -1;
+    }
+
+    char native_format[512];
+
+    if (strlen(format) >= sizeof(native_format) / 2)
+        return -1;
+
+    if (translate_scan_format(native_format, format) < 0) {
+        log_err("vsscanf: unsupported format \"%s\"", format);
+        return -1;
+    }
+
+    char *temporary = NULL;
+
+    if (input_count != SIZE_MAX) {
+        size_t length = strnlen(input, input_count);
+
+        temporary = malloc(length + 1);
+        if (!temporary)
+            return -1;
+
+        memcpy(temporary, input, length);
+        temporary[length] = '\0';
+
+        input = temporary;
+    }
+
+    log_dbg("vsscanf: input=\"%.256s\" native_format=\"%s\"",
+            input, native_format);
+
+    int result = host_vsscanf(
+        input,
+        native_format,
+        arguments
+    );
+
+    log_dbg("vsscanf: result=%d", result);
+
+    free(temporary);
+
+    return result;
+}
+
+static int32_t PE_MS_ABI runtime_stdio_common_vswprintf_s(uint64_t options, uint16_t *buffer, size_t buffer_count, const uint16_t *format, void *locale, const uint64_t *arguments)
+{
+    (void)options;
+    (void)format;
+    (void)locale;
+    (void)arguments;
+
+    if (buffer != NULL && buffer_count != 0)
+        buffer[0] = 0;
+
+    return -1;
+}
+
+static const struct iat_patch_export exports[] = {
+    IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsprintf", runtime_stdio_common_vsprintf, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswprintf_s", runtime_stdio_common_vswprintf_s, IAT_PATCH_ERROR_STUB),
+    IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsscanf", runtime_stdio_common_vsscanf, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT_END,
+};
+
+IAT_PATCH_MODULE(exports);

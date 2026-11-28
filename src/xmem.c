@@ -1,0 +1,596 @@
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <iat_patch.h>
+#include <log.h>
+
+#define XMEM_PAGE_SIZE ((size_t)0x10000)
+#define XMEM_PFN_STRIDE ((uintptr_t)16)
+#define XMEM_MEM_COMMIT 0x1000u
+#define XMEM_MEM_RESERVE 0x2000u
+#define XMEM_MEM_REPLACE_PLACEHOLDER 0x4000u
+#define XMEM_MEM_RELEASE 0x8000u
+#define XMEM_MEM_PRESERVE_PLACEHOLDER 0x0002u
+#define XMEM_MEM_RESERVE_PLACEHOLDER 0x40000u
+
+/*
+ * CPU-only implementation of Xbox physical memory. A synthetic PFN is
+ * expressed in 4 KiB units, while each allocation entry represents 64 KiB.
+ * PFNs identify offsets in a shared, sparse memfd, not host physical RAM.
+ *
+ * The observed 0x280 allocation mode is supported. Other modes, GPU memory,
+ * cache attributes and GPU-specific allocation flags are not implemented.
+ * Untouched placeholders can be split, replaced in place and released.
+ * Reserve-only replacements remain inaccessible until mapped or committed.
+ * Freed PFNs are invalidated but backing offsets are not reused
+ * or reclaimed yet. Unmap before freeing.
+ */
+struct xmem_region {
+    uintptr_t base;
+    size_t size;
+    int protection;
+    uint32_t flags;
+    bool untouched_placeholder;
+    struct xmem_region *next;
+};
+
+static pthread_mutex_t xmem_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct xmem_region *xmem_regions;
+static int physical_fd = -1;
+static unsigned char *physical_live;
+static size_t physical_count;
+
+static int xmem_protection(uint32_t flags)
+{
+    switch (flags & 0xffu) {
+    case 0x01: return PROT_NONE;
+    case 0x02: return PROT_READ;
+    case 0x04: case 0x08: return PROT_READ | PROT_WRITE;
+    case 0x10: return PROT_EXEC;
+    case 0x20: return PROT_READ | PROT_EXEC;
+    case 0x40: case 0x80: return PROT_READ | PROT_WRITE | PROT_EXEC;
+    default: return PROT_READ | PROT_WRITE;
+    }
+}
+
+/* Caller holds xmem_lock. Avoid MAP_FIXED outside known XMem regions. */
+static struct xmem_region *find_region(uintptr_t address, size_t size)
+{
+    for (struct xmem_region *r = xmem_regions; r; r = r->next) {
+        if (address >= r->base && size <= r->size &&
+            address - r->base <= r->size - size)
+            return r;
+    }
+    return NULL;
+}
+
+static void *reserve_aligned(void *address, size_t size, int protection)
+{
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+
+    if (address) {
+        if ((uintptr_t)address % XMEM_PAGE_SIZE) {
+            errno = EINVAL;
+            return MAP_FAILED;
+        }
+        void *p = mmap(address, size, protection,
+                       flags | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p != MAP_FAILED && p != address) {
+            munmap(p, size);
+            errno = EADDRNOTAVAIL;
+            return MAP_FAILED;
+        }
+        return p;
+    }
+
+    if (size > SIZE_MAX - XMEM_PAGE_SIZE) {
+        errno = EOVERFLOW;
+        return MAP_FAILED;
+    }
+
+    size_t total = size + XMEM_PAGE_SIZE;
+    void *raw = mmap(NULL, total, protection, flags, -1, 0);
+    if (raw == MAP_FAILED)
+        return MAP_FAILED;
+
+    size_t prefix = (XMEM_PAGE_SIZE - (uintptr_t)raw % XMEM_PAGE_SIZE)
+                    % XMEM_PAGE_SIZE;
+    char *aligned = (char *)raw + prefix;
+    size_t suffix = total - prefix - size;
+
+    if (prefix)
+        munmap(raw, prefix);
+    if (suffix)
+        munmap(aligned + size, suffix);
+
+    return aligned;
+}
+
+/* Keep the ABI boundary explicit, including host errno and logging calls. */
+static __attribute__((sysv_abi, noipa)) void *host_virtual_alloc(
+    void *address, size_t size, uint32_t flags, uint32_t attributes,
+    uint32_t protection_flags, void *caller)
+{
+    log_info("XMemVirtualAlloc: caller=%p address=%p size=0x%zx flags=0x%x attributes=0x%x protection=0x%x",
+             caller, address, size, flags, attributes, protection_flags);
+
+    if (!size || size > SIZE_MAX - (XMEM_PAGE_SIZE - 1))
+        return NULL;
+
+    size_t rounded = (size + XMEM_PAGE_SIZE - 1) & ~(XMEM_PAGE_SIZE - 1);
+    int protection = xmem_protection(protection_flags);
+    int reserve_only = (flags & XMEM_MEM_RESERVE) && !(flags & XMEM_MEM_COMMIT);
+    void *result = NULL;
+
+    pthread_mutex_lock(&xmem_lock);
+
+    if (flags & XMEM_MEM_REPLACE_PLACEHOLDER) {
+        /* Only replace an entire, untouched placeholder that we own. */
+        if (!address || size != rounded ||
+            (uintptr_t)address % XMEM_PAGE_SIZE ||
+            !(flags & XMEM_MEM_RESERVE) ||
+            (flags & XMEM_MEM_RESERVE_PLACEHOLDER)) {
+            errno = EINVAL;
+            goto done;
+        }
+
+        struct xmem_region *placeholder = find_region((uintptr_t)address, rounded);
+        if (!placeholder || placeholder->base != (uintptr_t)address ||
+            placeholder->size != rounded || !placeholder->untouched_placeholder ||
+            !(placeholder->flags & XMEM_MEM_RESERVE_PLACEHOLDER)) {
+            errno = EINVAL;
+            goto done;
+        }
+
+        /* Keep the original reservation; only enable access for committed memory.
+         * r->protection is the desired access for subsequent physical mappings. */
+        if (mprotect(address, rounded, reserve_only ? PROT_NONE : protection) != 0)
+            goto done;
+
+        placeholder->flags = flags;
+        placeholder->protection = protection;
+        placeholder->untouched_placeholder = false;
+        result = address;
+        log_info("XMem placeholder replaced: address=%p size=0x%zx reserve_only=%d",
+                 address, rounded, reserve_only);
+        goto done;
+    }
+
+    if (address && (flags & XMEM_MEM_COMMIT) && !(flags & XMEM_MEM_RESERVE)) {
+        struct xmem_region *r = find_region((uintptr_t)address, rounded);
+        if (r) {
+            if (mprotect(address, rounded, protection) == 0) {
+                r->untouched_placeholder = false;
+                result = address;
+            }
+            goto done;
+        }
+    }
+
+    struct xmem_region *r = malloc(sizeof(*r));
+    if (!r)
+        goto done;
+
+    void *p = reserve_aligned(address, rounded,
+                              reserve_only ? PROT_NONE : protection);
+    if (p == MAP_FAILED) {
+        free(r);
+        goto done;
+    }
+
+    r->base = (uintptr_t)p;
+    r->size = rounded;
+    r->protection = protection;
+    r->flags = flags;
+    r->untouched_placeholder = reserve_only &&
+        (flags & XMEM_MEM_RESERVE_PLACEHOLDER) != 0;
+    r->next = xmem_regions;
+    xmem_regions = r;
+    result = p;
+
+done:
+    {
+        int error = errno;
+        pthread_mutex_unlock(&xmem_lock);
+        if (result)
+            log_info("XMemVirtualAlloc: result=%p size=0x%zx", result, rounded);
+        else
+            log_info("XMemVirtualAlloc: failed errno=%d", error);
+        errno = error;
+    }
+    return result;
+}
+
+static void *PE_MS_ABI XMemVirtualAlloc(void *address, size_t size,
+    uint32_t flags, uint32_t attributes, uint32_t protection_flags)
+{
+    return host_virtual_alloc(address, size, flags, attributes,
+                              protection_flags, __builtin_return_address(0));
+}
+
+static __attribute__((sysv_abi, noipa)) int32_t host_allocate_physical(
+    uintptr_t flags, uintptr_t *page_count, uintptr_t *pages, void *caller)
+{
+    if (!page_count || !pages)
+        return 0;
+
+    size_t count = *page_count;
+    log_info("XMemAllocatePhysicalPages: caller=%p flags=0x%lx count=%zu array=%p",
+             caller, (unsigned long)flags, count, (void *)pages);
+
+    if (flags != 0x280 || !count || count > INT64_MAX / XMEM_PAGE_SIZE) {
+        log_info("XMemAllocatePhysicalPages: unsupported flags or count");
+        *page_count = 0;
+        return 0;
+    }
+
+    int32_t result = 0;
+    pthread_mutex_lock(&xmem_lock);
+
+    if (count > (size_t)(INT64_MAX / XMEM_PAGE_SIZE) - physical_count)
+        goto done;
+
+    if (physical_fd == -1) {
+        physical_fd = memfd_create("xmem-physical", MFD_CLOEXEC);
+        if (physical_fd == -1)
+            goto done;
+    }
+
+    size_t end = physical_count + count;
+    unsigned char *live = realloc(physical_live, end);
+    if (!live)
+        goto done;
+    physical_live = live;
+
+    if (ftruncate(physical_fd, (off_t)(end * XMEM_PAGE_SIZE)) != 0)
+        goto done;
+
+    memset(physical_live + physical_count, 1, count);
+    for (size_t i = 0; i < count; ++i)
+        pages[i] = (physical_count + i + 1) * XMEM_PFN_STRIDE;
+
+    physical_count = end;
+    result = 1;
+
+done:
+    pthread_mutex_unlock(&xmem_lock);
+    if (!result) {
+        *page_count = 0;
+        log_info("XMemAllocatePhysicalPages: failed");
+    } else {
+        log_info("XMemAllocatePhysicalPages: allocated %zu pages (%zu bytes), first PFN=0x%lx",
+                 count, count * XMEM_PAGE_SIZE, (unsigned long)pages[0]);
+    }
+    return result;
+}
+
+static int32_t PE_MS_ABI XMemAllocatePhysicalPages(uintptr_t flags,
+    uintptr_t *page_count, uintptr_t *pages)
+{
+    return host_allocate_physical(flags, page_count, pages,
+                                  __builtin_return_address(0));
+}
+
+/* Caller holds xmem_lock. */
+static int valid_pfn(uintptr_t pfn)
+{
+    return pfn && !(pfn % XMEM_PFN_STRIDE) &&
+           pfn / XMEM_PFN_STRIDE <= physical_count &&
+           physical_live[pfn / XMEM_PFN_STRIDE - 1];
+}
+
+static __attribute__((sysv_abi, noipa)) void *host_map_physical(
+    void *address, uintptr_t page_count, const uintptr_t *pages, void *caller)
+{
+    log_info("XMemMapPhysicalPages: caller=%p address=%p count=%lu array=%p",
+             caller, address, (unsigned long)page_count, (const void *)pages);
+
+    if (!address || (uintptr_t)address % XMEM_PAGE_SIZE || !page_count ||
+        page_count > SIZE_MAX / XMEM_PAGE_SIZE)
+        return NULL;
+
+    size_t size = page_count * XMEM_PAGE_SIZE;
+    void *result = NULL;
+    pthread_mutex_lock(&xmem_lock);
+
+    struct xmem_region *r = find_region((uintptr_t)address, size);
+    if (!r)
+        goto done;
+
+    if (!pages) {
+        void *p = mmap(address, size, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE,
+                       -1, 0);
+        if (p != MAP_FAILED)
+            result = p;
+        goto done;
+    }
+
+    for (size_t i = 0; i < page_count; ++i)
+        if (!valid_pfn(pages[i]))
+            goto done;
+
+    /* A physical mapping may change this region, even on partial failure. */
+    r->untouched_placeholder = false;
+
+    /* Map contiguous runs together to avoid thousands of separate VMAs. */
+    for (size_t i = 0; i < page_count;) {
+        size_t run = 1;
+        while (run < page_count - i &&
+               pages[i + run] == pages[i + run - 1] + XMEM_PFN_STRIDE)
+            ++run;
+
+        off_t offset = (off_t)((pages[i] / XMEM_PFN_STRIDE - 1) * XMEM_PAGE_SIZE);
+        void *p = mmap((char *)address + i * XMEM_PAGE_SIZE,
+                       run * XMEM_PAGE_SIZE, r->protection,
+                       MAP_SHARED | MAP_FIXED, physical_fd, offset);
+        if (p == MAP_FAILED) {
+            /* Earlier runs may already be mapped; no transactional rollback. */
+            log_info("XMemMapPhysicalPages: failed after %zu pages, errno=%d", i, errno);
+            goto done;
+        }
+        i += run;
+    }
+    result = address;
+
+done:
+    pthread_mutex_unlock(&xmem_lock);
+    log_info("XMemMapPhysicalPages: result=%p", result);
+    return result;
+}
+
+static void *PE_MS_ABI XMemMapPhysicalPages(void *address,
+    uintptr_t page_count, const uintptr_t *pages)
+{
+    return host_map_physical(address, page_count, pages,
+                             __builtin_return_address(0));
+}
+
+static __attribute__((sysv_abi, noipa)) int32_t host_free_physical(
+    uintptr_t page_count, const uintptr_t *pages, void *caller)
+{
+    log_info("XMemFreePhysicalPages: caller=%p count=%lu array=%p",
+             caller, (unsigned long)page_count, (const void *)pages);
+
+    if (!pages || !page_count)
+        return 0;
+
+    int32_t result = 0;
+    pthread_mutex_lock(&xmem_lock);
+
+    /* Validate and mark as we go, restoring on invalid or duplicate PFNs. */
+    size_t i = 0;
+    for (; i < page_count; ++i) {
+        if (!valid_pfn(pages[i]))
+            break;
+        physical_live[pages[i] / XMEM_PFN_STRIDE - 1] = 0;
+    }
+    if (i == page_count) {
+        result = 1;
+    } else {
+        while (i) {
+            --i;
+            physical_live[pages[i] / XMEM_PFN_STRIDE - 1] = 1;
+        }
+    }
+
+    pthread_mutex_unlock(&xmem_lock);
+    log_info("XMemFreePhysicalPages: result=%d", result);
+    return result;
+}
+
+static int32_t PE_MS_ABI XMemFreePhysicalPages(uintptr_t page_count,
+    const uintptr_t *pages)
+{
+    return host_free_physical(page_count, pages, __builtin_return_address(0));
+}
+
+/* Caller holds xmem_lock. Split metadata only; keep the mapping reserved. */
+static int32_t split_placeholder(uintptr_t address, size_t size)
+{
+    struct xmem_region *r = find_region(address, size);
+    if (!r || !(r->flags & XMEM_MEM_RESERVE_PLACEHOLDER) ||
+        !r->untouched_placeholder)
+        return 0;
+
+    size_t prefix_size = address - r->base;
+    size_t suffix_size = r->size - prefix_size - size;
+    struct xmem_region *prefix = NULL;
+    struct xmem_region *suffix = NULL;
+
+    if (prefix_size) {
+        prefix = malloc(sizeof(*prefix));
+        if (!prefix)
+            return 0;
+        *prefix = *r;
+        prefix->size = prefix_size;
+    }
+
+    if (suffix_size) {
+        suffix = malloc(sizeof(*suffix));
+        if (!suffix) {
+            free(prefix);
+            return 0;
+        }
+        *suffix = *r;
+        suffix->base = address + size;
+        suffix->size = suffix_size;
+    }
+
+    /* Commit the metadata changes only after all allocations succeed. */
+    r->base = address;
+    r->size = size;
+
+    if (prefix) {
+        prefix->next = xmem_regions;
+        xmem_regions = prefix;
+    }
+    if (suffix) {
+        suffix->next = xmem_regions;
+        xmem_regions = suffix;
+    }
+
+    log_info("XMem placeholder split: address=%p size=0x%zx prefix=0x%zx suffix=0x%zx",
+             (void *)address, size, prefix_size, suffix_size);
+    return 1;
+}
+
+static __attribute__((sysv_abi, noipa)) int32_t host_virtual_free(
+    void *address, size_t size, uint32_t flags, void *caller)
+{
+    log_info("VirtualFree: caller=%p address=%p size=0x%zx flags=0x%x",
+             caller, address, size, flags);
+
+    if (flags == XMEM_MEM_RELEASE) {
+        if (!address || size != 0 || (uintptr_t)address % XMEM_PAGE_SIZE) {
+            log_warn("VirtualFree: invalid release address or size");
+            return 0;
+        }
+
+        pthread_mutex_lock(&xmem_lock);
+        struct xmem_region **link = &xmem_regions;
+        while (*link && (*link)->base != (uintptr_t)address)
+            link = &(*link)->next;
+
+        int32_t result = 0;
+        if (*link) {
+            struct xmem_region *region = *link;
+            if (munmap(address, region->size) == 0) {
+                *link = region->next;
+                log_info("XMem region released: address=%p size=0x%zx",
+                         address, region->size);
+                free(region);
+                result = 1;
+            }
+        }
+        pthread_mutex_unlock(&xmem_lock);
+
+        if (!result)
+            log_warn("VirtualFree: release failed address=%p", address);
+        return result;
+    }
+
+    if (flags != (XMEM_MEM_RELEASE | XMEM_MEM_PRESERVE_PLACEHOLDER)) {
+        log_warn("VirtualFree: unsupported flags=0x%x", flags);
+        return 0;
+    }
+
+    if (!address || !size || (uintptr_t)address % XMEM_PAGE_SIZE ||
+        size % XMEM_PAGE_SIZE) {
+        log_warn("VirtualFree: invalid placeholder range");
+        return 0;
+    }
+
+    pthread_mutex_lock(&xmem_lock);
+    int32_t result = split_placeholder((uintptr_t)address, size);
+    pthread_mutex_unlock(&xmem_lock);
+
+    if (!result)
+        log_warn("VirtualFree: placeholder split failed address=%p size=0x%zx",
+                 address, size);
+    return result;
+}
+
+static int32_t PE_MS_ABI VirtualFree(void *address, size_t size, uint32_t flags)
+{
+    return host_virtual_free(address, size, flags, __builtin_return_address(0));
+}
+
+/*
+ * The display hook forwards one request for its entire pool to XMem. Class
+ * 2 requests 4 MiB pages; provide their alignment on ordinary Linux memory.
+ * Keep this list separate from VirtualAlloc reservations so a slice from a
+ * title suballocator cannot accidentally release an unrelated mapping.
+ */
+struct default_allocation {
+    void *address;
+    struct default_allocation *next;
+};
+
+static struct default_allocation *default_allocations;
+
+static __attribute__((sysv_abi, noipa)) void *default_display_alloc(size_t size, uint64_t attributes)
+{
+    if (attributes != UINT64_C(0x808000) || size == 0) {
+        log_warn("XMemAllocDefault: unsupported size %#zx attributes %#llx", size, (unsigned long long)attributes);
+        return NULL;
+    }
+
+    struct default_allocation *allocation = malloc(sizeof(*allocation));
+
+    if (allocation == NULL)
+        return NULL;
+
+    if (posix_memalign(&allocation->address, 4u << 20, size) != 0) {
+        free(allocation);
+        return NULL;
+    }
+
+    void *address = allocation->address;
+
+    pthread_mutex_lock(&xmem_lock);
+    allocation->next = default_allocations;
+    default_allocations = allocation;
+    pthread_mutex_unlock(&xmem_lock);
+    log_info("XMemAllocDefault: allocated display pool %p, %#zx bytes", address, size);
+    return address;
+}
+
+static void *PE_MS_ABI XMemAllocDefault(size_t size, uint64_t attributes)
+{
+    return default_display_alloc(size, attributes);
+}
+
+static __attribute__((sysv_abi, noipa)) void default_display_free(void *address, uint64_t attributes)
+{
+    if (address == NULL)
+        return;
+
+    pthread_mutex_lock(&xmem_lock);
+    struct default_allocation **link = &default_allocations;
+
+    while (*link != NULL && (*link)->address != address)
+        link = &(*link)->next;
+
+    struct default_allocation *allocation = *link;
+
+    if (allocation != NULL)
+        *link = allocation->next;
+
+    pthread_mutex_unlock(&xmem_lock);
+
+    if (allocation == NULL) {
+        log_warn("XMemFreeDefault: unknown allocation %p, attributes %#llx", address, (unsigned long long)attributes);
+        return;
+    }
+
+    free(address);
+    free(allocation);
+}
+
+static void PE_MS_ABI XMemFreeDefault(void *address, uint64_t attributes)
+{
+    default_display_free(address, attributes);
+}
+
+static const struct iat_patch_export exports[] = {
+    IAT_PATCH_EXPORT("xmem.dll", "XMemAllocDefault", XMemAllocDefault, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("xmem.dll", "XMemFreeDefault", XMemFreeDefault, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("xmem.dll", "XMemVirtualAlloc", XMemVirtualAlloc, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("xmem.dll", "XMemAllocatePhysicalPages", XMemAllocatePhysicalPages, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("xmem.dll", "XMemMapPhysicalPages", XMemMapPhysicalPages, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("xmem.dll", "XMemFreePhysicalPages", XMemFreePhysicalPages, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-memory-l1-1-0.dll", "VirtualFree", VirtualFree, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT_END,
+};
+
+IAT_PATCH_MODULE(exports);

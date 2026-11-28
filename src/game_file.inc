@@ -1,0 +1,310 @@
+/* File handles share CloseHandle with the synchronization objects in this module. */
+struct guest_file {
+    struct guest_file *next;
+    uintptr_t id;
+    int fd;
+};
+
+static pthread_mutex_t file_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct guest_file *files;
+static uintptr_t next_file_id = 0x10001;
+
+static void *PE_MS_ABI CreateFileW(const uint16_t *path, uint32_t access, uint32_t share, void *security, uint32_t disposition, uint32_t attributes, void *template_file)
+{
+    (void)share;
+    (void)security;
+    (void)template_file;
+    int flags = access & 0x40000000u ? (access & 0x80000000u ? O_RDWR : O_WRONLY) : O_RDONLY;
+
+    if (disposition < 1 || disposition > 5 || (attributes & 0x04000000u))
+        return (void *)UINTPTR_MAX;
+
+    static const int creation[] = {0, O_CREAT | O_EXCL, O_CREAT | O_TRUNC, 0, O_CREAT, O_TRUNC};
+    if (disposition == 4 && flags == O_RDONLY) {
+        int existing = open_game_path(path, O_PATH, 0);
+        if (existing >= 0) {
+            close(existing);
+            disposition = 3;
+        }
+    }
+
+    int fd = open_game_path(path, flags | creation[disposition], disposition != 3);
+    if (fd < 0)
+        return (void *)UINTPTR_MAX;
+
+    struct guest_file *file = malloc(sizeof(*file));
+    if (file == NULL) {
+        close(fd);
+        return (void *)UINTPTR_MAX;
+    }
+
+    pthread_mutex_lock(&file_lock);
+    file->id = next_file_id;
+    next_file_id += 2;
+    file->fd = fd;
+    file->next = files;
+    files = file;
+    uintptr_t id = file->id;
+    pthread_mutex_unlock(&file_lock);
+    return (void *)id;
+}
+
+static int guest_file_fd(void *handle)
+{
+    int fd = -1;
+
+    pthread_mutex_lock(&file_lock);
+    for (struct guest_file *file = files; file; file = file->next) {
+        if (file->id == (uintptr_t)handle) {
+            fd = fcntl(file->fd, F_DUPFD_CLOEXEC, 0);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&file_lock);
+    return fd;
+}
+
+static int close_guest_file(void *handle)
+{
+    pthread_mutex_lock(&file_lock);
+    for (struct guest_file **link = &files; *link; link = &(*link)->next) {
+        struct guest_file *file = *link;
+        if (file->id == (uintptr_t)handle) {
+            *link = file->next;
+            close(file->fd);
+            free(file);
+            pthread_mutex_unlock(&file_lock);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&file_lock);
+    return 0;
+}
+
+static int32_t PE_MS_ABI WriteFile(void *handle, const void *buffer, uint32_t size, uint32_t *count, void *overlapped)
+{
+    if (count == NULL)
+        return 0;
+
+    *count = 0;
+    if (overlapped != NULL)
+        return 0;
+
+    int fd = guest_file_fd(handle);
+    if (fd < 0)
+        return 0;
+
+    if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) {
+        log_err("WriteFile blocked on read-only guest file handle %p", handle);
+        close(fd);
+        return 0;
+    }
+
+    ssize_t result;
+    do {
+        result = write(fd, buffer, size);
+    } while (result < 0 && errno == EINTR);
+    close(fd);
+
+    if (result < 0)
+        return 0;
+
+    *count = (uint32_t)result;
+    return 1;
+}
+
+struct guest_overlapped {
+    uint64_t internal;
+    uint64_t internal_high;
+    uint32_t offset;
+    uint32_t offset_high;
+    void *event;
+};
+
+_Static_assert(sizeof(struct guest_overlapped) == 32,
+               "Invalid OVERLAPPED layout");
+
+static int32_t PE_MS_ABI ReadFile(
+    void *handle,
+    void *buffer,
+    uint32_t size,
+    uint32_t *count,
+    void *overlapped)
+{
+    struct guest_overlapped *ov = overlapped;
+
+    if (count)
+        *count = 0;
+
+    if (!count && !ov)
+        return 0;
+
+    int fd = guest_file_fd(handle);
+    if (fd < 0)
+        return 0;
+
+    uint64_t offset = 0;
+    ssize_t result;
+
+    if (ov) {
+        offset = ((uint64_t)ov->offset_high << 32)
+               | ov->offset;
+
+        if (offset > INT64_MAX) {
+            close(fd);
+            return 0;
+        }
+
+        ov->internal_high = 0;
+
+        if (ov->event)
+            ResetEvent(ov->event);
+
+        do {
+            result = pread(fd, buffer, size, (off_t)offset);
+        } while (result < 0 && errno == EINTR);
+    } else {
+        do {
+            result = read(fd, buffer, size);
+        } while (result < 0 && errno == EINTR);
+    }
+
+    int error = result < 0 ? errno : 0;
+    close(fd);
+
+    if (result < 0) {
+        log_err("ReadFile failed: handle=%p errno=%d",
+                handle, error);
+
+        if (ov)
+            ov->internal = 0xC0000001u; // STATUS_UNSUCCESSFUL
+
+        return 0;
+    }
+
+    if (count)
+        *count = (uint32_t)result;
+
+    if (ov) {
+        ov->internal_high = (uint64_t)result;
+        ov->internal = 0; // STATUS_SUCCESS
+
+        if (ov->event)
+            SetEvent(ov->event);
+
+        log_dbg(
+            "ReadFile overlapped: offset=0x%lx "
+            "read=%zd/%u event=%p",
+            (unsigned long)offset,
+            result,
+            size,
+            ov->event
+        );
+    } else {
+        log_dbg("ReadFile sequential: read=%zd/%u",
+                result, size);
+    }
+
+    if (result >= 4 && memcmp(buffer, "9FPR", 4) == 0)
+        log_dbg("ReadFile delivered RPF9 magic to %p",
+                buffer);
+
+    return 1;
+}
+
+static int32_t PE_MS_ABI GetFileSizeEx(void *handle, int64_t *size)
+{
+    int fd = guest_file_fd(handle);
+    if (fd < 0)
+        return 0;
+
+    struct stat info;
+    int ok = size && fstat(fd, &info) == 0;
+    if (ok)
+        *size = info.st_size;
+
+    close(fd);
+    return ok;
+}
+
+static void store_file_time(void *out, struct statx_timestamp time)
+{
+    uint64_t ticks = ((uint64_t)time.tv_sec + UINT64_C(11644473600)) * UINT64_C(10000000) + time.tv_nsec / 100;
+    memcpy(out, &ticks, sizeof(ticks));
+}
+
+static int32_t PE_MS_ABI GetFileTime(void *handle, void *created, void *accessed, void *modified)
+{
+    int fd = guest_file_fd(handle);
+    if (fd < 0)
+        return 0;
+
+    struct statx info;
+    int ok = statx(fd, "", AT_EMPTY_PATH, STATX_BTIME | STATX_ATIME | STATX_MTIME, &info) == 0;
+    close(fd);
+
+    if (!ok || (created && !(info.stx_mask & STATX_BTIME)))
+        return 0;
+
+    if (created)
+        store_file_time(created, info.stx_btime);
+    if (accessed)
+        store_file_time(accessed, info.stx_atime);
+    if (modified)
+        store_file_time(modified, info.stx_mtime);
+    return 1;
+}
+
+/* Resolve the parent under the SSD root and mutate only its final directory entry. */
+static int local_entry_change(const uint16_t *path, int create, int directory)
+{
+    char guest[PATH_MAX];
+    if (decode_game_path(path, guest) < 0)
+        return 0;
+
+    char *relative = guest + 3;
+    if (!allow_local_change(relative))
+        return 0;
+
+    char *leaf = strrchr(relative, '/');
+    const char *parent = ".";
+    if (leaf != NULL) {
+        *leaf++ = 0;
+        parent = relative;
+    } else {
+        leaf = relative;
+    }
+
+    if (*leaf == 0 || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0)
+        return 0;
+
+    int root = open(GAME_WRITE_ROOT, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (root < 0)
+        return 0;
+
+    struct open_how how = {.flags = O_PATH | O_DIRECTORY | O_CLOEXEC, .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS};
+    int dir = syscall(SYS_openat2, root, parent, &how, sizeof(how));
+    close(root);
+    if (dir < 0)
+        return 0;
+
+    int result = create ? mkdirat(dir, leaf, 0700) : unlinkat(dir, leaf, directory ? AT_REMOVEDIR : 0);
+    close(dir);
+    return result == 0;
+}
+
+static int32_t PE_MS_ABI CreateDirectoryW(const uint16_t *path, void *security)
+{
+    (void)security;
+    return local_entry_change(path, 1, 1);
+}
+
+static int32_t PE_MS_ABI DeleteFileW(const uint16_t *path)
+{
+    return local_entry_change(path, 0, 0);
+}
+
+static int32_t PE_MS_ABI RemoveDirectoryW(const uint16_t *path)
+{
+    return local_entry_change(path, 0, 1);
+}

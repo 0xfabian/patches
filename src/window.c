@@ -1,0 +1,517 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+#include <unistd.h>
+
+#include <SDL3/SDL.h>
+
+#include <iat_patch.h>
+#include <host.h>
+#include <log.h>
+
+typedef intptr_t (PE_MS_ABI *win_wndproc_fn)(
+    void *hwnd,
+    uint32_t message,
+    uintptr_t wparam,
+    intptr_t lparam
+);
+
+struct win_wndclassexa {
+    uint32_t size;
+    uint32_t style;
+    win_wndproc_fn wndproc;
+    int32_t class_extra;
+    int32_t window_extra;
+    void *instance;
+    void *icon;
+    void *cursor;
+    void *background;
+    const char *menu_name;
+    const char *class_name;
+    void *small_icon;
+};
+
+_Static_assert(sizeof(struct win_wndclassexa) == 80,
+               "Invalid WNDCLASSEXA size");
+
+_Static_assert(offsetof(struct win_wndclassexa, class_name) == 64,
+               "Invalid WNDCLASSEXA class name offset");
+
+struct window_class {
+    uint16_t atom;
+    struct win_wndclassexa descriptor;
+    struct window_class *next;
+};
+
+struct register_class_request {
+    const struct win_wndclassexa *descriptor;
+    uint16_t result;
+};
+
+/* All of this state is owned by the host main thread. */
+static struct window_class *window_classes;
+static uint32_t next_class_atom = 0xc000;
+static bool sdl_initialized;
+
+static void window_pump(void *userdata)
+{
+    (void)userdata;
+
+    SDL_PumpEvents();
+}
+
+static bool window_initialize(void)
+{
+    if (sdl_initialized)
+        return true;
+
+    if (!host_main_thread_is_current()) {
+        log_err("window: initialization outside host main thread");
+        return false;
+    }
+
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        log_err("window: SDL_Init failed: %s", SDL_GetError());
+        return false;
+    }
+
+    if (!host_main_thread_register(window_pump, NULL)) {
+        log_err("window: cannot register SDL event pump");
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        return false;
+    }
+
+    sdl_initialized = true;
+
+    log_info("window: SDL3 initialized, video driver=%s",
+             SDL_GetCurrentVideoDriver());
+
+    return true;
+}
+
+static void host_register_class(void *userdata)
+{
+    struct register_class_request *request = userdata;
+    const struct win_wndclassexa *descriptor = request->descriptor;
+
+    if (!window_initialize())
+        return;
+
+    for (struct window_class *entry = window_classes;
+         entry != NULL;
+         entry = entry->next) {
+        if (entry->descriptor.instance == descriptor->instance &&
+            strcmp(entry->descriptor.class_name,
+                   descriptor->class_name) == 0) {
+            log_warn("RegisterClassExA: duplicate class %s",
+                     descriptor->class_name);
+            return;
+        }
+    }
+
+    if (next_class_atom > UINT16_MAX) {
+        log_err("RegisterClassExA: class atom space exhausted");
+        return;
+    }
+
+    struct window_class *entry = calloc(1, sizeof(*entry));
+
+    if (entry == NULL)
+        return;
+
+    entry->descriptor = *descriptor;
+    entry->descriptor.class_name = strdup(descriptor->class_name);
+
+    if (entry->descriptor.class_name == NULL) {
+        free(entry);
+        return;
+    }
+
+    /* Menu names may be strings or integer resource identifiers. */
+    if ((uintptr_t)descriptor->menu_name > UINT16_MAX) {
+        entry->descriptor.menu_name = strdup(descriptor->menu_name);
+
+        if (entry->descriptor.menu_name == NULL) {
+            free((void *)entry->descriptor.class_name);
+            free(entry);
+            return;
+        }
+    }
+
+    entry->atom = (uint16_t)next_class_atom++;
+    entry->next = window_classes;
+    window_classes = entry;
+
+    request->result = entry->atom;
+
+    log_info("RegisterClassExA: class=\"%s\" atom=0x%04x "
+             "wndproc=0x%jx style=0x%08x instance=%p",
+             entry->descriptor.class_name,
+             (unsigned int)entry->atom,
+             (uintmax_t)(uintptr_t)entry->descriptor.wndproc,
+             entry->descriptor.style,
+             entry->descriptor.instance);
+}
+
+static uint16_t PE_MS_ABI RegisterClassExA(
+    const struct win_wndclassexa *descriptor)
+{
+    if (descriptor == NULL ||
+        descriptor->size != sizeof(*descriptor) ||
+        descriptor->wndproc == NULL ||
+        (uintptr_t)descriptor->class_name <= UINT16_MAX) {
+        log_err("RegisterClassExA: invalid class descriptor");
+        return 0;
+    }
+
+    struct register_class_request request = {
+        .descriptor = descriptor,
+        .result = 0,
+    };
+
+    if (!host_main_thread_invoke(host_register_class, &request, true)) {
+        log_err("RegisterClassExA: host invocation failed");
+        return 0;
+    }
+
+    return request.result;
+}
+
+#define WIN_WS_VISIBLE    0x10000000u
+#define WIN_WS_CHILD      0x40000000u
+#define WIN_WS_THICKFRAME 0x00040000u
+#define WIN_WS_CAPTION    0x00c00000u
+#define WIN_CW_USEDEFAULT INT32_MIN
+
+struct guest_window {
+    SDL_Window *native;
+    SDL_WindowID id;
+
+    struct window_class *window_class;
+    pthread_t owner;
+
+    uint32_t style;
+    uint32_t ex_style;
+
+    void *instance;
+    void *user_data;
+
+    struct guest_window *next;
+};
+
+struct create_window_request {
+    uint32_t ex_style;
+    const char *class_name;
+    const char *title;
+    uint32_t style;
+
+    int32_t x;
+    int32_t y;
+    int32_t width;
+    int32_t height;
+
+    void *parent;
+    void *menu;
+    void *instance;
+    void *parameter;
+
+    pthread_t owner;
+    struct guest_window *result;
+};
+
+static struct guest_window *windows;
+
+static struct window_class *find_window_class(
+    const char *name, void *instance)
+{
+    uintptr_t identifier = (uintptr_t)name;
+
+    for (struct window_class *entry = window_classes;
+         entry != NULL;
+         entry = entry->next) {
+
+        if (identifier <= UINT16_MAX) {
+            if (entry->atom == identifier)
+                return entry;
+        } else if (
+            entry->descriptor.instance == instance &&
+            strcmp(entry->descriptor.class_name, name) == 0
+        ) {
+            return entry;
+        }
+    }
+
+    return NULL;
+}
+
+static void host_create_window(void *userdata)
+{
+    struct create_window_request *request = userdata;
+
+    if (!window_initialize())
+        return;
+
+    struct window_class *window_class =
+        find_window_class(request->class_name, request->instance);
+
+    if (window_class == NULL) {
+        log_err("CreateWindowExA: window class not found");
+        return;
+    }
+
+    if (request->parent != NULL ||
+        (request->style & WIN_WS_CHILD)) {
+        log_err("CreateWindowExA: child windows not supported");
+        return;
+    }
+
+    int width = request->width == WIN_CW_USEDEFAULT
+        ? 1280 : request->width;
+
+    int height = request->height == WIN_CW_USEDEFAULT
+        ? 720 : request->height;
+
+    if (width <= 0)
+        width = 1;
+
+    if (height <= 0)
+        height = 1;
+
+    SDL_WindowFlags flags = 0;
+
+    if (request->style & WIN_WS_THICKFRAME)
+        flags |= SDL_WINDOW_RESIZABLE;
+
+    if (!(request->style & WIN_WS_CAPTION))
+        flags |= SDL_WINDOW_BORDERLESS;
+
+    if (!(request->style & WIN_WS_VISIBLE) &&
+        getenv("PE_SHOW_WINDOW") == NULL)
+        flags |= SDL_WINDOW_HIDDEN;
+
+    struct guest_window *window = calloc(1, sizeof(*window));
+
+    if (window == NULL)
+        return;
+
+    window->native = SDL_CreateWindow(
+        request->title != NULL ? request->title : "",
+        width,
+        height,
+        flags
+    );
+
+    if (window->native == NULL) {
+        log_err("CreateWindowExA: SDL_CreateWindow failed: %s",
+                SDL_GetError());
+
+        free(window);
+        return;
+    }
+
+    window->id = SDL_GetWindowID(window->native);
+    window->window_class = window_class;
+    window->owner = request->owner;
+    window->style = request->style;
+    window->ex_style = request->ex_style;
+    window->instance = request->instance;
+
+    window->next = windows;
+    windows = window;
+
+    request->result = window;
+
+    log_info(
+        "CreateWindowExA: class=\"%s\" title=\"%s\" "
+        "size=%dx%d style=0x%08x ex_style=0x%08x "
+        "hwnd=%p native=%p id=%u",
+        window_class->descriptor.class_name,
+        request->title != NULL ? request->title : "",
+        width,
+        height,
+        request->style,
+        request->ex_style,
+        (void *)window,
+        (void *)window->native,
+        (unsigned int)window->id
+    );
+}
+
+static void *PE_MS_ABI CreateWindowExA(
+    uint32_t ex_style,
+    const char *class_name,
+    const char *title,
+    uint32_t style,
+    int32_t x,
+    int32_t y,
+    int32_t width,
+    int32_t height,
+    void *parent,
+    void *menu,
+    void *instance,
+    void *parameter)
+{
+    log_dbg(
+        "CreateWindowExA: caller=%p "
+        "position=(%d,%d) size=%dx%d "
+        "style=0x%08x ex_style=0x%08x "
+        "parent=%p menu=%p instance=%p param=%p",
+        __builtin_return_address(0),
+        x, y, width, height,
+        style, ex_style,
+        parent, menu, instance, parameter
+    );
+
+    struct create_window_request request = {
+        .ex_style = ex_style,
+        .class_name = class_name,
+        .title = title,
+        .style = style,
+        .x = x,
+        .y = y,
+        .width = width,
+        .height = height,
+        .parent = parent,
+        .menu = menu,
+        .instance = instance,
+        .parameter = parameter,
+        .owner = pthread_self(),
+        .result = NULL,
+    };
+
+    if (!host_main_thread_invoke(host_create_window, &request, true)) {
+        log_err("CreateWindowExA: host invocation failed");
+        return NULL;
+    }
+
+    return request.result;
+}
+
+struct show_window_request {
+    void *hwnd;
+    int32_t command;
+    int32_t previous_visibility;
+};
+
+static void host_show_window(void *userdata)
+{
+    struct show_window_request *request = userdata;
+    struct guest_window *window = windows;
+
+    while (window != NULL && window != request->hwnd)
+        window = window->next;
+
+    if (window == NULL) {
+        log_err("ShowWindow: invalid hwnd=%p", request->hwnd);
+        return;
+    }
+
+    request->previous_visibility =
+        (window->style & WIN_WS_VISIBLE) != 0;
+
+    bool success = false;
+
+    switch (request->command) {
+    case 0: /* SW_HIDE */
+        success = SDL_HideWindow(window->native);
+        break;
+
+    case 1: /* SW_SHOWNORMAL */
+    case 9: /* SW_RESTORE */
+        success = SDL_ShowWindow(window->native) &&
+                  SDL_RestoreWindow(window->native);
+        break;
+
+    case 2: /* SW_SHOWMINIMIZED */
+    case 6: /* SW_MINIMIZE */
+    case 7: /* SW_SHOWMINNOACTIVE */
+    case 11: /* SW_FORCEMINIMIZE */
+        success = SDL_ShowWindow(window->native) &&
+                  SDL_MinimizeWindow(window->native);
+        break;
+
+    case 3: /* SW_SHOWMAXIMIZED */
+        success = SDL_ShowWindow(window->native) &&
+                  SDL_MaximizeWindow(window->native);
+        break;
+
+    case 4: /* SW_SHOWNOACTIVATE */
+    case 5: /* SW_SHOW */
+    case 8: /* SW_SHOWNA */
+    case 10: /* SW_SHOWDEFAULT */
+        success = SDL_ShowWindow(window->native);
+        break;
+
+    default:
+        log_warn("ShowWindow: unsupported command=%d",
+                 request->command);
+        return;
+    }
+
+    if (!success) {
+        log_err("ShowWindow: SDL operation failed: %s",
+                SDL_GetError());
+        return;
+    }
+
+    if (request->command == 0)
+        window->style &= ~WIN_WS_VISIBLE;
+    else
+        window->style |= WIN_WS_VISIBLE;
+
+        /* Temporary diagnostic framebuffer. */
+    if (request->command != 0 && getenv("PE_WINDOW_DEBUG")) {
+        SDL_Surface *surface = SDL_GetWindowSurface(window->native);
+
+        if (surface != NULL) {
+            SDL_FillSurfaceRect(
+                surface,
+                NULL,
+                SDL_MapSurfaceRGB(surface, 30, 60, 120)
+            );
+
+            if (SDL_UpdateWindowSurface(window->native))
+                log_info("window: diagnostic framebuffer presented");
+            else
+                log_err("window: presentation failed: %s", SDL_GetError());
+        } else {
+            log_err("window: cannot get surface: %s", SDL_GetError());
+        }
+    }
+
+    log_info("ShowWindow: hwnd=%p command=%d visible=%d",
+             request->hwnd, request->command,
+             (window->style & WIN_WS_VISIBLE) != 0);
+}
+
+static int32_t PE_MS_ABI ShowWindow(void *hwnd, int32_t command)
+{
+    struct show_window_request request = {
+        .hwnd = hwnd,
+        .command = command,
+    };
+
+    if (!host_main_thread_invoke(host_show_window, &request, true))
+        return 0;
+
+    if (command != 0 && getenv("PE_WINDOW_DEBUG")) {
+        log_info("window: pausing guest execution for 3 seconds");
+        sleep(3);
+    }
+
+    return request.previous_visibility;
+}
+
+static const struct iat_patch_export exports[] = {
+    IAT_PATCH_EXPORT("ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll", "RegisterClassExA", RegisterClassExA, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll", "CreateWindowExA", CreateWindowExA, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("ext-ms-win-rtcore-ntuser-window-l1-1-0.dll", "ShowWindow", ShowWindow, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT_END,
+};
+
+IAT_PATCH_MODULE(exports);
