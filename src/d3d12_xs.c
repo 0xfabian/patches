@@ -9,6 +9,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <time.h>
+#include <sys/uio.h>
 
 #include <vkd3d.h>
 #include <vkd3d_utils.h>
@@ -369,6 +371,70 @@ static int32_t PE_MS_ABI queue_get_timestamp_frequency(
     return S_OK;
 }
 
+struct xbox_command_list;
+
+static void PE_MS_ABI queue_execute_command_lists_x(
+    struct xbox_command_queue *queue,
+    uint32_t count,
+    struct xbox_command_list *const *lists,
+    uint64_t frame_token,
+    uint32_t flags);
+
+static int32_t PE_MS_ABI fence_signal(
+    struct xbox_fence *fence,
+    uint64_t value);
+
+static int32_t PE_MS_ABI queue_signal(
+    struct xbox_command_queue *queue,
+    struct xbox_fence *fence,
+    uint64_t value)
+{
+    if (!fence)
+        return E_POINTER;
+
+    log_info(
+        "D3D12CommandQueue::Signal: "
+        "caller=%p queue=%p fence=%p value=%llu",
+        __builtin_return_address(0),
+        (void *)queue,
+        (void *)fence,
+        (unsigned long long)value
+    );
+
+    return fence_signal(fence, value);
+}
+
+struct xbox_resource;
+
+struct xbox_present_plane {
+    uint64_t token;
+    uint32_t resource_count;
+    uint32_t padding;
+
+    struct xbox_resource *const *resources;
+    const struct d3d12_rect *source_rects;
+    const float *destination_placement;
+
+    int32_t color_space;
+    int32_t scale_filter;
+
+    uint32_t extended_desc_count;
+    uint32_t padding2;
+    const void *extended_descs;
+
+    uint32_t flags;
+    uint32_t padding3;
+};
+
+_Static_assert(sizeof(struct xbox_present_plane) == 0x48,
+               "Invalid presentation plane layout");
+
+static int32_t PE_MS_ABI queue_present_x(
+    struct xbox_command_queue *queue,
+    uint32_t plane_count,
+    const struct xbox_present_plane *planes,
+    const void *parameters);
+
 static int32_t create_queue(struct xbox_device *device,
                             const struct d3d12_command_queue_desc_x *desc,
                             bool is_extended, const uint8_t *iid, void **out)
@@ -385,7 +451,10 @@ static int32_t create_queue(struct xbox_device *device,
     queue->desc = *desc;
     queue->is_extended = is_extended;
 
+    COM_METHOD(&queue->base, 16, queue_signal);
     COM_METHOD(&queue->base, 18, queue_get_timestamp_frequency);
+    COM_METHOD(&queue->base, 32, queue_present_x);
+    COM_METHOD(&queue->base, 35, queue_execute_command_lists_x);
 
     *out = queue;
     com_log_created(&queue->base);
@@ -441,6 +510,29 @@ static int32_t PE_MS_ABI fence_signal(struct xbox_fence *fence, uint64_t value)
     return S_OK;
 }
 
+static void *PE_MS_ABI fence_get_completed_value_address_x(
+    struct xbox_fence *fence,
+    uint64_t target,
+    const void *descriptor,
+    uint32_t flags)
+{
+    log_info(
+        "D3D12Fence::GetCompletedValueAddressX: "
+        "caller=%p fence=%p target=%llu "
+        "completed=%llu address=%p "
+        "descriptor=%p flags=0x%x",
+        __builtin_return_address(0),
+        (void *)fence,
+        (unsigned long long)target,
+        (unsigned long long)atomic_load(&fence->value),
+        (void *)&fence->value,
+        descriptor,
+        flags
+    );
+
+    return &fence->value;
+}
+
 static int32_t PE_MS_ABI device_create_fence(
     struct xbox_device *device, uint64_t initial_value, uint32_t flags,
     const uint8_t *iid, void **out)
@@ -466,6 +558,7 @@ static int32_t PE_MS_ABI device_create_fence(
     fence->flags = flags;
     COM_METHOD(&fence->base, 8, fence_get_completed_value);
     COM_METHOD(&fence->base, 10, fence_signal);
+    COM_METHOD(&fence->base, 12, fence_get_completed_value_address_x);
     /* Slot 9 (SetEventOnCompletion) remains an intentional sentinel. */
     *out = fence;
     com_log_created(&fence->base);
@@ -747,6 +840,8 @@ struct deferred_gpu_write {
     uint32_t flush;
     uint32_t flags;
     uint32_t width;
+    bool is_wait;
+    uint32_t comparison;
 };
 
 struct xbox_command_list {
@@ -764,6 +859,13 @@ struct xbox_command_list {
     struct deferred_gpu_write *writes;
     size_t write_count;
     size_t write_capacity;
+
+    uint32_t primitive_topology;
+
+    uint32_t shading_rate;
+    uint32_t shading_rate_combiners[2];
+
+    struct xbox_root_signature *graphics_root_signature;
 };
 
 static void command_list_destroy(struct com_object *object)
@@ -810,8 +912,13 @@ static int32_t PE_MS_ABI command_list_reset_x(
     list->pipeline_state = pipeline_state;
     list->closed = false;
     list->descriptor_heap_count = 0;
-    list->write_count = 0;
     memset(list->descriptor_heaps, 0, sizeof(list->descriptor_heaps));
+    list->write_count = 0;
+    list->primitive_topology = 0;
+    list->shading_rate = 0;
+    list->shading_rate_combiners[0] = 0;
+    list->shading_rate_combiners[1] = 0;
+    list->graphics_root_signature = NULL;
 
     log_info(
         "D3D12CommandList::ResetX: "
@@ -853,13 +960,9 @@ static void PE_MS_ABI command_list_set_descriptor_heaps(
     );
 }
 
-static void command_list_record_write(
+static void command_list_record_memory_op(
     struct xbox_command_list *list,
-    uint64_t address,
-    uint64_t value,
-    uint32_t flush,
-    uint32_t flags,
-    uint32_t width)
+    struct deferred_gpu_write op)
 {
     if (list->write_count == list->write_capacity) {
         size_t capacity = list->write_capacity
@@ -882,25 +985,20 @@ static void command_list_record_write(
         list->write_capacity = capacity;
     }
 
-    list->writes[list->write_count++] =
-        (struct deferred_gpu_write) {
-            .address = address,
-            .value = value,
-            .flush = flush,
-            .flags = flags,
-            .width = width,
-        };
+    list->writes[list->write_count++] = op;
 
     log_info(
-        "D3D12CommandList::Write%uBitValueBottomOfPipeX: "
+        "D3D12CommandList::%s%uBitValueX: "
         "list=%p address=0x%llx value=0x%llx "
-        "flush=0x%x flags=0x%x pending=%zu",
-        width * 8,
+        "comparison=%u flush=0x%x flags=0x%x pending=%zu",
+        op.is_wait ? "Wait" : "Write",
+        op.width * 8,
         (void *)list,
-        (unsigned long long)address,
-        (unsigned long long)value,
-        flush,
-        flags,
+        (unsigned long long)op.address,
+        (unsigned long long)op.value,
+        op.comparison,
+        op.flush,
+        op.flags,
         list->write_count
     );
 }
@@ -912,9 +1010,14 @@ static void PE_MS_ABI command_list_write32_bottom_of_pipe_x(
     uint32_t flush,
     uint32_t flags)
 {
-    command_list_record_write(
-        list, address, value, flush, flags, 4
-    );
+    command_list_record_memory_op(list,
+        (struct deferred_gpu_write) {
+            .address = address,
+            .value = value,
+            .flush = flush,
+            .flags = flags,
+            .width = 4,
+        });
 }
 
 static void PE_MS_ABI command_list_write64_bottom_of_pipe_x(
@@ -924,8 +1027,271 @@ static void PE_MS_ABI command_list_write64_bottom_of_pipe_x(
     uint32_t flush,
     uint32_t flags)
 {
-    command_list_record_write(
-        list, address, value, flush, flags, 8
+    command_list_record_memory_op(list,
+        (struct deferred_gpu_write) {
+            .address = address,
+            .value = value,
+            .flush = flush,
+            .flags = flags,
+            .width = 8,
+        });
+}
+
+static void PE_MS_ABI command_list_wait64_x(
+    struct xbox_command_list *list,
+    uint64_t address,
+    uint32_t comparison,
+    uint64_t reference,
+    uint32_t flags)
+{
+    command_list_record_memory_op(list,
+        (struct deferred_gpu_write) {
+            .address = address,
+            .value = reference,
+            .flags = flags,
+            .width = 8,
+            .is_wait = true,
+            .comparison = comparison,
+        });
+}
+
+struct d3d12_barrier_group {
+    uint32_t type;
+    uint32_t count;
+    const void *barriers;
+};
+
+_Static_assert(sizeof(struct d3d12_barrier_group) == 16,
+               "Invalid barrier group layout");
+
+static void PE_MS_ABI command_list_barrier(
+    struct xbox_command_list *list,
+    uint32_t count,
+    const struct d3d12_barrier_group *groups)
+{
+    log_info(
+        "D3D12CommandList::Barrier: "
+        "caller=%p list=%p groups=%u",
+        __builtin_return_address(0),
+        (void *)list,
+        count
+    );
+
+    if (count && !groups)
+        abort();
+
+    for (uint32_t i = 0; i < count; ++i) {
+        log_info(
+            "Barrier group[%u]: "
+            "type=%u count=%u barriers=%p",
+            i,
+            groups[i].type,
+            groups[i].count,
+            groups[i].barriers
+        );
+    }
+}
+
+struct d3d12_rect {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+};
+
+static void PE_MS_ABI command_list_clear_render_target_view(
+    struct xbox_command_list *list,
+    uintptr_t destination,
+    const float *color,
+    uint32_t rect_count,
+    const struct d3d12_rect *rects)
+{
+    if (!destination || !color)
+        abort();
+
+    log_info(
+        "D3D12CommandList::ClearRenderTargetView: "
+        "caller=%p list=%p rtv=%p "
+        "rgba=[%.4f, %.4f, %.4f, %.4f] "
+        "rect_count=%u rects=%p (discovery only)",
+        __builtin_return_address(0),
+        (void *)list,
+        (void *)destination,
+        color[0],
+        color[1],
+        color[2],
+        color[3],
+        rect_count,
+        (const void *)rects
+    );
+}
+
+static uint64_t gpu_timestamp_now(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        abort();
+
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000)
+         + (uint64_t)ts.tv_nsec;
+}
+
+static bool execute_gpu_wait(
+    const struct deferred_gpu_write *op)
+{
+    uint64_t value = 0;
+
+    struct iovec local = {
+        .iov_base = &value,
+        .iov_len = op->width,
+    };
+
+    struct iovec remote = {
+        .iov_base = (void *)(uintptr_t)op->address,
+        .iov_len = op->width,
+    };
+
+    if (process_vm_readv(getpid(),
+            &local, 1, &remote, 1, 0) !=
+            (ssize_t)op->width) {
+        log_warn("GPU wait: inaccessible address=0x%llx",
+                 (unsigned long long)op->address);
+        return false;
+    }
+
+    bool satisfied;
+
+    switch (op->comparison) {
+    case 1: satisfied = false; break;
+    case 2: satisfied = value < op->value; break;
+    case 3: satisfied = value == op->value; break;
+    case 4: satisfied = value <= op->value; break;
+    case 5: satisfied = value > op->value; break;
+    case 6: satisfied = value != op->value; break;
+    case 7: satisfied = value >= op->value; break;
+    case 8: satisfied = true; break;
+    default:
+        log_warn("GPU wait: unknown comparison=%u",
+                 op->comparison);
+        return false;
+    }
+
+    log_info(
+        "GPU wait: address=0x%llx current=0x%llx "
+        "reference=0x%llx comparison=%u satisfied=%d",
+        (unsigned long long)op->address,
+        (unsigned long long)value,
+        (unsigned long long)op->value,
+        op->comparison,
+        satisfied
+    );
+
+    return satisfied;
+}
+
+static bool execute_gpu_write(
+    const struct deferred_gpu_write *write)
+{
+    if (write->is_wait)
+        return execute_gpu_wait(write);
+
+    uint64_t value = write->value;
+
+    if (write->width != 4 && write->width != 8)
+        return false;
+
+    if (write->flags == 1 && write->width == 8)
+        value = gpu_timestamp_now();
+    else if (write->flags != 0)
+        return false;
+
+    struct iovec local = {
+        .iov_base = &value,
+        .iov_len = write->width,
+    };
+
+    struct iovec remote = {
+        .iov_base = (void *)(uintptr_t)write->address,
+        .iov_len = write->width,
+    };
+
+    ssize_t result = process_vm_writev(
+        getpid(),
+        &local, 1,
+        &remote, 1,
+        0
+    );
+
+    if (result != (ssize_t)write->width) {
+        log_warn(
+            "GPU write failed: address=0x%llx width=%u",
+            (unsigned long long)write->address,
+            write->width
+        );
+
+        return false;
+    }
+
+    log_info(
+        "GPU write executed: address=0x%llx "
+        "value=0x%llx width=%u",
+        (unsigned long long)write->address,
+        (unsigned long long)value,
+        write->width
+    );
+
+    return true;
+}
+
+static void PE_MS_ABI queue_execute_command_lists_x(
+    struct xbox_command_queue *queue,
+    uint32_t count,
+    struct xbox_command_list *const *lists,
+    uint64_t frame_token,
+    uint32_t flags)
+{
+    log_info(
+        "D3D12CommandQueue::ExecuteCommandListsX: "
+        "caller=%p queue=%p count=%u "
+        "token=%llu flags=0x%x",
+        __builtin_return_address(0),
+        (void *)queue,
+        count,
+        (unsigned long long)frame_token,
+        flags
+    );
+
+    if (count && !lists)
+        abort();
+
+    for (uint32_t i = 0; i < count; ++i) {
+        struct xbox_command_list *list = lists[i];
+
+        if (!list)
+            abort();
+
+        log_info(
+            "Executing command list: "
+            "object=%p type=%u closed=%d writes=%zu",
+            (void *)list,
+            list->desc.type,
+            list->closed,
+            list->write_count
+        );
+
+        if (!list->closed)
+            log_warn("Submitting an open command list");
+
+        for (size_t j = 0; j < list->write_count; ++j) {
+            if (!execute_gpu_write(&list->writes[j]))
+                abort();
+        }
+    }
+
+    log_info(
+        "D3D12CommandQueue::ExecuteCommandListsX: "
+        "submission complete (software)"
     );
 }
 
@@ -973,6 +1339,76 @@ static uint32_t PE_MS_ABI command_list_get_type(
     struct xbox_command_list *list)
 {
     return list->desc.type;
+}
+
+static void PE_MS_ABI command_list_ia_set_primitive_topology(
+    struct xbox_command_list *list,
+    uint32_t topology)
+{
+    list->primitive_topology = topology;
+
+    log_info(
+        "D3D12CommandList::IASetPrimitiveTopology: "
+        "caller=%p list=%p topology=%u",
+        __builtin_return_address(0),
+        (void *)list,
+        topology
+    );
+}
+
+static void PE_MS_ABI command_list_rs_set_shading_rate(
+    struct xbox_command_list *list,
+    uint32_t rate,
+    const uint32_t *combiners)
+{
+    list->shading_rate = rate;
+
+    list->shading_rate_combiners[0] =
+        combiners ? combiners[0] : 0;
+
+    list->shading_rate_combiners[1] =
+        combiners ? combiners[1] : 0;
+
+    log_info(
+        "D3D12CommandList::RSSetShadingRate: "
+        "caller=%p list=%p rate=0x%x "
+        "combiners=[%u, %u]",
+        __builtin_return_address(0),
+        (void *)list,
+        rate,
+        list->shading_rate_combiners[0],
+        list->shading_rate_combiners[1]
+    );
+}
+
+static void PE_MS_ABI command_list_set_pipeline_state(
+    struct xbox_command_list *list,
+    void *pipeline_state)
+{
+    list->pipeline_state = pipeline_state;
+
+    log_info(
+        "D3D12CommandList::SetPipelineState: "
+        "caller=%p list=%p pipeline=%p",
+        __builtin_return_address(0),
+        (void *)list,
+        pipeline_state
+    );
+}
+
+static void PE_MS_ABI command_list_set_graphics_root_signature(
+    struct xbox_command_list *list,
+    struct xbox_root_signature *signature)
+{
+    list->graphics_root_signature = signature;
+
+    log_info(
+        "D3D12CommandList::SetGraphicsRootSignature: "
+        "caller=%p list=%p signature=%p",
+        __builtin_return_address(0),
+        (void *)list,
+        (void *)signature
+    );
 }
 
 static int32_t PE_MS_ABI device_create_command_list_x(
@@ -1037,15 +1473,22 @@ static int32_t PE_MS_ABI device_create_command_list_x(
 
     COM_METHOD(&list->base, 8, command_list_get_type);
     COM_METHOD(&list->base, 9, command_list_close);
+    COM_METHOD(&list->base, 20, command_list_ia_set_primitive_topology);
+    COM_METHOD(&list->base, 25, command_list_set_pipeline_state);
+    COM_METHOD(&list->base, 34, command_list_set_graphics_root_signature);
     COM_METHOD(&list->base, 32, command_list_set_descriptor_heaps);
+    COM_METHOD(&list->base, 52, command_list_clear_render_target_view);
     COM_METHOD(&list->base, 71, command_list_write32_bottom_of_pipe_x);
     COM_METHOD(&list->base, 72, command_list_write64_bottom_of_pipe_x);
+    COM_METHOD(&list->base, 74, command_list_wait64_x);
+    COM_METHOD(&list->base, 126, command_list_rs_set_shading_rate);
     COM_METHOD(&list->base, 139, command_list_reset_x);
+    COM_METHOD(&list->base, 146, command_list_barrier);
 
-    if (is_extended) {
+    // if (is_extended) {
         COM_METHOD(&list->base, 131, command_list_slot_131);
         COM_METHOD(&list->base, 132, command_list_slot_132);
-    }
+    // }
 
     *out = list;
 
@@ -1229,6 +1672,75 @@ struct xbox_resource {
     uint32_t initial_state;
 };
 
+static int32_t PE_MS_ABI queue_present_x(
+    struct xbox_command_queue *queue,
+    uint32_t plane_count,
+    const struct xbox_present_plane *planes,
+    const void *parameters)
+{
+    log_info(
+        "D3D12CommandQueue::PresentX: "
+        "caller=%p queue=%p planes=%u parameters=%p",
+        __builtin_return_address(0),
+        (void *)queue,
+        plane_count,
+        (const void *)parameters
+    );
+
+    if (plane_count && !planes)
+        return E_POINTER;
+
+    for (uint32_t i = 0; i < plane_count; ++i) {
+        const struct xbox_present_plane *plane = &planes[i];
+
+        log_info(
+            "Present plane[%u]: token=%llu resources=%u "
+            "color_space=%d scale_filter=%d flags=0x%x",
+            i,
+            (unsigned long long)plane->token,
+            plane->resource_count,
+            plane->color_space,
+            plane->scale_filter,
+            plane->flags
+        );
+
+        if (plane->resource_count && !plane->resources)
+            return E_POINTER;
+
+        for (uint32_t j = 0; j < plane->resource_count; ++j) {
+            struct xbox_resource *resource = plane->resources[j];
+
+            if (!resource)
+                return E_POINTER;
+
+            log_info(
+                "Present resource[%u]: object=%p "
+                "address=0x%llx size=%llux%u format=%u",
+                j,
+                (void *)resource,
+                (unsigned long long)resource->gpu_address,
+                (unsigned long long)resource->desc.width,
+                resource->desc.height,
+                resource->desc.format
+            );
+        }
+
+        if (plane->source_rects) {
+            const struct d3d12_rect *rect = plane->source_rects;
+
+            log_info(
+                "Present source rectangle: [%d,%d,%d,%d]",
+                rect->left,
+                rect->top,
+                rect->right,
+                rect->bottom
+            );
+        }
+    }
+
+    return S_OK;
+}
+
 static uint64_t PE_MS_ABI resource_get_gpu_virtual_address(
     struct xbox_resource *resource)
 {
@@ -1240,6 +1752,71 @@ static uint64_t PE_MS_ABI resource_get_gpu_virtual_address(
     );
 
     return resource->gpu_address;
+}
+
+struct d3d12_range {
+    size_t begin;
+    size_t end;
+};
+
+static int32_t PE_MS_ABI resource_map(
+    struct xbox_resource *resource,
+    uint32_t subresource,
+    const struct d3d12_range *range,
+    void **out)
+{
+    if (!out)
+        return E_POINTER;
+
+    *out = NULL;
+
+    log_info(
+        "D3D12Resource::Map: caller=%p object=%p "
+        "subresource=%u address=0x%llx "
+        "range=[0x%zx, 0x%zx] has_range=%d",
+        __builtin_return_address(0),
+        (void *)resource,
+        subresource,
+        (unsigned long long)resource->gpu_address,
+        range ? range->begin : 0,
+        range ? range->end : 0,
+        range != NULL
+    );
+
+    if (subresource != 0)
+        return E_NOTIMPL;
+
+    if (!resource->gpu_address)
+        return E_INVALIDARG;
+
+    if (range && range->end < range->begin)
+        return E_INVALIDARG;
+
+    if (range && resource->owned_length &&
+        range->end > resource->owned_length)
+        return E_INVALIDARG;
+
+    *out = (void *)(uintptr_t)resource->gpu_address;
+
+    return S_OK;
+}
+
+static void PE_MS_ABI resource_unmap(
+    struct xbox_resource *resource,
+    uint32_t subresource,
+    const struct d3d12_range *range)
+{
+    log_info(
+        "D3D12Resource::Unmap: caller=%p object=%p "
+        "subresource=%u range=[0x%zx, 0x%zx] "
+        "has_range=%d",
+        __builtin_return_address(0),
+        (void *)resource,
+        subresource,
+        range ? range->begin : 0,
+        range ? range->end : 0,
+        range != NULL
+    );
 }
 
 static struct d3d12_resource_desc *PE_MS_ABI resource_get_desc(
@@ -1273,9 +1850,10 @@ static int32_t create_resource(struct xbox_device *device, uint64_t address, con
     resource->desc = *desc;
     resource->initial_state = initial_state;
 
+    COM_METHOD(&resource->base, 8, resource_map);
+    COM_METHOD(&resource->base, 9, resource_unmap);
     COM_METHOD(&resource->base, 10, resource_get_desc);
-    COM_METHOD(&resource->base, 11,
-               resource_get_gpu_virtual_address);
+    COM_METHOD(&resource->base, 11, resource_get_gpu_virtual_address);
 
     *out = resource;
 
@@ -1465,7 +2043,17 @@ static int32_t PE_MS_ABI device_create_descriptor_heap(
     heap->memory_size =
         (size_t)desc->num_descriptors * increment;
 
-    if (desc->backing_address != NULL) {
+    log_info(
+        "DescriptorHeap backing validation: "
+        "flags=0x%x address=%p "
+        "provided_size=0x%llx required_size=0x%zx",
+        desc->flags,
+        desc->backing_address,
+        (unsigned long long)desc->backing_size,
+        heap->memory_size
+    );
+
+   if (desc->backing_address != NULL && desc->backing_size != 0) {
         if (desc->backing_size < heap->memory_size) {
             com_release(&heap->base);
             return E_INVALIDARG;
@@ -1474,6 +2062,9 @@ static int32_t PE_MS_ABI device_create_descriptor_heap(
         heap->memory = desc->backing_address;
         heap->owns_memory = false;
     } else {
+        heap->desc.backing_address = NULL;
+        heap->desc.backing_size = 0;
+
         heap->memory = mmap(
             NULL,
             heap->memory_size,
@@ -2318,6 +2909,21 @@ struct xbox_pipeline_state {
     size_t stream_size;
 };
 
+struct derived_pipeline_record {
+    uint32_t type;
+    uint8_t data[0x148];
+};
+
+_Static_assert(sizeof(struct derived_pipeline_record) == 0x14c,
+               "Invalid derived pipeline record layout");
+
+struct xbox_derived_pipeline_state {
+    struct xbox_pipeline_state pipeline;
+    struct xbox_pipeline_state *original;
+    uint32_t record_count;
+    struct derived_pipeline_record records[];
+};
+
 static int32_t PE_MS_ABI device_create_pipeline_state_x(
     struct xbox_device *device,
     const struct pipeline_state_stream_desc *desc,
@@ -2498,6 +3104,105 @@ static int32_t PE_MS_ABI device_deserialize_compute_pipeline_state_x(
     return S_OK;
 }
 
+static void derived_pipeline_destroy(struct com_object *object)
+{
+    struct xbox_derived_pipeline_state *pipeline =
+        (struct xbox_derived_pipeline_state *)object;
+
+    if (pipeline->original)
+        com_release(&pipeline->original->base);
+}
+
+static int32_t PE_MS_ABI device_create_derived_pipeline_state_x(
+    struct xbox_device *device,
+    struct xbox_pipeline_state *original,
+    uint32_t count,
+    const struct derived_pipeline_record *records,
+    const uint8_t *iid,
+    void **out)
+{
+    static const uint8_t expected_iid[16] = {
+        0xf3, 0x30, 0x5a, 0x76,
+        0x24, 0xf6, 0x6f, 0x4c,
+        0xa8, 0x28, 0xac, 0xe9,
+        0x48, 0x62, 0x24, 0x45,
+    };
+
+    if (!out)
+        return E_POINTER;
+
+    *out = NULL;
+
+    if (!original || (count && !records))
+        return E_INVALIDARG;
+
+    if (!iid || !iid_equal(iid, expected_iid))
+        return E_NOINTERFACE;
+
+    size_t records_size;
+
+    if (__builtin_mul_overflow(
+            (size_t)count,
+            sizeof(*records),
+            &records_size))
+        return E_OUTOFMEMORY;
+
+    size_t size;
+
+    if (__builtin_add_overflow(
+            sizeof(struct xbox_derived_pipeline_state),
+            records_size,
+            &size))
+        return E_OUTOFMEMORY;
+
+    struct xbox_derived_pipeline_state *pipeline =
+        (struct xbox_derived_pipeline_state *)com_create(
+            size,
+            "DerivedPipelineStateX",
+            expected_iid,
+            &device->base,
+            true
+        );
+
+    if (!pipeline)
+        return E_OUTOFMEMORY;
+
+    pipeline->pipeline.base.destroy = derived_pipeline_destroy;
+
+    pipeline->original = original;
+    pipeline->record_count = count;
+
+    com_add_ref(&original->base);
+
+    if (records_size)
+        memcpy(pipeline->records, records, records_size);
+
+    log_info(
+        "D3D12Device::CreateDerivedPipelineStateX: "
+        "caller=%p object=%p original=%p "
+        "records=%u bytes=%zu (discovery only)",
+        __builtin_return_address(0),
+        (void *)pipeline,
+        (void *)original,
+        count,
+        records_size
+    );
+
+    for (uint32_t i = 0; i < count; ++i) {
+        log_info(
+            "Derived pipeline record[%u]: type=%u",
+            i,
+            pipeline->records[i].type
+        );
+    }
+
+    com_log_created(&pipeline->pipeline.base);
+
+    *out = pipeline;
+
+    return S_OK;
+}
+
 struct graphics_pipeline_desc_x {
     struct xbox_root_signature *root_signature;
     struct compute_pipeline_part parts[6];
@@ -2641,6 +3346,7 @@ static struct xbox_device *host_create_device(void)
     COM_METHOD(&device->base, 39, device_create_query_heap);
     COM_METHOD(&device->base, 41, device_create_command_signature);
     COM_METHOD(&device->base, 48, device_create_command_queue_x);
+    COM_METHOD(&device->base, 55, device_create_derived_pipeline_state_x);
     COM_METHOD(&device->base, 57, device_deserialize_graphics_pipeline_state_x);
     COM_METHOD(&device->base, 61, device_create_sampler_x);
     COM_METHOD(&device->base, 67, device_deserialize_compute_pipeline_state_x);

@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <iat_patch.h>
 #include <log.h>
@@ -115,8 +116,113 @@ static int32_t PE_MS_ABI texture_computer_copy_into(
     return E_NOTIMPL;
 }
 
+static void xg_write_u32(void *out, size_t offset, uint32_t value)
+{
+    memcpy((uint8_t *)out + offset, &value, sizeof(value));
+}
+
+static void xg_write_u64(void *out, size_t offset, uint64_t value)
+{
+    memcpy((uint8_t *)out + offset, &value, sizeof(value));
+}
+
+static int32_t PE_MS_ABI texture_computer_get_resource_layout(
+    struct xg_texture_computer *computer,
+    void *out)
+{
+    if (!out)
+        return (int32_t)0x80004003u;
+
+    const struct xg_resource_desc *desc = &computer->desc;
+
+    log_info(
+        "XGTextureComputer::GetResourceLayout: "
+        "caller=%p object=%p width=%llu height=%u "
+        "format=%u mips=%u layout=0x%x",
+        __builtin_return_address(0),
+        (void *)computer,
+        (unsigned long long)desc->width,
+        desc->height,
+        desc->format,
+        (unsigned int)desc->mip_levels,
+        desc->layout
+    );
+
+    /* Currently supports single-plane, single-mip A8 textures. */
+    if (desc->dimension != 3 ||
+        desc->format != 65 ||
+        desc->mip_levels != 1 ||
+        desc->depth_or_array_size != 1 ||
+        desc->sample_count != 1 ||
+        (desc->flags & 3) ||
+        (desc->layout != 0x100 && desc->layout != 1) ||
+        !desc->width || desc->width > 16384 ||
+        !desc->height || desc->height > 16384) {
+        log_warn("XG GetResourceLayout: unsupported texture");
+        abort();
+    }
+
+    uint32_t width = (uint32_t)desc->width;
+    uint32_t height = desc->height;
+
+    uint32_t pitch = (width + 255u) & ~255u;
+    uint64_t size = (uint64_t)pitch * height;
+
+    memset(out, 0, 0x1b40);
+
+    /* Resource header. */
+    xg_write_u64(out, 0x00, size);
+    xg_write_u64(out, 0x08, 256);
+    xg_write_u32(out, 0x10, 1);
+    xg_write_u32(out, 0x14, 1);
+    xg_write_u32(out, 0x1b38, desc->dimension);
+
+    /* Plane 0. */
+    uint8_t *plane = (uint8_t *)out + 0x18;
+
+    xg_write_u32(plane, 0x00, 1);
+    xg_write_u64(plane, 0x08, size);
+    xg_write_u64(plane, 0x10, size);
+    xg_write_u64(plane, 0x18, 0);
+    xg_write_u64(plane, 0x20, 256);
+    xg_write_u32(plane, 0x28, 1);
+    xg_write_u32(plane, 0x2c, 1);
+    xg_write_u32(plane, 0x30, 0);
+
+    /* Mip 0. */
+    uint8_t *mip = plane + 0x38;
+
+    xg_write_u64(mip, 0x00, size);
+    xg_write_u64(mip, 0x08, 0);
+    xg_write_u64(mip, 0x10, size);
+    xg_write_u32(mip, 0x18, pitch);
+    xg_write_u32(mip, 0x1c, pitch);
+    xg_write_u32(mip, 0x20, 256);
+    xg_write_u32(mip, 0x24, pitch);
+    xg_write_u32(mip, 0x28, height);
+    xg_write_u32(mip, 0x2c, 1);
+    xg_write_u32(mip, 0x30, width);
+    xg_write_u32(mip, 0x34, height);
+    xg_write_u32(mip, 0x38, width);
+    xg_write_u32(mip, 0x3c, height);
+    xg_write_u32(mip, 0x40, 1);
+    xg_write_u32(mip, 0x44, 1);
+    xg_write_u32(mip, 0x48, 0);
+    xg_write_u32(mip, 0x60, 1);
+
+    log_info(
+        "XG GetResourceLayout: size=0x%llx pitch=%u "
+        "alignment=256 planes=1 mips=1",
+        (unsigned long long)size,
+        pitch
+    );
+
+    return 0;
+}
+
 static const uintptr_t texture_computer_vtable[32] = {
     [1] = (uintptr_t)texture_computer_release,
+    [2] = (uintptr_t)texture_computer_get_resource_layout,
     [8] = (uintptr_t)texture_computer_copy_into,
 };
 

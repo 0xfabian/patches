@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <iat_patch.h>
+#include <log.h>
 
 struct win_large_integer {
     int64_t quad_part;
@@ -73,12 +74,24 @@ static int32_t PE_MS_ABI QueryPerformanceFrequency(struct win_large_integer *fre
     return 1;
 }
 
+static int32_t PE_MS_ABI GetThreadPriority(void *thread)
+{
+    log_dbg(
+        "GetThreadPriority: caller=%p thread=%p priority=0",
+        __builtin_return_address(0),
+        thread
+    );
+
+    return 0;
+}
+
 static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-0.dll", "GetCurrentThreadId", GetCurrentThreadId, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-0.dll", "GetCurrentProcessId", GetCurrentProcessId, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-0.dll", "GetCurrentProcess", GetCurrentProcess, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-2.dll", "SetProcessPriorityBoost", SetProcessPriorityBoost, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-0.dll", "GetStartupInfoW", GetStartupInfoW, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-0.dll", "GetThreadPriority", GetThreadPriority, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-profile-l1-1-0.dll", "QueryPerformanceCounter", QueryPerformanceCounter, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-core-profile-l1-1-0.dll", "QueryPerformanceFrequency", QueryPerformanceFrequency, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT_END,

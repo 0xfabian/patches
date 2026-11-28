@@ -472,7 +472,7 @@ static void host_show_window(void *userdata)
             SDL_FillSurfaceRect(
                 surface,
                 NULL,
-                SDL_MapSurfaceRGB(surface, 30, 60, 120)
+                SDL_MapSurfaceRGB(surface, 255, 0, 255)
             );
 
             if (SDL_UpdateWindowSurface(window->native))
@@ -507,10 +507,32 @@ static int32_t PE_MS_ABI ShowWindow(void *hwnd, int32_t command)
     return request.previous_visibility;
 }
 
+static int32_t PE_MS_ABI PeekMessageA(
+    void *message,
+    void *hwnd,
+    uint32_t filter_min,
+    uint32_t filter_max,
+    uint32_t remove_flags)
+{
+    log_dbg(
+        "PeekMessageA: caller=%p msg=%p hwnd=%p "
+        "min=0x%x max=0x%x flags=0x%x",
+        __builtin_return_address(0),
+        message,
+        hwnd,
+        filter_min,
+        filter_max,
+        remove_flags
+    );
+
+    return 0;
+}
+
 static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll", "RegisterClassExA", RegisterClassExA, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll", "CreateWindowExA", CreateWindowExA, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("ext-ms-win-rtcore-ntuser-window-l1-1-0.dll", "ShowWindow", ShowWindow, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("ext-ms-win-rtcore-ntuser-message-ansi-l1-1-0.dll", "PeekMessageA", PeekMessageA, IAT_PATCH_STUB),
     IAT_PATCH_EXPORT_END,
 };
 
