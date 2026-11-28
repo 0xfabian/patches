@@ -227,7 +227,12 @@ static __attribute__((sysv_abi, noipa)) int32_t host_allocate_physical(
     log_info("XMemAllocatePhysicalPages: caller=%p flags=0x%lx count=%zu array=%p",
              caller, (unsigned long)flags, count, (void *)pages);
 
-    if (flags != 0x280 || !count || count > INT64_MAX / XMEM_PAGE_SIZE) {
+    /*
+     * Observed physical allocation classes: 0x280 and 0x380.
+     * Both currently use the same sparse host backing.
+     * Semantics of the additional 0x100 flag remain unknown.
+     */
+    if ((flags != 0x280 && flags != 0x380) || !count || count > INT64_MAX / XMEM_PAGE_SIZE) {
         log_info("XMemAllocatePhysicalPages: unsupported flags or count");
         *page_count = 0;
         return 0;
@@ -353,6 +358,123 @@ static void *PE_MS_ABI XMemMapPhysicalPages(void *address,
 {
     return host_map_physical(address, page_count, pages,
                              __builtin_return_address(0));
+}
+
+static __attribute__((sysv_abi, noipa))
+int32_t host_map_physical_scatter(
+    void *const *addresses,
+    uintptr_t count,
+    const uintptr_t *pages,
+    void *caller)
+{
+    log_info(
+        "XMemMapPhysicalPagesScatter: "
+        "caller=%p addresses=%p count=%lu pages=%p",
+        caller,
+        (const void *)addresses,
+        (unsigned long)count,
+        (const void *)pages
+    );
+
+    if (!addresses || !count ||
+        count > SIZE_MAX / XMEM_PAGE_SIZE)
+        return 0;
+
+    int32_t result = 0;
+    pthread_mutex_lock(&xmem_lock);
+
+    /* Validate every destination and PFN before mapping. */
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t address = (uintptr_t)addresses[i];
+
+        if (!address ||
+            address % XMEM_PAGE_SIZE ||
+            !find_region(address, XMEM_PAGE_SIZE)) {
+            log_info(
+                "Scatter: invalid address at index %zu: %p",
+                i, addresses[i]
+            );
+            goto done;
+        }
+
+        if (pages && pages[i] && !valid_pfn(pages[i])) {
+            log_info(
+                "Scatter: invalid PFN at index %zu: 0x%lx",
+                i, (unsigned long)pages[i]
+            );
+            goto done;
+        }
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        void *address = addresses[i];
+        uintptr_t pfn = pages ? pages[i] : 0;
+
+        struct xmem_region *r =
+            find_region((uintptr_t)address, XMEM_PAGE_SIZE);
+
+        void *p;
+
+        if (!pfn) {
+            p = mmap(
+                address,
+                XMEM_PAGE_SIZE,
+                PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS |
+                    MAP_FIXED | MAP_NORESERVE,
+                -1,
+                0
+            );
+        } else {
+            off_t offset = (off_t)(
+                (pfn / XMEM_PFN_STRIDE - 1) *
+                XMEM_PAGE_SIZE
+            );
+
+            p = mmap(
+                address,
+                XMEM_PAGE_SIZE,
+                r->protection,
+                MAP_SHARED | MAP_FIXED,
+                physical_fd,
+                offset
+            );
+        }
+
+        if (p == MAP_FAILED) {
+            log_info(
+                "Scatter: mmap failed at index %zu "
+                "address=%p errno=%d",
+                i, address, errno
+            );
+            goto done;
+        }
+    }
+
+    result = 1;
+
+done:
+    pthread_mutex_unlock(&xmem_lock);
+
+    log_info(
+        "XMemMapPhysicalPagesScatter: result=%d",
+        result
+    );
+
+    return result;
+}
+
+static int32_t PE_MS_ABI XMemMapPhysicalPagesScatter(
+    void *const *addresses,
+    uintptr_t count,
+    const uintptr_t *pages)
+{
+    return host_map_physical_scatter(
+        addresses,
+        count,
+        pages,
+        __builtin_return_address(0)
+    );
 }
 
 static __attribute__((sysv_abi, noipa)) int32_t host_free_physical(
@@ -590,6 +712,7 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("xmem.dll", "XMemMapPhysicalPages", XMemMapPhysicalPages, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("xmem.dll", "XMemFreePhysicalPages", XMemFreePhysicalPages, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-memory-l1-1-0.dll", "VirtualFree", VirtualFree, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("xmem.dll", "XMemMapPhysicalPagesScatter", XMemMapPhysicalPagesScatter, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };
 

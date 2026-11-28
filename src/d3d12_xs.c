@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -9,14 +10,12 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <vkd3d.h>
+#include <vkd3d_utils.h>
+
 #include <iat_patch.h>
 #include <host.h>
 #include <log.h>
-
-#define S_OK           ((int32_t)0x00000000u)
-#define E_NOINTERFACE  ((int32_t)0x80004002u)
-#define E_POINTER      ((int32_t)0x80004003u)
-#define E_OUTOFMEMORY  ((int32_t)0x8007000eu)
 
 #define COM_SLOT_COUNT 512
 #define SENTINEL_STRIDE 8
@@ -101,8 +100,14 @@ struct com_object {
 _Static_assert(offsetof(struct com_object, refs) == 0x600,
                "Host metadata overlaps guest object");
 
+struct xbox_page_pool {
+    uint64_t address;
+    uint32_t page_count;
+};
+
 struct xbox_device {
     struct com_object base;
+    struct xbox_page_pool page_pool;
 };
 
 _Static_assert(offsetof(struct com_object, methods) == 0, "COM vtable offset");
@@ -342,6 +347,28 @@ _Static_assert(offsetof(struct xbox_command_queue, base) == 0, "COM base offset"
 _Static_assert(offsetof(struct xbox_fence, base) == 0, "COM base offset");
 _Static_assert(offsetof(struct xbox_command_allocator, base) == 0, "COM base offset");
 
+#define GPU_TIMESTAMP_FREQUENCY UINT64_C(1000000000)
+
+static int32_t PE_MS_ABI queue_get_timestamp_frequency(
+    struct xbox_command_queue *queue,
+    uint64_t *frequency)
+{
+    if (!frequency)
+        return E_POINTER;
+
+    *frequency = GPU_TIMESTAMP_FREQUENCY;
+
+    log_info(
+        "D3D12CommandQueue::GetTimestampFrequency: "
+        "caller=%p queue=%p frequency=%llu",
+        __builtin_return_address(0),
+        (void *)queue,
+        (unsigned long long)*frequency
+    );
+
+    return S_OK;
+}
+
 static int32_t create_queue(struct xbox_device *device,
                             const struct d3d12_command_queue_desc_x *desc,
                             bool is_extended, const uint8_t *iid, void **out)
@@ -357,6 +384,9 @@ static int32_t create_queue(struct xbox_device *device,
 
     queue->desc = *desc;
     queue->is_extended = is_extended;
+
+    COM_METHOD(&queue->base, 18, queue_get_timestamp_frequency);
+
     *out = queue;
     com_log_created(&queue->base);
     return S_OK;
@@ -442,6 +472,34 @@ static int32_t PE_MS_ABI device_create_fence(
     return S_OK;
 }
 
+/*
+ * Delegate standard root-signature serialization to vkd3d-utils.
+ * Its Windows ABI also applies to the returned ID3DBlob interfaces.
+ * The patch module keeps the linked library loaded while guest code runs.
+ */
+static int32_t PE_MS_ABI serialize_versioned_root_signature(
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc,
+    ID3DBlob **blob,
+    ID3DBlob **diagnostic)
+{
+    if (diagnostic != NULL)
+        *diagnostic = NULL;
+
+    if (blob == NULL)
+        return E_POINTER;
+
+    *blob = NULL;
+    if (desc == NULL)
+        return E_INVALIDARG;
+
+    HRESULT result = D3D12SerializeVersionedRootSignature(desc, blob, diagnostic);
+
+    log_dbg("D3D12SerializeVersionedRootSignature: HRESULT %#x, blob %p",
+            (unsigned)result, (void *)*blob);
+
+    return result;
+}
+
 /* The caller releases the serializer blob after creation. Retain our own copy
  * of the root-signature chunk for pipeline creation and future translation. */
 struct xbox_root_signature {
@@ -476,13 +534,13 @@ static int32_t PE_MS_ABI device_create_root_signature(struct xbox_device *device
 
     if (mask > 1 || size < 36 || size > SIZE_MAX - sizeof(struct xbox_root_signature) ||
         memcmp(bytes, "DXBC", 4) != 0 || blob_word(bytes + 24) != size || blob_word(bytes + 28) != 1)
-        return (int32_t)0x80070057u;
+        return E_INVALIDARG;
 
     size_t chunk = blob_word(bytes + 32);
 
     if (chunk < 36 || chunk > size - 8 || memcmp(bytes + chunk, "RTS0", 4) != 0 ||
         blob_word(bytes + chunk + 4) != size - chunk - 8 || size - chunk - 8 < 24)
-        return (int32_t)0x80070057u;
+        return E_INVALIDARG;
 
     struct xbox_root_signature *signature = (struct xbox_root_signature *)com_create(sizeof(*signature) + size, "RootSignature", iid, &device->base, false);
 
@@ -534,7 +592,7 @@ static int32_t PE_MS_ABI device_create_command_signature(struct xbox_device *dev
         return E_NOINTERFACE;
 
     if (desc->argument_count != 1 || root_signature != NULL || desc->node_mask > 1)
-        return (int32_t)0x80004001u;
+        return E_NOTIMPL;
 
     uint32_t type = desc->arguments[0].type;
 
@@ -553,7 +611,7 @@ static int32_t PE_MS_ABI device_create_command_signature(struct xbox_device *dev
 
     if (minimum == 0 || desc->byte_stride < minimum || (desc->byte_stride & 3) != 0) {
         log_warn("Unsupported indirect command: type %u, stride %u", type, desc->byte_stride);
-        return (int32_t)0x80004001u;
+        return E_NOTIMPL;
     }
 
     struct xbox_command_signature *signature = (struct xbox_command_signature *)com_create(sizeof(*signature), "CommandSignature", iid, &device->base, true);
@@ -596,9 +654,9 @@ static int32_t PE_MS_ABI device_create_query_heap(struct xbox_device *device, co
     if (!iid_equal(iid, query_heap_iid))
         return E_NOINTERFACE;
 
-    if (desc->type != 0 || desc->count == 0 || desc->node_mask > 1) {
+    if ((desc->type != 0 && desc->type != 2) || desc->count == 0 || desc->node_mask > 1) {
         log_warn("Unsupported query heap: type %u, count %u, node mask %#x", desc->type, desc->count, desc->node_mask);
-        return (int32_t)0x80070057u;
+        return E_INVALIDARG;
     }
 
     struct xbox_query_heap *heap = (struct xbox_query_heap *)com_create(sizeof(*heap), "QueryHeap", query_heap_iid, &device->base, true);
@@ -616,6 +674,23 @@ static int32_t PE_MS_ABI device_create_query_heap(struct xbox_device *device, co
 static int32_t PE_MS_ABI allocator_reset(struct xbox_command_allocator *allocator)
 {
     log_dbg("D3D12CommandAllocator::Reset: object=%p", (void *)allocator);
+    return S_OK;
+}
+
+static int32_t PE_MS_ABI allocator_set_allocation_callback_x(
+    struct xbox_command_allocator *allocator,
+    uintptr_t callback,
+    void *context)
+{
+    log_dbg(
+        "D3D12CommandAllocator::SetAllocationCallbackX: "
+        "caller=%p object=%p callback=0x%llx context=%p",
+        __builtin_return_address(0),
+        (void *)allocator,
+        (unsigned long long)callback,
+        context
+    );
+
     return S_OK;
 }
 
@@ -642,6 +717,7 @@ static int32_t PE_MS_ABI device_create_command_allocator(
 
     allocator->type = type;
     COM_METHOD(&allocator->base, 8, allocator_reset);
+    COM_METHOD(&allocator->base, 9, allocator_set_allocation_callback_x);
     *out = allocator;
     com_log_created(&allocator->base);
     return S_OK;
@@ -665,6 +741,14 @@ struct d3d12_command_list_desc_x {
 _Static_assert(sizeof(struct d3d12_command_list_desc_x) == 16,
                "Xbox command list descriptor layout");
 
+struct deferred_gpu_write {
+    uint64_t address;
+    uint64_t value;
+    uint32_t flush;
+    uint32_t flags;
+    uint32_t width;
+};
+
 struct xbox_command_list {
     struct com_object base;
 
@@ -673,12 +757,22 @@ struct xbox_command_list {
 
     void *pipeline_state;
     bool closed;
+
+    uint32_t descriptor_heap_count;
+    void *descriptor_heaps[2];
+
+    struct deferred_gpu_write *writes;
+    size_t write_count;
+    size_t write_capacity;
 };
 
 static void command_list_destroy(struct com_object *object)
 {
     struct xbox_command_list *list =
         (struct xbox_command_list *)object;
+
+    if (list->writes)
+        free(list->writes);
 
     if (list->allocator != NULL)
         com_release(&list->allocator->base);
@@ -696,6 +790,143 @@ static int32_t PE_MS_ABI command_list_close(
     list->closed = true;
 
     return S_OK;
+}
+
+static int32_t PE_MS_ABI command_list_reset_x(
+    struct xbox_command_list *list,
+    struct xbox_command_allocator *allocator,
+    void *pipeline_state,
+    uint32_t flags)
+{
+    if (!allocator)
+        return E_POINTER;
+
+    com_add_ref(&allocator->base);
+
+    if (list->allocator)
+        com_release(&list->allocator->base);
+
+    list->allocator = allocator;
+    list->pipeline_state = pipeline_state;
+    list->closed = false;
+    list->descriptor_heap_count = 0;
+    list->write_count = 0;
+    memset(list->descriptor_heaps, 0, sizeof(list->descriptor_heaps));
+
+    log_info(
+        "D3D12CommandList::ResetX: "
+        "list=%p allocator=%p pipeline=%p flags=0x%x",
+        (void *)list,
+        (void *)allocator,
+        pipeline_state,
+        flags
+    );
+
+    return S_OK;
+}
+
+static void PE_MS_ABI command_list_set_descriptor_heaps(
+    struct xbox_command_list *list,
+    uint32_t count,
+    void *const *heaps)
+{
+    if (count > 2 || (count && !heaps)) {
+        log_warn("SetDescriptorHeaps: invalid count=%u", count);
+        return;
+    }
+
+    list->descriptor_heap_count = count;
+
+    memset(list->descriptor_heaps, 0,
+           sizeof(list->descriptor_heaps));
+
+    for (uint32_t i = 0; i < count; ++i)
+        list->descriptor_heaps[i] = heaps[i];
+
+    log_info(
+        "D3D12CommandList::SetDescriptorHeaps: "
+        "list=%p count=%u heaps=[%p, %p]",
+        (void *)list,
+        count,
+        list->descriptor_heaps[0],
+        list->descriptor_heaps[1]
+    );
+}
+
+static void command_list_record_write(
+    struct xbox_command_list *list,
+    uint64_t address,
+    uint64_t value,
+    uint32_t flush,
+    uint32_t flags,
+    uint32_t width)
+{
+    if (list->write_count == list->write_capacity) {
+        size_t capacity = list->write_capacity
+            ? list->write_capacity * 2
+            : 64;
+
+        if (capacity < list->write_capacity ||
+            capacity > SIZE_MAX / sizeof(*list->writes))
+            abort();
+
+        void *memory = realloc(
+            list->writes,
+            capacity * sizeof(*list->writes)
+        );
+
+        if (!memory)
+            abort();
+
+        list->writes = memory;
+        list->write_capacity = capacity;
+    }
+
+    list->writes[list->write_count++] =
+        (struct deferred_gpu_write) {
+            .address = address,
+            .value = value,
+            .flush = flush,
+            .flags = flags,
+            .width = width,
+        };
+
+    log_info(
+        "D3D12CommandList::Write%uBitValueBottomOfPipeX: "
+        "list=%p address=0x%llx value=0x%llx "
+        "flush=0x%x flags=0x%x pending=%zu",
+        width * 8,
+        (void *)list,
+        (unsigned long long)address,
+        (unsigned long long)value,
+        flush,
+        flags,
+        list->write_count
+    );
+}
+
+static void PE_MS_ABI command_list_write32_bottom_of_pipe_x(
+    struct xbox_command_list *list,
+    uint64_t address,
+    uint32_t value,
+    uint32_t flush,
+    uint32_t flags)
+{
+    command_list_record_write(
+        list, address, value, flush, flags, 4
+    );
+}
+
+static void PE_MS_ABI command_list_write64_bottom_of_pipe_x(
+    struct xbox_command_list *list,
+    uint64_t address,
+    uint64_t value,
+    uint32_t flush,
+    uint32_t flags)
+{
+    command_list_record_write(
+        list, address, value, flush, flags, 8
+    );
 }
 
 static int32_t PE_MS_ABI command_list_slot_132(
@@ -806,6 +1037,10 @@ static int32_t PE_MS_ABI device_create_command_list_x(
 
     COM_METHOD(&list->base, 8, command_list_get_type);
     COM_METHOD(&list->base, 9, command_list_close);
+    COM_METHOD(&list->base, 32, command_list_set_descriptor_heaps);
+    COM_METHOD(&list->base, 71, command_list_write32_bottom_of_pipe_x);
+    COM_METHOD(&list->base, 72, command_list_write64_bottom_of_pipe_x);
+    COM_METHOD(&list->base, 139, command_list_reset_x);
 
     if (is_extended) {
         COM_METHOD(&list->base, 131, command_list_slot_131);
@@ -858,6 +1093,39 @@ static int32_t PE_MS_ABI device_schedule_frame_event_x(
         offset_us,
         ancillary,
         flags
+    );
+
+    return S_OK;
+}
+
+static _Atomic uint64_t next_frame_token = 1;
+
+static int32_t PE_MS_ABI device_wait_frame_event_x(
+    struct xbox_device *device,
+    uint32_t event_type,
+    uint32_t timeout_ms,
+    void *ancillary,
+    uint32_t flags,
+    uint64_t *token)
+{
+    (void)device;
+
+    if (!token)
+        return E_POINTER;
+
+    *token = atomic_fetch_add_explicit(
+        &next_frame_token, 1, memory_order_relaxed
+    );
+
+    log_info(
+        "D3D12Device::WaitFrameEventX: "
+        "type=%u timeout=%u ancillary=%p "
+        "flags=0x%x token=%llu (synthetic)",
+        event_type,
+        timeout_ms,
+        ancillary,
+        flags,
+        (unsigned long long)*token
     );
 
     return S_OK;
@@ -1177,7 +1445,7 @@ static int32_t PE_MS_ABI device_create_descriptor_heap(
 
     if (!increment || !desc->num_descriptors ||
         desc->num_descriptors > SIZE_MAX / increment)
-        return (int32_t)0x80070057u; /* E_INVALIDARG */
+        return E_INVALIDARG;
 
     struct xbox_descriptor_heap *heap =
         (struct xbox_descriptor_heap *)
@@ -1200,7 +1468,7 @@ static int32_t PE_MS_ABI device_create_descriptor_heap(
     if (desc->backing_address != NULL) {
         if (desc->backing_size < heap->memory_size) {
             com_release(&heap->base);
-            return (int32_t)0x80070057u;
+            return E_INVALIDARG;
         }
 
         heap->memory = desc->backing_address;
@@ -1333,6 +1601,93 @@ static void PE_MS_ABI device_create_render_target_view(struct xbox_device *devic
 
     memcpy((void *)destination, &view, sizeof(view));
     log_dbg("CreateRenderTargetView: format=%u mip=%u plane=%u destination=%p (software)", view.format, view.mip, view.plane, (void *)destination);
+}
+
+struct d3d12_dsv_desc {
+    uint32_t format;
+    uint32_t dimension;
+    uint32_t flags;
+    uint32_t data[3];
+};
+
+_Static_assert(sizeof(struct d3d12_dsv_desc) == 24,
+               "Invalid DSV descriptor layout");
+
+struct software_dsv {
+    uint64_t resource_address;
+    uint32_t format;
+    uint32_t dimension;
+    uint32_t flags;
+    uint32_t data[3];
+};
+
+_Static_assert(sizeof(struct software_dsv) == 32,
+               "Invalid software DSV size");
+
+static void PE_MS_ABI device_create_depth_stencil_view(
+    struct xbox_device *device,
+    struct xbox_resource *resource,
+    const struct d3d12_dsv_desc *desc,
+    uintptr_t destination)
+{
+    (void)device;
+
+    if (!destination || !resource || !desc) {
+        log_warn(
+            "CreateDepthStencilView: unsupported arguments"
+        );
+        return;
+    }
+
+    struct software_dsv view = {
+        .resource_address = resource->gpu_address,
+        .format = desc->format,
+        .dimension = desc->dimension,
+        .flags = desc->flags,
+    };
+
+    switch (desc->dimension) {
+    case 1: /* Texture1D */
+    case 3: /* Texture2D */
+        view.data[0] = desc->data[0];
+        break;
+
+    case 2: /* Texture1DArray */
+    case 4: /* Texture2DArray */
+        memcpy(view.data, desc->data, sizeof(view.data));
+        break;
+
+    case 5: /* Texture2DMS */
+        break;
+
+    case 6: /* Texture2DMSArray */
+        view.data[0] = desc->data[0];
+        view.data[1] = desc->data[1];
+        break;
+
+    default:
+        log_warn(
+            "CreateDepthStencilView: unsupported dimension=%u",
+            desc->dimension
+        );
+        return;
+    }
+
+    memcpy((void *)destination, &view, sizeof(view));
+
+    log_info(
+        "D3D12Device::CreateDepthStencilView: "
+        "caller=%p resource=%p address=0x%llx "
+        "format=%u dimension=%u flags=0x%x "
+        "destination=%p (software)",
+        __builtin_return_address(0),
+        (void *)resource,
+        (unsigned long long)view.resource_address,
+        view.format,
+        view.dimension,
+        view.flags,
+        (void *)destination
+    );
 }
 
 struct d3d12_uav_desc {
@@ -1660,6 +2015,69 @@ device_get_resource_allocation_info(
     return out;
 }
 
+struct d3d12_resource_allocation_info1 {
+    uint64_t offset;
+    uint64_t alignment;
+    uint64_t size;
+};
+
+_Static_assert(
+    sizeof(struct d3d12_resource_allocation_info1) == 24,
+    "Invalid allocation details layout"
+);
+
+static struct d3d12_resource_allocation_info *PE_MS_ABI
+device_get_resource_allocation_info_2(
+    struct d3d12_resource_allocation_info *out,
+    struct xbox_device *device,
+    uint32_t visible_mask,
+    uint32_t count,
+    const struct d3d12_resource_desc *descs,
+    struct d3d12_resource_allocation_info1 *details)
+{
+    if (!out)
+        return NULL;
+
+    /*
+     * Only the single-resource descriptor layout
+     * has been verified so far.
+     */
+    if (count != 1 || !descs) {
+        out->size = UINT64_MAX;
+        out->alignment = 0;
+
+        log_warn(
+            "GetResourceAllocationInfo2: "
+            "unsupported count=%u",
+            count
+        );
+
+        return out;
+    }
+
+    device_get_resource_allocation_info(
+        out, device, visible_mask, count, descs
+    );
+
+    if (details && out->size != UINT64_MAX) {
+        details[0].offset = 0;
+        details[0].alignment = out->alignment;
+        details[0].size = out->size;
+    }
+
+    log_dbg(
+        "D3D12Device::GetResourceAllocationInfo2: "
+        "caller=%p count=%u size=0x%llx "
+        "alignment=0x%llx estimated",
+        __builtin_return_address(0),
+        count,
+        (unsigned long long)out->size,
+        (unsigned long long)out->alignment
+    );
+
+    return out;
+}
+
 static void committed_resource_destroy(struct com_object *object)
 {
     struct xbox_resource *resource = (struct xbox_resource *)object;
@@ -1676,7 +2094,7 @@ static int32_t create_committed_storage(struct xbox_device *device, const struct
 
     device_get_resource_allocation_info(&info, device, 1, 1, desc);
     if (info.size == UINT64_MAX || info.size > SIZE_MAX - info.alignment)
-        return (int32_t)0x80070057u;
+        return E_INVALIDARG;
 
     const struct xmem_allocation_hooks *hooks = display ? host_guest_export("__XMemAllocationHooks__", sizeof(*hooks)) : NULL;
     void *mapping;
@@ -1685,7 +2103,7 @@ static int32_t create_committed_storage(struct xbox_device *device, const struct
 
     if (hooks != NULL) {
         if (hooks->allocate == NULL || hooks->release == NULL || info.alignment > 65536)
-            return (int32_t)0x80004001u;
+            return E_NOTIMPL;
 
         mapping = hooks->allocate(info.size, DISPLAY_XMEM_ATTRIBUTES);
         if (mapping == NULL)
@@ -1738,7 +2156,7 @@ static int32_t PE_MS_ABI device_create_committed_resource(struct xbox_device *de
     if (heap->type != 3 || flags != 0 || desc->dimension != 1 || desc->height != 1 || desc->depth_or_array_size != 1 || desc->mip_levels != 1 ||
         desc->layout != 1 || desc->format != 0 || desc->sample_count != 1 || desc->sample_quality != 0 || desc->flags != 0 || state != 0x400 || clear_value != NULL) {
         log_warn("Unsupported committed resource: heap %u flags %#x dimension %u state %#x", heap->type, flags, desc->dimension, state);
-        return (int32_t)0x80004001u;
+        return E_NOTIMPL;
     }
 
     return create_committed_storage(device, desc, state, iid, out, false);
@@ -1764,10 +2182,439 @@ static int32_t PE_MS_ABI device_create_committed_resource_x(struct xbox_device *
 
     if (heap->type != 1 || heap_flags != 8 || ext1 != 0 || ext2 != 0 || ext3 != 0) {
         log_warn("Device slot 127: unsupported heap type %u flags %#x or extension arguments", heap->type, heap_flags);
-        return (int32_t)0x80004001u;
+        return E_NOTIMPL;
     }
 
     return create_committed_storage(device, desc, state, iid, out, true);
+}
+
+static void PE_MS_ABI device_create_sampler_x(
+    struct xbox_device *device,
+    const void *desc,
+    uintptr_t destination)
+{
+    log_info(
+        "D3D12Device::CreateSamplerX: "
+        "caller=%p device=%p desc=%p destination=%p",
+        __builtin_return_address(0),
+        (void *)device,
+        desc,
+        (void *)destination
+    );
+
+    if (desc == NULL || destination == 0)
+        return;
+
+    uint32_t words[21];
+    memcpy(words, desc, sizeof(words));
+
+    log_dbg(
+        "SamplerX filters: mag=%u min=%u z=%u mip=%u",
+        words[1], words[2], words[3], words[4]
+    );
+
+    log_dbg(
+        "SamplerX fields: [%u, %u, %u]",
+        words[6], words[7], words[8]
+    );
+
+    log_dbg(
+        "SamplerX border: [%08x, %08x, %08x, %08x]",
+        words[17], words[18], words[19], words[20]
+    );
+
+    /*
+     * Discovery-only placeholder.
+     * Not a valid Scarlett hardware sampler descriptor.
+     */
+    memset((void *)destination, 0, 16);
+}
+
+static void PE_MS_ABI device_copy_descriptors_simple(
+    struct xbox_device *device,
+    uint32_t count,
+    uintptr_t destination,
+    uintptr_t source,
+    uint32_t type)
+{
+    uint32_t increment = descriptor_increment_size(type);
+
+    log_dbg(
+        "D3D12Device::CopyDescriptorsSimple: "
+        "caller=%p device=%p count=%u "
+        "destination=%p source=%p type=%u stride=%u",
+        __builtin_return_address(0),
+        (void *)device,
+        count,
+        (void *)destination,
+        (void *)source,
+        type,
+        increment
+    );
+
+    if (!count || !increment || !destination || !source)
+        return;
+
+    if (count > SIZE_MAX / increment)
+        return;
+
+    memmove(
+        (void *)destination,
+        (const void *)source,
+        (size_t)count * increment
+    );
+}
+
+static int32_t PE_MS_ABI device_register_page_pool_x(
+    struct xbox_device *device,
+    uint64_t address,
+    uint32_t page_count,
+    void **out)
+{
+    if (out == NULL)
+        return E_POINTER;
+
+    *out = NULL;
+
+    if (!address || !page_count || (address & 0xffff))
+        return E_INVALIDARG;
+
+    struct xbox_page_pool *pool = &device->page_pool;
+
+    if (pool->page_count != 0 &&
+        (pool->address != address ||
+         pool->page_count != page_count)) {
+        log_warn("RegisterPagePoolX: multiple pools not supported");
+        return E_NOTIMPL;
+    }
+
+    pool->address = address;
+    pool->page_count = page_count;
+
+    *out = pool;
+
+    log_info(
+        "D3D12Device::RegisterPagePoolX: "
+        "caller=%p device=%p address=0x%llx "
+        "pages=%u size=0x%llx handle=%p",
+        __builtin_return_address(0),
+        (void *)device,
+        (unsigned long long)address,
+        page_count,
+        (unsigned long long)page_count * 0x10000ull,
+        *out
+    );
+
+    return S_OK;
+}
+
+struct pipeline_state_stream_desc {
+    size_t size;
+    const void *stream;
+};
+
+struct xbox_pipeline_state {
+    struct com_object base;
+    size_t stream_size;
+};
+
+static int32_t PE_MS_ABI device_create_pipeline_state_x(
+    struct xbox_device *device,
+    const struct pipeline_state_stream_desc *desc,
+    const uint8_t *iid,
+    void **out)
+{
+    static const uint8_t pipeline_iid[16] = {
+        0xf3, 0x30, 0x5a, 0x76, 0x24, 0xf6, 0x6f, 0x4c,
+        0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45,
+    };
+
+    if (out == NULL)
+        return E_POINTER;
+
+    *out = NULL;
+
+    if (desc == NULL || iid == NULL)
+        return E_POINTER;
+
+    if (!iid_equal(iid, pipeline_iid))
+        return E_NOINTERFACE;
+
+    if (desc->size == 0 || desc->stream == NULL)
+        return E_INVALIDARG;
+
+    struct xbox_pipeline_state *pipeline =
+        (struct xbox_pipeline_state *)
+        com_create(
+            sizeof(*pipeline),
+            "PipelineState",
+            pipeline_iid,
+            &device->base,
+            true
+        );
+
+    if (pipeline == NULL)
+        return E_OUTOFMEMORY;
+
+    pipeline->stream_size = desc->size;
+
+    *out = pipeline;
+
+    log_info(
+        "CreatePipelineStateX: caller=%p "
+        "stream=%p size=0x%zx (discovery only)",
+        __builtin_return_address(0),
+        desc->stream,
+        desc->size
+    );
+
+    com_log_created(&pipeline->base);
+
+    return S_OK;
+}
+
+struct compute_pipeline_part {
+    const void *data;
+    size_t size;
+};
+
+struct compute_pipeline_desc_x {
+    struct xbox_root_signature *root_signature;
+    struct compute_pipeline_part parts[4];
+};
+
+_Static_assert(sizeof(struct compute_pipeline_desc_x) == 72,
+               "Invalid compute pipeline descriptor size");
+
+_Static_assert(offsetof(struct compute_pipeline_desc_x, parts[2]) == 0x28,
+               "Invalid compute program offset");
+
+struct xbox_compute_pipeline_state {
+    struct xbox_pipeline_state pipeline;
+    struct xbox_root_signature *root_signature;
+    struct compute_pipeline_part parts[4];
+    uint8_t bytes[];
+};
+
+static void compute_pipeline_destroy(struct com_object *object)
+{
+    struct xbox_compute_pipeline_state *pipeline =
+        (struct xbox_compute_pipeline_state *)object;
+
+    if (pipeline->root_signature)
+        com_release(&pipeline->root_signature->base);
+}
+
+static int32_t PE_MS_ABI device_deserialize_compute_pipeline_state_x(
+    struct xbox_device *device,
+    const struct compute_pipeline_desc_x *desc,
+    const uint8_t *iid,
+    void **out)
+{
+    static const uint8_t expected_iid[16] = {
+        0xf3, 0x30, 0x5a, 0x76,
+        0x24, 0xf6, 0x6f, 0x4c,
+        0xa8, 0x28, 0xac, 0xe9,
+        0x48, 0x62, 0x24, 0x45,
+    };
+
+    if (!out)
+        return E_POINTER;
+
+    *out = NULL;
+
+    if (!desc || !iid)
+        return E_POINTER;
+
+    if (!iid_equal(iid, expected_iid))
+        return E_NOINTERFACE;
+
+    if (!desc->parts[2].data || !desc->parts[2].size)
+        return (int32_t)0x80070057u;
+
+    size_t size = sizeof(struct xbox_compute_pipeline_state);
+
+    for (size_t i = 0; i < 4; ++i) {
+        if (desc->parts[i].size && !desc->parts[i].data)
+            return E_POINTER;
+
+        if (desc->parts[i].size > SIZE_MAX - size)
+            return E_OUTOFMEMORY;
+
+        size += desc->parts[i].size;
+    }
+
+    struct xbox_compute_pipeline_state *pipeline =
+        (struct xbox_compute_pipeline_state *)
+        com_create(
+            size,
+            "ComputePipelineStateX",
+            expected_iid,
+            &device->base,
+            true
+        );
+
+    if (!pipeline)
+        return E_OUTOFMEMORY;
+
+    pipeline->pipeline.base.destroy = compute_pipeline_destroy;
+    pipeline->root_signature = desc->root_signature;
+
+    if (pipeline->root_signature)
+        com_add_ref(&pipeline->root_signature->base);
+
+    uint8_t *cursor = pipeline->bytes;
+
+    for (size_t i = 0; i < 4; ++i) {
+        size_t length = desc->parts[i].size;
+
+        pipeline->parts[i].data = length ? cursor : NULL;
+        pipeline->parts[i].size = length;
+
+        if (length) {
+            memcpy(cursor, desc->parts[i].data, length);
+            cursor += length;
+        }
+    }
+
+    log_info(
+        "D3D12Device::DeserializeComputePipelineStateX: "
+        "caller=%p object=%p root=%p "
+        "kind0=%zu kind1=%zu kind6=%zu kind7=%zu "
+        "(discovery only)",
+        __builtin_return_address(0),
+        (void *)pipeline,
+        (void *)pipeline->root_signature,
+        pipeline->parts[0].size,
+        pipeline->parts[1].size,
+        pipeline->parts[2].size,
+        pipeline->parts[3].size
+    );
+
+    com_log_created(&pipeline->pipeline.base);
+
+    *out = pipeline;
+
+    return S_OK;
+}
+
+struct graphics_pipeline_desc_x {
+    struct xbox_root_signature *root_signature;
+    struct compute_pipeline_part parts[6];
+};
+
+_Static_assert(sizeof(struct graphics_pipeline_desc_x) == 104,
+               "Invalid graphics pipeline descriptor size");
+
+_Static_assert(offsetof(struct graphics_pipeline_desc_x, parts[5]) == 0x58,
+               "Invalid graphics pipeline descriptor layout");
+
+struct xbox_graphics_pipeline_state {
+    struct xbox_pipeline_state pipeline;
+    struct xbox_root_signature *root_signature;
+    struct compute_pipeline_part parts[6];
+    uint8_t bytes[];
+};
+
+static void graphics_pipeline_destroy(struct com_object *object)
+{
+    struct xbox_graphics_pipeline_state *pipeline =
+        (struct xbox_graphics_pipeline_state *)object;
+
+    if (pipeline->root_signature)
+        com_release(&pipeline->root_signature->base);
+}
+
+static int32_t PE_MS_ABI device_deserialize_graphics_pipeline_state_x(
+    struct xbox_device *device,
+    const struct graphics_pipeline_desc_x *desc,
+    const uint8_t *iid,
+    void **out)
+{
+    static const uint8_t expected_iid[16] = {
+        0xf3, 0x30, 0x5a, 0x76,
+        0x24, 0xf6, 0x6f, 0x4c,
+        0xa8, 0x28, 0xac, 0xe9,
+        0x48, 0x62, 0x24, 0x45,
+    };
+
+    if (!out)
+        return E_POINTER;
+
+    *out = NULL;
+
+    if (!desc || !iid)
+        return E_POINTER;
+
+    if (!iid_equal(iid, expected_iid))
+        return E_NOINTERFACE;
+
+    size_t size = sizeof(struct xbox_graphics_pipeline_state);
+
+    for (size_t i = 0; i < 6; ++i) {
+        if (desc->parts[i].size && !desc->parts[i].data)
+            return E_POINTER;
+
+        if (desc->parts[i].size > SIZE_MAX - size)
+            return E_OUTOFMEMORY;
+
+        size += desc->parts[i].size;
+    }
+
+    struct xbox_graphics_pipeline_state *pipeline =
+        (struct xbox_graphics_pipeline_state *)
+        com_create(
+            size,
+            "GraphicsPipelineStateX",
+            expected_iid,
+            &device->base,
+            true
+        );
+
+    if (!pipeline)
+        return E_OUTOFMEMORY;
+
+    pipeline->pipeline.base.destroy = graphics_pipeline_destroy;
+    pipeline->root_signature = desc->root_signature;
+
+    if (pipeline->root_signature)
+        com_add_ref(&pipeline->root_signature->base);
+
+    uint8_t *cursor = pipeline->bytes;
+
+    for (size_t i = 0; i < 6; ++i) {
+        size_t length = desc->parts[i].size;
+
+        pipeline->parts[i].data = length ? cursor : NULL;
+        pipeline->parts[i].size = length;
+
+        if (length) {
+            memcpy(cursor, desc->parts[i].data, length);
+            cursor += length;
+        }
+    }
+
+    log_info(
+        "D3D12Device::DeserializeGraphicsPipelineStateX: "
+        "caller=%p object=%p root=%p "
+        "sizes=[%zu, %zu, %zu, %zu, %zu, %zu] "
+        "(discovery only)",
+        __builtin_return_address(0),
+        (void *)pipeline,
+        (void *)pipeline->root_signature,
+        pipeline->parts[0].size,
+        pipeline->parts[1].size,
+        pipeline->parts[2].size,
+        pipeline->parts[3].size,
+        pipeline->parts[4].size,
+        pipeline->parts[5].size
+    );
+
+    com_log_created(&pipeline->pipeline.base);
+
+    *out = pipeline;
+
+    return S_OK;
 }
 
 static struct xbox_device *host_create_device(void)
@@ -1785,6 +2632,8 @@ static struct xbox_device *host_create_device(void)
     COM_METHOD(&device->base, 18, device_create_shader_resource_view);
     COM_METHOD(&device->base, 19, device_create_unordered_access_view);
     COM_METHOD(&device->base, 20, device_create_render_target_view);
+    COM_METHOD(&device->base, 21, device_create_depth_stencil_view);
+    COM_METHOD(&device->base, 24, device_copy_descriptors_simple);
     COM_METHOD(&device->base, 25, device_get_resource_allocation_info);
     COM_METHOD(&device->base, 26, device_get_custom_heap_properties);
     COM_METHOD(&device->base, 27, device_create_committed_resource);
@@ -1792,10 +2641,17 @@ static struct xbox_device *host_create_device(void)
     COM_METHOD(&device->base, 39, device_create_query_heap);
     COM_METHOD(&device->base, 41, device_create_command_signature);
     COM_METHOD(&device->base, 48, device_create_command_queue_x);
+    COM_METHOD(&device->base, 57, device_deserialize_graphics_pipeline_state_x);
+    COM_METHOD(&device->base, 61, device_create_sampler_x);
+    COM_METHOD(&device->base, 67, device_deserialize_compute_pipeline_state_x);
     COM_METHOD(&device->base, 70, device_create_raw_srv_x);
     COM_METHOD(&device->base, 73, device_create_command_list_x);
+    COM_METHOD(&device->base, 74, device_register_page_pool_x);
     COM_METHOD(&device->base, 78, device_set_frame_interval_x);
     COM_METHOD(&device->base, 79, device_schedule_frame_event_x);
+    COM_METHOD(&device->base, 80, device_wait_frame_event_x);
+    COM_METHOD(&device->base, 86, device_create_pipeline_state_x);
+    COM_METHOD(&device->base, 108, device_get_resource_allocation_info_2);
     COM_METHOD(&device->base, 127, device_create_committed_resource_x);
     COM_METHOD(&device->base, 133, device_create_placed_resource_x);
 
@@ -1868,6 +2724,7 @@ static int32_t PE_MS_ABI D3D12XboxCreateDevice(
 static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX", D3D12ConfigureVirtualMemoryX, IAT_PATCH_STUB),
     IAT_PATCH_EXPORT("d3d12_xs.dll", "D3D12XboxCreateDevice", D3D12XboxCreateDevice, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("d3d12_xs.dll", "D3D12SerializeVersionedRootSignature", serialize_versioned_root_signature, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };
 
