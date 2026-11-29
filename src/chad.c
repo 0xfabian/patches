@@ -160,16 +160,15 @@ static int32_t PE_MS_ABI XDspConnectWithMaximumStreamLimit(
 
     pthread_mutex_unlock(&dsp_lock);
 
-    fprintf(stderr,
-            "[INFO] XDspConnectWithMaximumStreamLimit: "
-            "memory=%p size=0x%x ir_limit=%u "
-            "max_streams=%u channels=%u client=%p\n",
-            memory,
-            memory_size,
-            impulse_response_limit,
-            max_streams,
-            channel_config,
-            (void *)client);
+    log_info("XDspConnectWithMaximumStreamLimit: "
+             "memory=%p size=0x%x ir_limit=%u "
+             "max_streams=%u channels=%u client=%p\n",
+             memory,
+             memory_size,
+             impulse_response_limit,
+             max_streams,
+             channel_config,
+             (void *)client);
 
     return S_OK;
 }

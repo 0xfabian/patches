@@ -21,6 +21,8 @@
 #include <time.h>
 #include <ctype.h>
 
+#include <log.h>
+
 #define MS PE_MS_ABI
 #define P IAT_PATCH_PARTIAL
 #define S IAT_PATCH_STUB
@@ -32,7 +34,7 @@
 
 static __attribute__((noreturn)) void stop(const char *what)
 {
-    fprintf(stderr,"[ERROR] MSVCP140 unsupported: %s\n",what);
+    log_err("MSVCP140 unsupported: %s\n",what);
     /* UD2 instead of abort(): the guest thread supervisor can capture SIGILL. */
     __builtin_trap();
 }
@@ -182,7 +184,7 @@ static Locale *MS sb_getloc(const SB *p,Locale *out){return copy_locale(out,p->l
  * vtordisp field plus alignment padding. For derived objects use their vbtable. */
 static const iat_patch_target ios_vt[1],ios_char_vt[1],ios_wide_vt[1],istream_vt[1],ostream_vt[1],iostream_c_vt[1],iostream_w_vt[1];
 static IOS *MS ios_ctor(IOS *p){p->vt=ios_vt;return p;}
-static BasicIOS *MS basic_ios_ctor(BasicIOS *p){fprintf(stderr,"[INFO] MSVCP140 basic_ios<char> ctor: this=%p caller=%p\n",(void*)p,__builtin_return_address(0));p->base.vt=ios_char_vt;return p;}
+static BasicIOS *MS basic_ios_ctor(BasicIOS *p){log_info("MSVCP140 basic_ios<char> ctor: this=%p caller=%p\n",(void*)p,__builtin_return_address(0));p->base.vt=ios_char_vt;return p;}
 static void MS ios_dtor(IOS *p){(void)p;/* guest callbacks/locale teardown not supported */}
 static void MS stream_dtor(void *p){(void)p;/* non-virtual-base destructor */}
 static void *MS ios_delete(void *p,unsigned flags){if(flags&3)stop("ios deleting destructor");return p;}
@@ -225,8 +227,8 @@ static Fpos *MS ostream_tell(void *p,Fpos *r){return tell(p,r,2);}
 
 /* Do not return Linux FILE* to a PE CRT. Wire these to the existing guest CRT
  * fopen/path overlay in a later revision. */
-static void *MS fiopen_c(const char *p,int mode,int prot){(void)mode;(void)prot;fprintf(stderr,"[ERROR] MSVCP140 _Fiopen unavailable: %s\n",p?p:"(null)");return NULL;}
-static void *MS fiopen_w(const uint16_t *p,int mode,int prot){(void)p;(void)mode;(void)prot;fprintf(stderr,"[ERROR] MSVCP140 wide _Fiopen unavailable\n");return NULL;}
+static void *MS fiopen_c(const char *p,int mode,int prot){(void)mode;(void)prot;log_err("MSVCP140 _Fiopen unavailable: %s\n",p?p:"(null)");return NULL;}
+static void *MS fiopen_w(const uint16_t *p,int mode,int prot){(void)p;(void)mode;(void)prot;log_err("MSVCP140 wide _Fiopen unavailable\n");return NULL;}
 static bool MS uncaught(void){return false;}
 static uint32_t MS random_device(void){uint32_t r;size_t n=0;while(n<sizeof(r)){ssize_t k=getrandom((char*)&r+n,sizeof(r)-n,0);if(k<0&&errno==EINTR)continue;if(k<=0)stop("random_device");n+=(size_t)k;}return r;}
 static int64_t ticks(clockid_t c,int64_t scale){struct timespec t;if(clock_gettime(c,&t))stop("clock_gettime");return (int64_t)t.tv_sec*scale+t.tv_nsec/(1000000000/scale);}

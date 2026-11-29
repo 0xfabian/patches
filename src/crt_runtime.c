@@ -30,8 +30,6 @@ static char *crt_environment[] = {NULL};
 static int crt_arguments_initialized;
 static char crt_command_line_a[32768];
 static pthread_once_t crt_command_line_once = PTHREAD_ONCE_INIT;
-static void(PE_MS_ABI *crt_exit_callbacks[256])(void);
-static size_t crt_exit_callback_count;
 static _Thread_local pe_thread_exit_callback_fn crt_thread_exit_callbacks[256];
 static _Thread_local size_t crt_thread_exit_callback_count;
 
@@ -215,12 +213,55 @@ static int32_t *PE_MS_ABI __p__commode(void)
     return &crt_commit_mode;
 }
 
-static int32_t PE_MS_ABI _crt_atexit(void(PE_MS_ABI *callback)(void))
+typedef void (PE_MS_ABI *crt_exit_callback)(void);
+
+static pthread_mutex_t crt_exit_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static crt_exit_callback *crt_exit_callbacks;
+static size_t crt_exit_callback_count;
+static size_t crt_exit_callback_capacity;
+
+static int32_t PE_MS_ABI _crt_atexit(crt_exit_callback callback)
 {
-    if (callback == NULL || crt_exit_callback_count == sizeof(crt_exit_callbacks) / sizeof(crt_exit_callbacks[0]))
-        PATCH_RETURN_ERROR(-1);
+    if (callback == NULL) {
+        log_err("_crt_atexit: NULL callback");
+        return -1;
+    }
+
+    pthread_mutex_lock(&crt_exit_lock);
+
+    if (crt_exit_callback_count == crt_exit_callback_capacity) {
+        size_t capacity = crt_exit_callback_capacity
+            ? crt_exit_callback_capacity * 2
+            : 256;
+
+        if (capacity < crt_exit_callback_capacity ||
+            capacity > SIZE_MAX / sizeof(*crt_exit_callbacks)) {
+            pthread_mutex_unlock(&crt_exit_lock);
+            log_err("_crt_atexit: capacity overflow");
+            return -1;
+        }
+
+        crt_exit_callback *callbacks = realloc(
+            crt_exit_callbacks,
+            capacity * sizeof(*callbacks)
+        );
+
+        if (callbacks == NULL) {
+            pthread_mutex_unlock(&crt_exit_lock);
+            log_err("_crt_atexit: allocation failed");
+            return -1;
+        }
+
+        crt_exit_callbacks = callbacks;
+        crt_exit_callback_capacity = capacity;
+
+        log_dbg("_crt_atexit: expanded capacity to %zu", capacity);
+    }
 
     crt_exit_callbacks[crt_exit_callback_count++] = callback;
+
+    pthread_mutex_unlock(&crt_exit_lock);
 
     return 0;
 }
