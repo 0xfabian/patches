@@ -1,30 +1,31 @@
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stddef.h>
 
 #include <iat_patch.h>
 
 typedef int32_t(PE_MS_ABI *top_level_exception_filter_fn)(void *exception_pointers);
 
-static top_level_exception_filter_fn top_level_exception_filter;
+static _Atomic(top_level_exception_filter_fn) top_level_exception_filter;
 
 static void *PE_MS_ABI SetUnhandledExceptionFilter(top_level_exception_filter_fn filter)
 {
     union {
         void *address;
         top_level_exception_filter_fn function;
-    } previous = {.function = top_level_exception_filter};
+    } previous = {.function = atomic_exchange(&top_level_exception_filter,filter)};
 
-    top_level_exception_filter = filter;
 
     return previous.address;
 }
 
 static int32_t PE_MS_ABI UnhandledExceptionFilter(void *exception_pointers)
 {
-    if (top_level_exception_filter == NULL)
+    top_level_exception_filter_fn filter=atomic_load(&top_level_exception_filter);
+    if (filter == NULL)
         return 0;
 
-    return top_level_exception_filter(exception_pointers);
+    return filter(exception_pointers);
 }
 
 static const struct iat_patch_export exports[] = {

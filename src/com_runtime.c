@@ -1,4 +1,8 @@
+#define _GNU_SOURCE
 #include <stdint.h>
+#include <sys/random.h>
+#include <errno.h>
+#include <stdio.h>
 #include <stddef.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -129,7 +133,7 @@ static int32_t PE_MS_ABI co_create_instance(const uint8_t *clsid, void *outer, u
 static _Thread_local uint32_t com_init_count;
 static _Thread_local uint32_t com_apartment;
 
-static int32_t PE_MS_ABI com_initialize_ex(void *reserved, uint32_t flags)
+static __attribute__((sysv_abi, noipa)) int32_t host_com_initialize_ex(void *reserved, uint32_t flags)
 {
     if (reserved != NULL || (flags & ~COM_COINIT_VALID) != 0) {
         log_err("CoInitializeEx: caller=%p invalid reserved=%p flags=%#x",
@@ -156,7 +160,7 @@ static int32_t PE_MS_ABI com_initialize_ex(void *reserved, uint32_t flags)
     return result;
 }
 
-static void PE_MS_ABI com_uninitialize(void)
+static __attribute__((sysv_abi, noipa)) void host_com_uninitialize(void)
 {
     if (com_init_count != 0) {
         --com_init_count;
@@ -171,10 +175,35 @@ static void PE_MS_ABI com_uninitialize(void)
              __builtin_return_address(0), (unsigned)com_init_count);
 }
 
+static int32_t PE_MS_ABI com_initialize_ex(void *r, uint32_t f) { return host_com_initialize_ex(r,f); }
+static void PE_MS_ABI com_uninitialize(void) { host_com_uninitialize(); }
+
+static int32_t PE_MS_ABI co_create_guid(uint8_t *out)
+{
+    if (!out) return COM_E_INVALIDARG;
+    uint8_t b[16]; size_t off=0;
+    while (off<sizeof(b)) { ssize_t got=getrandom(b+off,sizeof(b)-off,0); if (got<0 && errno==EINTR) continue; if (got<=0) return (int32_t)0x80004005u; off+=(size_t)got; }
+    /* Version nibble is in byte 7 for little-endian GUID.Data3. */
+    b[7]=(b[7]&15)|0x40; b[8]=(b[8]&63)|0x80;
+    memcpy(out,b,sizeof(b)); return COM_S_OK;
+}
+static int32_t PE_MS_ABI string_from_guid2(const uint8_t *g,uint16_t *out,int32_t count)
+{
+    if (!g || !out || count<39) return 0;
+    char text[39];
+    int n=snprintf(text,sizeof(text),"{%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+        g[3],g[2],g[1],g[0],g[5],g[4],g[7],g[6],g[8],g[9],g[10],g[11],g[12],g[13],g[14],g[15]);
+    if (n!=38) return 0;
+    for (int i=0;i<=n;++i) out[i]=(uint8_t)text[i];
+    return n+1;
+}
+
 static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-core-com-l1-1-0.dll", "CoCreateInstance", co_create_instance, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-com-l1-1-0.dll", "CoInitializeEx", com_initialize_ex, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-com-l1-1-0.dll", "CoUninitialize", com_uninitialize, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-com-l1-1-0.dll", "CoCreateGuid", co_create_guid, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-core-com-l1-1-0.dll", "StringFromGUID2", string_from_guid2, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT_END,
 };
 

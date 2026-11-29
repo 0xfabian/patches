@@ -37,15 +37,17 @@ static void output_append(struct format_output *output, const char *text, size_t
         memcpy(output->buffer + output->length, text, copied);
     }
 
-    output->length += length;
+    output->length = length > SIZE_MAX - output->length ? SIZE_MAX : output->length + length;
 }
 
 static size_t utf16_to_utf8(char *output, size_t capacity, const uint16_t *input)
 {
     size_t length = 0;
 
-    if (input == NULL)
+    if (input == NULL) {
+        if (capacity) output[0] = 0;
         return 0;
+    }
 
     while (*input != 0) {
         uint32_t codepoint = *input++;
@@ -79,7 +81,7 @@ static size_t utf16_to_utf8(char *output, size_t capacity, const uint16_t *input
             encoded_length = 4;
         }
 
-        if (length + encoded_length > capacity)
+        if (capacity == 0 || length + encoded_length >= capacity)
             break;
 
         memcpy(output + length, encoded, encoded_length);
@@ -117,11 +119,8 @@ static int format_conversion(struct format_output *output, const char *specifica
         if (result < 0)
             return result;
 
-        size_t used = (size_t)result;
-        if (used >= sizeof(temporary))
-            used = sizeof(temporary) - 1;
-        output_append(output, temporary, used);
-        output->length += (size_t)result - used;
+        if ((size_t)result >= sizeof(temporary)) return -1;
+        output_append(output, temporary, (size_t)result);
         return result;
     }
 
@@ -150,11 +149,8 @@ static int format_conversion(struct format_output *output, const char *specifica
     if (result < 0)
         return result;
 
-    size_t used = (size_t)result;
-    if (used >= sizeof(temporary))
-        used = sizeof(temporary) - 1;
-    output_append(output, temporary, used);
-    output->length += (size_t)result - used;
+    if ((size_t)result >= sizeof(temporary)) return -1;
+    output_append(output, temporary, (size_t)result);
 
     return result;
 }
@@ -164,7 +160,7 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
     (void)options;
     (void)locale;
 
-    if (buffer == NULL || format == NULL || arguments == NULL || buffer_count == 0)
+    if (buffer == NULL || format == NULL || arguments == NULL || buffer_count == 0 || locale != NULL)
         PATCH_RETURN_ERROR(-1);
 
     struct format_output output = {
@@ -193,8 +189,12 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
         size_t spec_length = 0;
         specification[spec_length++] = '%';
 
-        while (strchr("-+ #0'", *cursor) != NULL && *cursor != '\0')
+        /* Reserve enough room for width, precision, length and conversion.
+         * Repeated flags are redundant; bound the parser before appending. */
+        while (*cursor && strchr("-+ #0'", *cursor)) {
+            if (spec_length >= sizeof(specification) - 32) goto invalid_format;
             specification[spec_length++] = *cursor++;
+        }
 
         if (*cursor == '*') {
             int32_t width = (int32_t)arguments[argument_index++];
@@ -210,8 +210,10 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
 
             spec_length += (size_t)snprintf(specification + spec_length, sizeof(specification) - spec_length, "%d", width);
         } else {
-            while (isdigit((unsigned char)*cursor) && spec_length + 1 < sizeof(specification))
+            while (isdigit((unsigned char)*cursor)) {
+                if (spec_length >= sizeof(specification) - 32) goto invalid_format;
                 specification[spec_length++] = *cursor++;
+            }
         }
 
         if (*cursor == '.') {
@@ -229,11 +231,22 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
                     spec_length += (size_t)snprintf(specification + spec_length, sizeof(specification) - spec_length, "%d", precision);
                 }
             } else {
-                while (isdigit((unsigned char)*cursor) && spec_length + 1 < sizeof(specification))
+                while (isdigit((unsigned char)*cursor)) {
+                    if (spec_length >= sizeof(specification) - 32) goto invalid_format;
                     specification[spec_length++] = *cursor++;
+                }
             }
         }
 
+        /* Limit numeric width/precision to avoid pathological libc work.
+         * Dynamic values are already limited above. */
+        unsigned number = 0;
+        for (size_t i = 1; i < spec_length; ++i) {
+            if (isdigit((unsigned char)specification[i])) {
+                number = number * 10u + (unsigned)(specification[i] - '0');
+                if (number > 4096) goto invalid_format;
+            } else number = 0;
+        }
         char length_modifier = '\0';
 
         if (cursor[0] == 'h' && cursor[1] == 'h') {
@@ -260,6 +273,14 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
         }
 
         ++cursor;
+        if (!strchr("diuoxXfFeEgGaAcCsSpn", conversion)) goto invalid_format;
+        if (conversion == 'n') goto invalid_format; /* UCRT disables printf %n by default. */
+        if (strchr("sScC", conversion) && length_modifier && !strchr("hlw", length_modifier)) goto invalid_format;
+        if (strchr("cC", conversion) && (conversion == 'C' || length_modifier == 'l' || length_modifier == 'w')) goto invalid_format;
+        if (strchr("fFeEgGaA", conversion) && length_modifier && length_modifier != 'l' && length_modifier != 'L') goto invalid_format;
+        if (conversion == 'p' && length_modifier) goto invalid_format;
+        if (strchr("diuoxX", conversion) && (length_modifier == 'L' || length_modifier == 'w')) goto invalid_format;
+        if (spec_length > sizeof(specification) - 4) goto invalid_format;
 
         if (length_modifier == 'q') {
             specification[spec_length++] = 'l';
@@ -267,9 +288,9 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
         } else if (length_modifier == 'H') {
             specification[spec_length++] = 'h';
             specification[spec_length++] = 'h';
-        } else if (length_modifier == 'h') {
+        } else if (length_modifier == 'h' && strchr("diuoxX", conversion)) {
             specification[spec_length++] = 'h';
-        } else if (length_modifier == 'h' || length_modifier == 'l') {
+        } else if (length_modifier == 'l') {
             if (strchr("diuoxX", conversion) != NULL) {
                 if (length_modifier == 'l') {
                     conversion = conversion;
@@ -290,7 +311,7 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
 
         if (conversion == 'S') {
             conversion = 's';
-            length_modifier = 'l';
+            if (length_modifier != 'h') length_modifier = 'l';
         } else if (conversion == 'C') {
             conversion = 'c';
             length_modifier = 'l';
@@ -298,23 +319,6 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
 
         specification[spec_length++] = conversion;
         specification[spec_length] = '\0';
-
-        if (conversion == 'n') {
-            void *target = (void *)(uintptr_t)arguments[argument_index++];
-
-            if (target != NULL) {
-                if (length_modifier == 'h')
-                    *(short *)target = (short)output.length;
-                else if (length_modifier == 'l')
-                    *(int32_t *)target = (int32_t)output.length;
-                else if (length_modifier == 'q')
-                    *(int64_t *)target = (int64_t)output.length;
-                else
-                    *(int32_t *)target = (int32_t)output.length;
-            }
-
-            continue;
-        }
 
         union format_argument argument = {.bits = arguments[argument_index++]};
 
@@ -346,8 +350,7 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
                 specification
             );
 
-            output_append(&output, token_start,
-                        (size_t)(cursor - token_start));
+            goto invalid_format;
         }
     }
 
@@ -357,6 +360,9 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
         PATCH_RETURN_ERROR(-1);
 
     return output.length > INT32_MAX ? -1 : (int32_t)output.length;
+invalid_format:
+    buffer[0] = 0;
+    PATCH_RETURN_ERROR(-1);
 }
 
 static int host_vsscanf(
@@ -844,11 +850,20 @@ fail:
     return -1;
 }
 
+static int32_t PE_MS_ABI runtime_stdio_common_vsprintf_s(uint64_t options, char *buffer, size_t count,
+    const char *format, void *locale, const uint64_t *arguments)
+{
+    int32_t rc = runtime_stdio_common_vsprintf(options, buffer, count, format, locale, arguments);
+    if (rc < 0 && buffer && count) buffer[0] = 0;
+    return rc;
+}
+
 static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsprintf", runtime_stdio_common_vsprintf, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswprintf", runtime_stdio_common_vswprintf_s, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswprintf_s", runtime_stdio_common_vswprintf_s, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsscanf", runtime_stdio_common_vsscanf, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsprintf_s", runtime_stdio_common_vsprintf_s, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };
 

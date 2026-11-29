@@ -448,41 +448,11 @@ static int32_t PE_MS_ABI XDspSubmitCommand(
 }
 
 static const struct iat_patch_export exports[] = {
-    IAT_PATCH_EXPORT(
-        "chad.dll",
-        "XDspConnectWithMaximumStreamLimit",
-        XDspConnectWithMaximumStreamLimit,
-        IAT_PATCH_PARTIAL
-    ),
-
-    IAT_PATCH_EXPORT(
-        "chad.dll",
-        "XDspDisconnect",
-        XDspDisconnect,
-        IAT_PATCH_PARTIAL
-    ),
-
-    IAT_PATCH_EXPORT(
-        "chad.dll",
-        "XDspActivate",
-        XDspActivate,
-        IAT_PATCH_PARTIAL
-    ),
-
-    IAT_PATCH_EXPORT(
-        "chad.dll",
-        "XDspDeactivate",
-        XDspDeactivate,
-        IAT_PATCH_PARTIAL
-    ),
-
-    IAT_PATCH_EXPORT(
-        "chad.dll",
-        "XDspSubmitCommand",
-        XDspSubmitCommand,
-        IAT_PATCH_PARTIAL
-    ),
-
+    IAT_PATCH_EXPORT("chad.dll", "XDspConnectWithMaximumStreamLimit", XDspConnectWithMaximumStreamLimit, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("chad.dll", "XDspDisconnect", XDspDisconnect, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("chad.dll", "XDspActivate", XDspActivate, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("chad.dll", "XDspDeactivate", XDspDeactivate, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("chad.dll", "XDspSubmitCommand", XDspSubmitCommand, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };
 

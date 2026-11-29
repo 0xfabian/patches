@@ -71,12 +71,12 @@ _Static_assert(sizeof(struct win_timeval) == 8, "Windows timeval size");
 /* Partial: this is not yet shared with the guest TEB GetLastError slot. */
 static _Thread_local int32_t wsa_error;
 static atomic_bool started;
-static int32_t fail(int32_t error) {
+static __attribute__((sysv_abi, noipa)) int32_t fail(int32_t error) {
     wsa_error = error;
     PATCH_LOG(warn, "Winsock offline failure: error=%d caller=%p", error, __builtin_return_address(0));
     return -1;
 }
-static int32_t lookup_error(int32_t error) {
+static __attribute__((sysv_abi, noipa)) int32_t lookup_error(int32_t error) {
     wsa_error = error;
     PATCH_LOG(warn, "Winsock lookup failed: error=%d caller=%p", error, __builtin_return_address(0));
     return error;
@@ -85,7 +85,8 @@ static bool is_started(void) { return atomic_load_explicit(&started, memory_orde
 static int32_t socket_error(void) {
     return fail(is_started() ? WIN_WSAENOTSOCK : WIN_WSANOTINITIALISED);
 }
-static int32_t PE_MS_ABI ws_get_last_error(void) { return wsa_error; }
+static __attribute__((sysv_abi, noipa)) int32_t host_wsa_error(void) { return wsa_error; }
+static int32_t PE_MS_ABI ws_get_last_error(void) { return host_wsa_error(); }
 
 static int32_t PE_MS_ABI WSAStartup(uint16_t requested, struct winsock_data *data)
 {
@@ -149,11 +150,11 @@ static _Thread_local struct {
     uint32_t address;
 } host_result;
 
-static struct win_hostent *PE_MS_ABI ws_gethostbyname(const char *name)
+static __attribute__((sysv_abi, noipa)) struct win_hostent *host_gethostbyname(const char *name)
 {
     if (!is_started()) { fail(WIN_WSANOTINITIALISED); return NULL; }
     uint32_t address;
-    if (!resolve_ipv4(name, false, &address)) { fail(WIN_WSAHOST_NOT_FOUND); return NULL; }
+    if (!name || !resolve_ipv4(name, false, &address)) { fail(WIN_WSAHOST_NOT_FOUND); return NULL; }
     memset(&host_result, 0, sizeof(host_result));
     size_t len = strlen(name);
     if (len >= sizeof(host_result.name)) { fail(WIN_WSAHOST_NOT_FOUND); return NULL; }
@@ -164,6 +165,8 @@ static struct win_hostent *PE_MS_ABI ws_gethostbyname(const char *name)
         WIN_AF_INET, 4, host_result.addresses};
     return &host_result.host;
 }
+
+static struct win_hostent *PE_MS_ABI ws_gethostbyname(const char *name) { return host_gethostbyname(name); }
 
 static void PE_MS_ABI ws_freeaddrinfo(struct win_addrinfo *p)
 {

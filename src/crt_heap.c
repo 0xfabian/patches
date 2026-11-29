@@ -34,10 +34,10 @@ static void *PE_MS_ABI runtime_realloc(void *allocation, size_t size)
 }
 
 static const struct iat_patch_export exports[] = {
-    IAT_PATCH_EXPORT("api-ms-win-crt-heap-l1-1-0.dll", "calloc", runtime_calloc, IAT_PATCH_FULL),
-    IAT_PATCH_EXPORT("api-ms-win-crt-heap-l1-1-0.dll", "free", runtime_free, IAT_PATCH_FULL),
-    IAT_PATCH_EXPORT("api-ms-win-crt-heap-l1-1-0.dll", "malloc", runtime_malloc, IAT_PATCH_FULL),
-    IAT_PATCH_EXPORT("api-ms-win-crt-heap-l1-1-0.dll", "realloc", runtime_realloc, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-heap-l1-1-0.dll", "calloc", runtime_calloc, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-heap-l1-1-0.dll", "free", runtime_free, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-heap-l1-1-0.dll", "malloc", runtime_malloc, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-heap-l1-1-0.dll", "realloc", runtime_realloc, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };
 

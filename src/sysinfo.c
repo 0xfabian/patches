@@ -18,8 +18,10 @@
 
 #include <iat_patch.h>
 #include <log.h>
-#include "game_path.h"
 #include "patch_diagnostics.h"
+#include "win32_error.h"
+#include <sys/sysinfo.h>
+#include <sys/resource.h>
 
 struct win_filetime {
     uint32_t low;
@@ -230,8 +232,8 @@ static int32_t PE_MS_ABI GetUserDefaultLocaleName(
 
     const int32_t length = sizeof(locale) / sizeof(locale[0]);
 
-    if (!buffer || count < length)
-        PATCH_RETURN_ERROR(0);
+    if (count == 0) return length;
+    if (!buffer || count < length) { SetLastError(count < 0 || !buffer ? 87 : 122); PATCH_RETURN_ERROR(0); }
 
     memcpy(buffer, locale, sizeof(locale));
 
@@ -293,29 +295,6 @@ static int32_t PE_MS_ABI MultiByteToWideChar(uint32_t page, uint32_t flags, cons
     return (int32_t)units;
 }
 
-/*
- * Resolve guest install paths beneath the HDD root. openat2 keeps symlinks
- * and parent components from escaping that root during the lookup.
- */
-static uint32_t PE_MS_ABI GetFileAttributesW(const uint16_t *path)
-{
-    struct stat info;
-    int fd = open_game_path(path, O_PATH, 0);
-    if (fd < 0) {
-        SetLastError(errno == ENOENT ? 2 : 5);
-        return UINT32_MAX;
-    }
-
-    int result = fstat(fd, &info);
-    close(fd);
-    if (result < 0) {
-        SetLastError(5);
-        return UINT32_MAX;
-    }
-
-    return S_ISDIR(info.st_mode) ? 0x10 : 0x80;
-}
-
 static uint32_t PE_MS_ABI LocaleNameToLCID(
     const uint16_t *name,
     uint32_t flags)
@@ -342,8 +321,120 @@ static uint32_t PE_MS_ABI LocaleNameToLCID(
     return 0x0409;
 }
 
+struct win_systemtime { uint16_t year, month, weekday, day, hour, minute, second, millisecond; };
+_Static_assert(sizeof(struct win_systemtime)==16,"SYSTEMTIME ABI");
+static void fill_systemtime(struct win_systemtime *out, const struct tm *t, unsigned ms)
+{
+    *out = (struct win_systemtime){t->tm_year+1900,t->tm_mon+1,t->tm_wday,t->tm_mday,t->tm_hour,t->tm_min,t->tm_sec,ms};
+}
+static void get_systemtime(struct win_systemtime *out, int local)
+{
+    struct timespec ts; struct tm t;
+    if (!out) return;
+    if (clock_gettime(CLOCK_REALTIME,&ts) || !(local ? localtime_r(&ts.tv_sec,&t) : gmtime_r(&ts.tv_sec,&t))) {
+        memset(out,0,sizeof(*out)); return;
+    }
+    fill_systemtime(out,&t,(unsigned)(ts.tv_nsec/1000000));
+}
+static void PE_MS_ABI GetSystemTime(struct win_systemtime *out) { get_systemtime(out,0); }
+static void PE_MS_ABI GetLocalTime(struct win_systemtime *out) { get_systemtime(out,1); }
+static int32_t PE_MS_ABI FileTimeToSystemTime(const struct win_filetime *in, struct win_systemtime *out)
+{
+    if (!in || !out) { SetLastError(87); return 0; }
+    uint64_t ticks = ((uint64_t)in->high<<32)|in->low;
+    time_t seconds = (int64_t)(ticks/10000000)-INT64_C(11644473600);
+    struct tm t;
+    if (ticks>INT64_MAX || !gmtime_r(&seconds,&t) || t.tm_year+1900>30827) { SetLastError(87); return 0; }
+    fill_systemtime(out,&t,(ticks/10000)%1000); return 1;
+}
+static int32_t PE_MS_ABI SystemTimeToFileTime(const struct win_systemtime *in, struct win_filetime *out)
+{
+    if (!in || !out || in->year<1601 || in->year>30827 || in->month<1 || in->month>12 ||
+        in->day<1 || in->day>31 || in->hour>23 || in->minute>59 || in->second>59 || in->millisecond>999) {
+        SetLastError(87); return 0;
+    }
+    struct tm t = {.tm_year=in->year-1900,.tm_mon=in->month-1,.tm_mday=in->day,.tm_hour=in->hour,.tm_min=in->minute,.tm_sec=in->second};
+    time_t sec=timegm(&t);
+    if (t.tm_year!=in->year-1900 || t.tm_mon!=in->month-1 || t.tm_mday!=in->day) { SetLastError(87); return 0; }
+    uint64_t ticks=(uint64_t)(sec+INT64_C(11644473600))*10000000+(uint64_t)in->millisecond*10000;
+    *out=(struct win_filetime){(uint32_t)ticks,(uint32_t)(ticks>>32)}; return 1;
+}
+/* The Windows APIs use current timezone rules; this uses host historical rules.
+ * Ambiguous local wall times are resolved by libc. */
+static int32_t filetime_local(const struct win_filetime *in, struct win_filetime *out, int to_local)
+{
+    if (!in || !out) { SetLastError(87); return 0; }
+    uint64_t ticks=((uint64_t)in->high<<32)|in->low;
+    if (ticks>INT64_MAX) { SetLastError(87); return 0; }
+    time_t sec=(int64_t)(ticks/10000000)-INT64_C(11644473600);
+    struct tm t;
+    if (!(to_local ? localtime_r(&sec,&t) : gmtime_r(&sec,&t))) { SetLastError(87); return 0; }
+    t.tm_isdst=-1;
+    errno=0;
+    time_t changed=to_local ? timegm(&t) : mktime(&t);
+    if ((changed==-1 && errno) || changed < -INT64_C(11644473600) || changed>INT64_MAX/INT64_C(10000000)-INT64_C(11644473600)) { SetLastError(87); return 0; }
+    uint64_t v=(uint64_t)(changed+INT64_C(11644473600))*10000000+ticks%10000000;
+    if (v>INT64_MAX) { SetLastError(87); return 0; }
+    *out=(struct win_filetime){(uint32_t)v,(uint32_t)(v>>32)}; return 1;
+}
+static int32_t PE_MS_ABI FileTimeToLocalFileTime(const struct win_filetime *in, struct win_filetime *out) { return filetime_local(in,out,1); }
+static int32_t PE_MS_ABI LocalFileTimeToFileTime(const struct win_filetime *in, struct win_filetime *out) { return filetime_local(in,out,0); }
+struct win_memory_status { uint32_t length, load; uint64_t total_phys, avail_phys, total_pagefile, avail_pagefile, total_virtual, avail_virtual, avail_extended_virtual; };
+_Static_assert(sizeof(struct win_memory_status)==64,"MEMORYSTATUSEX ABI");
+static int32_t PE_MS_ABI GlobalMemoryStatusEx(struct win_memory_status *out)
+{
+    if (!out || out->length!=sizeof(*out)) { SetLastError(87); return 0; }
+    struct sysinfo info;
+    if (sysinfo(&info)) { SetLastError(win32_from_errno(errno)); return 0; }
+    uint64_t total=(uint64_t)info.totalram*info.mem_unit;
+    uint64_t avail=((uint64_t)info.freeram+info.bufferram)*info.mem_unit;
+    /* Host MemAvailable includes reclaimable cache; no guest commit accounting. */
+    FILE *fp=fopen("/proc/meminfo","r");
+    if (fp) { char line[256]; unsigned long long kb; while (fgets(line,sizeof(line),fp)) if (sscanf(line,"MemAvailable: %llu kB",&kb)==1) { avail=kb*1024; break; } fclose(fp); }
+    if (avail>total) avail=total;
+    *out=(struct win_memory_status){.length=sizeof(*out),.load=total?(uint32_t)((total-avail)*100/total):0,
+        .total_phys=total,.avail_phys=avail,.total_pagefile=total+(uint64_t)info.totalswap*info.mem_unit,
+        .avail_pagefile=avail+(uint64_t)info.freeswap*info.mem_unit,.total_virtual=UINT64_C(1)<<47,.avail_virtual=UINT64_C(1)<<47};
+    return 1;
+}
+/* UTF-8 only. Strict invalid input handling; default-character replacement and
+ * Windows ANSI/OEM codepages are not implemented. */
+static int32_t PE_MS_ABI WideCharToMultiByte(uint32_t page,uint32_t flags,const uint16_t *input,int32_t length,char *output,int32_t capacity,const char *def,int32_t *used)
+{
+    if (page!=65001 || !input || length==0 || length < -1 || capacity<0 || (capacity && !output) || def || used) { SetLastError(87); return 0; }
+    if (flags & ~0x80u) { SetLastError(1004); return 0; }
+    size_t units=0;
+    if (length==-1) { while(input[units]) ++units; ++units; } else units=(size_t)length;
+    if (units>INT_MAX) { SetLastError(122); return 0; }
+    size_t remaining=units*2,total=0;
+    iconv_t cd=iconv_open("UTF-8","UTF-16LE");
+    if (cd==(iconv_t)-1) { SetLastError(8); return 0; }
+    char *src=(char *)input, scratch[256];
+    while (remaining) {
+        char *dst=capacity?output+total:scratch;
+        size_t room=capacity?(size_t)capacity-total:sizeof(scratch), before=room;
+        size_t rc=iconv(cd,&src,&remaining,&dst,&room);
+        total+=before-room;
+        if (rc==(size_t)-1 && !(errno==E2BIG && !capacity)) {
+            int error=errno; iconv_close(cd); SetLastError(error==E2BIG?122:1113); return 0;
+        }
+    }
+    iconv_close(cd);
+    if (total>INT_MAX) { SetLastError(122); return 0; }
+    return (int32_t)total;
+}
+
+/* Wine implements this clock using QueryPerformanceCounter. Our QPC uses
+ * CLOCK_MONOTONIC, with a 1 GHz counter frequency. */
+static int64_t PE_MS_ABI MFGetSystemTime(void)
+{
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC,&t)) return 0;
+    return (int64_t)t.tv_sec*INT64_C(10000000)+t.tv_nsec/100;
+}
+
 static const struct iat_patch_export exports[] = {
-    IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "GetFileAttributesW", GetFileAttributesW, IAT_PATCH_PARTIAL),
+
     IAT_PATCH_EXPORT("api-ms-win-core-string-l1-1-0.dll", "MultiByteToWideChar", MultiByteToWideChar, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-errorhandling-l1-1-0.dll", "GetLastError", GetLastError, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-errorhandling-l1-1-0.dll", "SetLastError", SetLastError, IAT_PATCH_PARTIAL),
@@ -354,6 +445,16 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-core-sysinfo-l1-1-0.dll", "GetTickCount64", GetTickCount64, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-core-localization-l1-2-0.dll", "GetUserDefaultLocaleName", GetUserDefaultLocaleName, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-localization-l1-2-0.dll", "LocaleNameToLCID", LocaleNameToLCID, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-sysinfo-l1-1-0.dll", "GetSystemTime", GetSystemTime, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-core-sysinfo-l1-1-0.dll", "GetLocalTime", GetLocalTime, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-sysinfo-l1-1-0.dll", "GlobalMemoryStatusEx", GlobalMemoryStatusEx, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-timezone-l1-1-0.dll", "FileTimeToSystemTime", FileTimeToSystemTime, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-core-timezone-l1-1-0.dll", "SystemTimeToFileTime", SystemTimeToFileTime, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "FileTimeToLocalFileTime", FileTimeToLocalFileTime, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "LocalFileTimeToFileTime", LocalFileTimeToFileTime, IAT_PATCH_PARTIAL),
+
+    IAT_PATCH_EXPORT("api-ms-win-core-string-l1-1-0.dll", "WideCharToMultiByte", WideCharToMultiByte, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("MFPlat.DLL", "MFGetSystemTime", MFGetSystemTime, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT_END,
 };
 

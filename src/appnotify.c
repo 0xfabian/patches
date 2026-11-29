@@ -62,10 +62,10 @@ static void PE_MS_ABI UnregisterAppConstrainedChangeNotification(void *registrat
 }
 
 static const struct iat_patch_export exports[] = {
-    IAT_PATCH_EXPORT("api-ms-win-core-psm-appnotify-l1-1-0.dll", "RegisterAppStateChangeNotification", RegisterAppStateChangeNotification, IAT_PATCH_PARTIAL),
-    IAT_PATCH_EXPORT("api-ms-win-core-psm-appnotify-l1-1-0.dll", "UnregisterAppStateChangeNotification", UnregisterAppStateChangeNotification, IAT_PATCH_PARTIAL),
-    IAT_PATCH_EXPORT("api-ms-win-core-psm-appnotify-l1-1-1.dll", "RegisterAppConstrainedChangeNotification", RegisterAppConstrainedChangeNotification, IAT_PATCH_PARTIAL),
-    IAT_PATCH_EXPORT("api-ms-win-core-psm-appnotify-l1-1-1.dll", "UnregisterAppConstrainedChangeNotification", UnregisterAppConstrainedChangeNotification, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-psm-appnotify-l1-1-0.dll", "RegisterAppStateChangeNotification", RegisterAppStateChangeNotification, IAT_PATCH_STUB),
+    IAT_PATCH_EXPORT("api-ms-win-core-psm-appnotify-l1-1-0.dll", "UnregisterAppStateChangeNotification", UnregisterAppStateChangeNotification, IAT_PATCH_STUB),
+    IAT_PATCH_EXPORT("api-ms-win-core-psm-appnotify-l1-1-1.dll", "RegisterAppConstrainedChangeNotification", RegisterAppConstrainedChangeNotification, IAT_PATCH_STUB),
+    IAT_PATCH_EXPORT("api-ms-win-core-psm-appnotify-l1-1-1.dll", "UnregisterAppConstrainedChangeNotification", UnregisterAppConstrainedChangeNotification, IAT_PATCH_STUB),
     IAT_PATCH_EXPORT_END,
 };
 

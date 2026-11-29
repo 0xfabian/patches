@@ -1,10 +1,14 @@
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <inttypes.h>
+#include <sys/statvfs.h>
+#include "game_path.h"
+#include "game_file.h"
+#include "win32_error.h"
 #include "patch_diagnostics.h"
 #include <stddef.h>
 #include <dirent.h>
 
-/* Implemented in sysinfo.c. Keep the Microsoft x64 ABI on both sides. */
-extern void PE_MS_ABI SetLastError(uint32_t error_code);
-extern uint32_t PE_MS_ABI GetLastError(void);
 
 /* File handles share CloseHandle with the synchronization objects in this module. */
 struct guest_file {
@@ -17,15 +21,21 @@ static pthread_mutex_t file_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct guest_file *files;
 static uintptr_t next_file_id = 0x10001;
 
-static void *PE_MS_ABI CreateFileW(const uint16_t *path, uint32_t access, uint32_t share, void *security, uint32_t disposition, uint32_t attributes, void *template_file)
+void *PE_MS_ABI CreateFileW(const uint16_t *path, uint32_t access, uint32_t share, void *security, uint32_t disposition, uint32_t attributes, void *template_file)
 {
     (void)share;
     (void)security;
     (void)template_file;
     int flags = access & 0x40000000u ? (access & 0x80000000u ? O_RDWR : O_WRONLY) : O_RDONLY;
 
-    if (disposition < 1 || disposition > 5 || (attributes & 0x04000000u))
+    if (disposition < 1 || disposition > 5 || (attributes & 0x04000000u)) {
+        SetLastError(87);
         PATCH_RETURN_ERROR((void *)UINTPTR_MAX);
+    }
+    if ((disposition == 2 || disposition == 5) && flags == O_RDONLY) {
+        SetLastError(5);
+        PATCH_RETURN_ERROR((void *)UINTPTR_MAX);
+    }
 
     static const int creation[] = {0, O_CREAT | O_EXCL, O_CREAT | O_TRUNC, 0, O_CREAT, O_TRUNC};
     if (disposition == 4 && flags == O_RDONLY) {
@@ -37,12 +47,12 @@ static void *PE_MS_ABI CreateFileW(const uint16_t *path, uint32_t access, uint32
     }
 
     int fd = open_game_path(path, flags | creation[disposition], disposition != 3);
-    if (fd < 0)
-        return (void *)UINTPTR_MAX;
+    if (fd < 0) { SetLastError(win32_from_errno(errno)); return (void *)UINTPTR_MAX; }
 
     struct guest_file *file = malloc(sizeof(*file));
     if (file == NULL) {
         close(fd);
+        SetLastError(8);
         PATCH_RETURN_ERROR((void *)UINTPTR_MAX);
     }
 
@@ -60,6 +70,7 @@ static void *PE_MS_ABI CreateFileW(const uint16_t *path, uint32_t access, uint32
 static int guest_file_fd(void *handle)
 {
     int fd = -1;
+    errno = EBADF;
 
     pthread_mutex_lock(&file_lock);
     for (struct guest_file *file = files; file; file = file->next) {
@@ -72,7 +83,7 @@ static int guest_file_fd(void *handle)
     return fd;
 }
 
-static int close_guest_file(void *handle)
+int close_guest_file(void *handle)
 {
     pthread_mutex_lock(&file_lock);
     for (struct guest_file **link = &files; *link; link = &(*link)->next) {
@@ -89,20 +100,18 @@ static int close_guest_file(void *handle)
     return 0;
 }
 
-static int32_t PE_MS_ABI WriteFile(void *handle, const void *buffer, uint32_t size, uint32_t *count, void *overlapped)
+int32_t PE_MS_ABI WriteFile(void *handle, const void *buffer, uint32_t size, uint32_t *count, void *overlapped)
 {
-    if (count == NULL)
-        PATCH_RETURN_ERROR(0);
+    if (count == NULL) { SetLastError(87); PATCH_RETURN_ERROR(0); }
 
     *count = 0;
-    if (overlapped != NULL)
-        PATCH_RETURN_ERROR(0);
+    if (overlapped != NULL) { SetLastError(50); PATCH_RETURN_ERROR(0); }
 
     int fd = guest_file_fd(handle);
-    if (fd < 0)
-        PATCH_RETURN_ERROR(0);
+    if (fd < 0) { SetLastError(win32_from_errno(errno)); PATCH_RETURN_ERROR(0); }
 
     if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) {
+        SetLastError(5);
         log_err("WriteFile blocked on read-only guest file handle %p", handle);
         close(fd);
         PATCH_RETURN_ERROR(0);
@@ -116,6 +125,7 @@ static int32_t PE_MS_ABI WriteFile(void *handle, const void *buffer, uint32_t si
     close(fd);
 
     if (result < 0) {
+        SetLastError(win32_from_errno(error));
         PATCH_LOG(err, "WriteFile: caller=%p handle=%p bytes=%u failed errno=%d (%s)",
                   __builtin_return_address(0), handle, size, error, strerror(error));
         return 0;
@@ -136,7 +146,7 @@ struct guest_overlapped {
 _Static_assert(sizeof(struct guest_overlapped) == 32,
                "Invalid OVERLAPPED layout");
 
-static int32_t PE_MS_ABI ReadFile(
+int32_t PE_MS_ABI ReadFile(
     void *handle,
     void *buffer,
     uint32_t size,
@@ -148,12 +158,10 @@ static int32_t PE_MS_ABI ReadFile(
     if (count)
         *count = 0;
 
-    if (!count && !ov)
-        PATCH_RETURN_ERROR(0);
+    if (!count && !ov) { SetLastError(87); PATCH_RETURN_ERROR(0); }
 
     int fd = guest_file_fd(handle);
-    if (fd < 0)
-        PATCH_RETURN_ERROR(0);
+    if (fd < 0) { SetLastError(win32_from_errno(errno)); PATCH_RETURN_ERROR(0); }
 
     uint64_t offset = 0;
     ssize_t result;
@@ -164,6 +172,7 @@ static int32_t PE_MS_ABI ReadFile(
 
         if (offset > INT64_MAX) {
             close(fd);
+            SetLastError(87);
             PATCH_RETURN_ERROR(0);
         }
 
@@ -185,6 +194,7 @@ static int32_t PE_MS_ABI ReadFile(
     close(fd);
 
     if (result < 0) {
+        SetLastError(win32_from_errno(error));
         log_err("ReadFile failed: handle=%p errno=%d",
                 handle, error);
 
@@ -224,19 +234,20 @@ static int32_t PE_MS_ABI ReadFile(
     return 1;
 }
 
-static int32_t PE_MS_ABI GetFileSizeEx(void *handle, int64_t *size)
+int32_t PE_MS_ABI GetFileSizeEx(void *handle, int64_t *size)
 {
     int fd = guest_file_fd(handle);
-    if (fd < 0)
-        PATCH_RETURN_ERROR(0);
+    if (fd < 0) { SetLastError(win32_from_errno(errno)); PATCH_RETURN_ERROR(0); }
 
     struct stat info;
-    int ok = size && fstat(fd, &info) == 0;
+    if (!size) { close(fd); SetLastError(87); return 0; }
+    int ok = fstat(fd, &info) == 0;
     if (ok)
         *size = info.st_size;
 
     int error = errno;
     close(fd);
+    if (!ok) SetLastError(win32_from_errno(error));
     if (!ok)
         PATCH_LOG(err, "GetFileSizeEx: caller=%p handle=%p output=%p fstat errno=%d",
                   __builtin_return_address(0), handle, (void *)size, error);
@@ -249,18 +260,20 @@ static void store_file_time(void *out, struct statx_timestamp time)
     memcpy(out, &ticks, sizeof(ticks));
 }
 
-static int32_t PE_MS_ABI GetFileTime(void *handle, void *created, void *accessed, void *modified)
+int32_t PE_MS_ABI GetFileTime(void *handle, void *created, void *accessed, void *modified)
 {
     int fd = guest_file_fd(handle);
-    if (fd < 0)
-        PATCH_RETURN_ERROR(0);
+    if (fd < 0) { SetLastError(win32_from_errno(errno)); PATCH_RETURN_ERROR(0); }
 
     struct statx info;
     int ok = statx(fd, "", AT_EMPTY_PATH, STATX_BTIME | STATX_ATIME | STATX_MTIME, &info) == 0;
+    int error = errno;
     close(fd);
 
-    if (!ok || (created && !(info.stx_mask & STATX_BTIME)))
+    if (!ok || (created && !(info.stx_mask & STATX_BTIME))) {
+        SetLastError(ok ? 50 : win32_from_errno(error));
         PATCH_RETURN_WARN(0);
+    }
 
     if (created)
         store_file_time(created, info.stx_btime);
@@ -283,22 +296,19 @@ struct guest_file_attribute_data {
 _Static_assert(sizeof(struct guest_file_attribute_data) == 36,
                "Invalid WIN32_FILE_ATTRIBUTE_DATA layout");
 
-static int32_t PE_MS_ABI GetFileAttributesExW(
+int32_t PE_MS_ABI GetFileAttributesExW(
     const uint16_t *path,
     uint32_t level,
     struct guest_file_attribute_data *out)
 {
-    if (!out)
-        PATCH_RETURN_ERROR(0);
+    if (!out) { SetLastError(87); PATCH_RETURN_ERROR(0); }
 
     memset(out, 0, sizeof(*out));
 
-    if (!path || level != 0)
-        PATCH_RETURN_ERROR(0);
+    if (!path || level != 0) { SetLastError(87); PATCH_RETURN_ERROR(0); }
 
     int fd = open_game_path(path, O_PATH, 0);
-    if (fd < 0)
-        return 0;
+    if (fd < 0) { SetLastError(win32_from_errno(errno)); return 0; }
 
     struct statx info = {0};
 
@@ -308,10 +318,10 @@ static int32_t PE_MS_ABI GetFileAttributesExW(
         &info
     );
 
+    int error = errno;
     close(fd);
 
-    if (result < 0)
-        PATCH_RETURN_ERROR(0);
+    if (result < 0) { SetLastError(win32_from_errno(error)); PATCH_RETURN_ERROR(0); }
 
     if (S_ISDIR(info.stx_mode)) {
         out->attributes = 0x10; /* FILE_ATTRIBUTE_DIRECTORY */
@@ -380,7 +390,7 @@ _Static_assert(offsetof(struct guest_stat64, ctime) == 0x30,
  * has separate guest errno storage, route failures through its shared
  * Windows errno translation/setter as well.
  */
-static int32_t PE_MS_ABI crt_wstat64(
+int32_t PE_MS_ABI crt_wstat64(
     const uint16_t *path,
     struct guest_stat64 *out)
 {
@@ -498,15 +508,15 @@ fail:
 static int local_entry_change(const uint16_t *path, int create, int directory)
 {
     char guest[PATH_MAX];
-    if (decode_game_path(path, guest) < 0)
-        PATCH_RETURN_ERROR(0);
+    if (decode_game_path(path, guest) < 0) { SetLastError(win32_from_errno(errno)); PATCH_RETURN_ERROR(0); }
 
     log_dbg("local_entry_change: guest=\"%s\" create=%d directory=%d",
             guest, create, directory);
 
     char *relative = guest + 3;
-    if (!allow_local_change(relative))
-        return 0;
+    while (*relative == '/') ++relative;
+    int temporary = strncasecmp(guest, "T:/", 3) == 0;
+    if (!temporary && !allow_local_change(relative)) { SetLastError(win32_from_errno(errno)); return 0; }
 
     char *leaf = strrchr(relative, '/');
     const char *parent = ".";
@@ -517,18 +527,16 @@ static int local_entry_change(const uint16_t *path, int create, int directory)
         leaf = relative;
     }
 
-    if (*leaf == 0 || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0)
-        PATCH_RETURN_ERROR(0);
+    if (*leaf == 0 || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) { SetLastError(87); PATCH_RETURN_ERROR(0); }
 
-    int root = open(GAME_WRITE_ROOT, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (root < 0)
-        PATCH_RETURN_ERROR(0);
+    int root = open(temporary ? GAME_TEMP_ROOT : GAME_WRITE_ROOT, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (root < 0) { SetLastError(win32_from_errno(errno)); PATCH_RETURN_ERROR(0); }
 
     struct open_how how = {.flags = O_PATH | O_DIRECTORY | O_CLOEXEC, .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS};
     int dir = syscall(SYS_openat2, root, parent, &how, sizeof(how));
+    int open_error = errno;
     close(root);
-    if (dir < 0)
-        PATCH_RETURN_ERROR(0);
+    if (dir < 0) { SetLastError(win32_from_errno(open_error)); PATCH_RETURN_ERROR(0); }
 
     int result = create ? mkdirat(dir, leaf, 0700) : unlinkat(dir, leaf, directory ? AT_REMOVEDIR : 0);
     int error = errno;
@@ -541,26 +549,27 @@ static int local_entry_change(const uint16_t *path, int create, int directory)
             PATCH_LOG(err, "local_entry_change: parent=%s leaf=%s create=%d directory=%d errno=%d (%s)",
                       parent, leaf, create, directory, error, strerror(error));
     }
+    if (result != 0) SetLastError(win32_from_errno(error));
     return result == 0;
 }
 
-static int32_t PE_MS_ABI CreateDirectoryW(const uint16_t *path, void *security)
+int32_t PE_MS_ABI CreateDirectoryW(const uint16_t *path, void *security)
 {
     (void)security;
     return local_entry_change(path, 1, 1);
 }
 
-static int32_t PE_MS_ABI DeleteFileW(const uint16_t *path)
+int32_t PE_MS_ABI DeleteFileW(const uint16_t *path)
 {
     return local_entry_change(path, 0, 0);
 }
 
-static int32_t PE_MS_ABI RemoveDirectoryW(const uint16_t *path)
+int32_t PE_MS_ABI RemoveDirectoryW(const uint16_t *path)
 {
     return local_entry_change(path, 0, 1);
 }
 
-static int32_t PE_MS_ABI SetFilePointerEx(
+int32_t PE_MS_ABI SetFilePointerEx(
     void *handle,
     int64_t distance,
     int64_t *new_position,
@@ -588,8 +597,7 @@ static int32_t PE_MS_ABI SetFilePointerEx(
 
     int fd = guest_file_fd(handle);
 
-    if (fd < 0)
-        PATCH_RETURN_ERROR(0);
+    if (fd < 0) { SetLastError(win32_from_errno(errno)); PATCH_RETURN_ERROR(0); }
 
     off_t position = lseek(fd, (off_t)distance, whence);
 
@@ -597,6 +605,7 @@ static int32_t PE_MS_ABI SetFilePointerEx(
     close(fd);
 
     if (position == (off_t)-1) {
+        SetLastError(win32_from_errno(error));
         log_err(
             "SetFilePointerEx: handle=%p distance=%" PRId64
             " method=%u errno=%d (%s)",
@@ -807,7 +816,7 @@ static int find_next_entry(struct guest_find *search, struct guest_find_data *ou
     return 0;
 }
 
-static void *PE_MS_ABI FindFirstFileW(const uint16_t *path, struct guest_find_data *out)
+void *PE_MS_ABI FindFirstFileW(const uint16_t *path, struct guest_find_data *out)
 {
     void *caller = __builtin_return_address(0);
     struct guest_find *search = NULL;
@@ -896,7 +905,7 @@ fail:
     return (void *)UINTPTR_MAX;
 }
 
-static int32_t PE_MS_ABI FindNextFileW(void *handle, struct guest_find_data *out)
+int32_t PE_MS_ABI FindNextFileW(void *handle, struct guest_find_data *out)
 {
     void *caller = __builtin_return_address(0);
     if (!out) {
@@ -928,7 +937,7 @@ static int32_t PE_MS_ABI FindNextFileW(void *handle, struct guest_find_data *out
     return 0;
 }
 
-static int32_t PE_MS_ABI FindClose(void *handle)
+int32_t PE_MS_ABI FindClose(void *handle)
 {
     void *caller = __builtin_return_address(0);
     pthread_mutex_lock(&find_lock);
@@ -945,4 +954,100 @@ static int32_t PE_MS_ABI FindClose(void *handle)
     find_free(search);
     log_dbg("FindClose: caller=%p handle=%p", caller, handle);
     return 1;
+}
+
+/* Only guest-owned file handles; duplicated fds survive concurrent CloseHandle. */
+int32_t PE_MS_ABI FlushFileBuffers(void *handle)
+{
+    int fd = guest_file_fd(handle);
+    if (fd < 0) { SetLastError(win32_from_errno(errno)); return 0; }
+    int rc;
+    if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) { errno = EACCES; rc = -1; }
+    else do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+    int error = errno;
+    close(fd);
+    if (rc < 0) { SetLastError(win32_from_errno(error)); PATCH_RETURN_ERROR(0); }
+    return 1;
+}
+int32_t PE_MS_ABI SetEndOfFile(void *handle)
+{
+    int fd = guest_file_fd(handle);
+    if (fd < 0) { SetLastError(win32_from_errno(errno)); return 0; }
+    off_t pos = lseek(fd, 0, SEEK_CUR);
+    int rc = -1;
+    if (pos >= 0) {
+        if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) errno = EACCES;
+        else rc = ftruncate(fd, pos);
+    }
+    int error = errno;
+    close(fd);
+    if (rc < 0) { SetLastError(win32_from_errno(error)); PATCH_RETURN_ERROR(0); }
+    return 1;
+}
+int32_t PE_MS_ABI GetDiskFreeSpaceExW(const uint16_t *path, uint64_t *available,
+                                     uint64_t *total, uint64_t *free_bytes)
+{
+    int fd = open_game_path(path, O_PATH | O_DIRECTORY, 0);
+    if (fd < 0) { SetLastError(win32_from_errno(errno)); return 0; }
+    struct statvfs info;
+    int rc = fstatvfs(fd, &info), error = errno;
+    close(fd);
+    if (rc < 0) { SetLastError(win32_from_errno(error)); return 0; }
+    uint64_t a, t, b;
+    if (__builtin_mul_overflow((uint64_t)info.f_bavail, (uint64_t)info.f_frsize, &a) ||
+        __builtin_mul_overflow((uint64_t)info.f_blocks, (uint64_t)info.f_frsize, &t) ||
+        __builtin_mul_overflow((uint64_t)info.f_bfree, (uint64_t)info.f_frsize, &b)) {
+        SetLastError(534); return 0;
+    }
+    if (available) *available = a;
+    if (total) *total = t;
+    if (free_bytes) *free_bytes = b;
+    return 1;
+}
+
+static int filetime_to_timespec(const void *value, struct timespec *out)
+{
+    uint64_t ticks = 0;
+    if (value) memcpy(&ticks, value, sizeof(ticks));
+    if (!ticks || ticks == UINT64_MAX) {
+        *out = (struct timespec){.tv_nsec = UTIME_OMIT};
+        return 1;
+    }
+    if (ticks > INT64_MAX) return 0;
+    *out = (struct timespec){.tv_sec = (int64_t)(ticks / 10000000) - INT64_C(11644473600),
+                             .tv_nsec = (long)(ticks % 10000000) * 100};
+    return 1;
+}
+int32_t PE_MS_ABI SetFileTime(void *handle, const void *created,
+                             const void *accessed, const void *modified)
+{
+    struct timespec times[2], creation;
+    if (!filetime_to_timespec(created, &creation) || !filetime_to_timespec(accessed, &times[0]) ||
+        !filetime_to_timespec(modified, &times[1])) { SetLastError(87); return 0; }
+    if (creation.tv_nsec != UTIME_OMIT) { SetLastError(50); PATCH_RETURN_WARN(0); }
+    int fd = guest_file_fd(handle);
+    if (fd < 0) { SetLastError(win32_from_errno(errno)); return 0; }
+    int rc;
+    if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) { errno = EACCES; rc = -1; }
+    else rc = futimens(fd, times);
+    int error = errno;
+    close(fd);
+    if (rc < 0) { SetLastError(win32_from_errno(error)); PATCH_RETURN_ERROR(0); }
+    return 1;
+}
+
+/* Keep both ANSI and wide attribute queries on the same overlay resolver. */
+uint32_t PE_MS_ABI GetFileAttributesW(const uint16_t *path)
+{
+    struct guest_file_attribute_data data;
+    return GetFileAttributesExW(path, 0, &data) ? data.attributes : UINT32_MAX;
+}
+uint32_t PE_MS_ABI GetFileAttributesA(const char *path)
+{
+    if (!path) { SetLastError(87); return UINT32_MAX; }
+    uint16_t wide[PATH_MAX];
+    if (find_utf16(path, wide, PATH_MAX) < 0) {
+        SetLastError(win32_from_errno(errno)); return UINT32_MAX;
+    }
+    return GetFileAttributesW(wide);
 }

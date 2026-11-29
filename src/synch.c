@@ -20,6 +20,8 @@
 #include <log.h>
 #include <terminal.h>
 #include "patch_diagnostics.h"
+#include "game_file.h"
+#include "win32_error.h"
 
 struct windows_critical_section {
     void *debug_info;
@@ -1566,7 +1568,7 @@ static void *PE_MS_ABI CreateEventW(void *security_attributes, int32_t manual_re
     return event_create(manual_reset, initial_state);
 }
 
-static int32_t PE_MS_ABI SetEvent(void *handle)
+int32_t PE_MS_ABI SetEvent(void *handle)
 {
     struct windows_event_record *event = event_acquire(handle);
 
@@ -1587,7 +1589,7 @@ static int32_t PE_MS_ABI SetEvent(void *handle)
     return 1;
 }
 
-static int32_t PE_MS_ABI ResetEvent(void *handle)
+int32_t PE_MS_ABI ResetEvent(void *handle)
 {
     struct windows_event_record *event = event_acquire(handle);
 
@@ -1665,8 +1667,6 @@ static uint32_t PE_MS_ABI WaitForSingleObjectEx(void *handle, uint32_t milliseco
     return windows_object_wait(handle, milliseconds);
 }
 
-#include "game_path.h"
-#include "game_file.inc"
 
 static int32_t PE_MS_ABI CloseHandle(void *handle)
 {
@@ -1709,6 +1709,7 @@ static int32_t PE_MS_ABI CloseHandle(void *handle)
         return 1;
 
     int result = event_close(handle);
+    if (!result) SetLastError(6);
     if (!result)
         PATCH_LOG(err, "CloseHandle: caller=%p unknown handle=%p", __builtin_return_address(0), handle);
     return result;
@@ -1880,17 +1881,16 @@ static void *PE_MS_ABI LoadLibraryExW(const uint16_t *module_name, void *file, u
 {
     (void)flags;
 
-    if (file != NULL || !wide_ascii_equal(module_name, "xgameruntime.dll"))
-        PATCH_RETURN_WARN(NULL);
+    if (file != NULL || !module_name || !wide_ascii_equal(module_name, "xgameruntime.dll")) {
+        SetLastError(file ? 87 : 126); PATCH_RETURN_WARN(NULL);
+    }
 
     return &xgame_runtime_module_token;
 }
 
 static void *PE_MS_ABI LoadLibraryW(const uint16_t *module_name)
 {
-    (void)module_name;
-
-    PATCH_RETURN_WARN(NULL);
+    return LoadLibraryExW(module_name, NULL, 0);
 }
 
 static int32_t PE_MS_ABI FreeLibrary(void *module)
@@ -2142,6 +2142,17 @@ static void PE_MS_ABI Sleep(uint32_t milliseconds)
         continue;
 }
 
+
+/* Same token-backed module set as LoadLibraryExW; no arbitrary host dlopen. */
+static void *PE_MS_ABI LoadLibraryExA(const char *name, void *file, uint32_t flags)
+{
+    (void)flags;
+    if (file || !name || !ascii_case_equal(name, "xgameruntime.dll")) {
+        SetLastError(file ? 87 : 126); PATCH_RETURN_WARN(NULL);
+    }
+    return &xgame_runtime_module_token;
+}
+
 static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "GetFileSizeEx", GetFileSizeEx, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "GetFileTime", GetFileTime, IAT_PATCH_PARTIAL),
@@ -2169,13 +2180,13 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-core-libraryloader-l1-2-0.dll", "GetModuleHandleA", GetModuleHandleA, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-libraryloader-l1-2-0.dll", "LoadLibraryExW", LoadLibraryExW, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-libraryloader-l1-2-0.dll", "FreeLibrary", FreeLibrary, IAT_PATCH_PARTIAL),
-    IAT_PATCH_EXPORT("api-ms-win-core-libraryloader-l1-2-1.dll", "LoadLibraryW", LoadLibraryW, IAT_PATCH_ERROR_STUB),
+    IAT_PATCH_EXPORT("api-ms-win-core-libraryloader-l1-2-1.dll", "LoadLibraryW", LoadLibraryW, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-0.dll", "CreateThread", CreateThread, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-0.dll", "ResumeThread", ResumeThread, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-0.dll", "OpenThread", OpenThread, IAT_PATCH_PARTIAL),
-    IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-0.dll", "SetThreadPriority", SetThreadPriority, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-0.dll", "SetThreadPriority", SetThreadPriority, IAT_PATCH_STUB),
     IAT_PATCH_EXPORT("api-ms-win-core-processtopology-l1-1-0.dll", "GetThreadGroupAffinity", GetThreadGroupAffinity, IAT_PATCH_PARTIAL),
-    IAT_PATCH_EXPORT("api-ms-win-core-processtopology-l1-1-0.dll", "SetThreadGroupAffinity", SetThreadGroupAffinity, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-processtopology-l1-1-0.dll", "SetThreadGroupAffinity", SetThreadGroupAffinity, IAT_PATCH_STUB),
     IAT_PATCH_EXPORT("api-ms-win-core-synch-l1-1-0.dll", "InitializeCriticalSectionAndSpinCount", InitializeCriticalSectionAndSpinCount, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-synch-l1-1-0.dll", "InitializeCriticalSection", InitializeCriticalSection, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-synch-l1-1-0.dll", "EnterCriticalSection", EnterCriticalSection, IAT_PATCH_PARTIAL),
@@ -2191,6 +2202,13 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "FindFirstFileW", FindFirstFileW, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "FindNextFileW", FindNextFileW, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "FindClose", FindClose, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "FlushFileBuffers", FlushFileBuffers, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "SetEndOfFile", SetEndOfFile, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "GetDiskFreeSpaceExW", GetDiskFreeSpaceExW, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-libraryloader-l1-2-0.dll", "LoadLibraryExA", LoadLibraryExA, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "SetFileTime", SetFileTime, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "GetFileAttributesW", GetFileAttributesW, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "GetFileAttributesA", GetFileAttributesA, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };
 

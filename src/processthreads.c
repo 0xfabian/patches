@@ -1,6 +1,10 @@
 #define _GNU_SOURCE
 
 #include <stddef.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include "win32_error.h"
 #include <stdint.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -86,15 +90,46 @@ static int32_t PE_MS_ABI GetThreadPriority(void *thread)
     return 0;
 }
 
+static uint32_t PE_MS_ABI GetProcessId(void *process)
+{
+    if (process==(void *)(intptr_t)-1) return (uint32_t)getpid();
+    SetLastError(6); return 0;
+}
+static void PE_MS_ABI GetCurrentThreadStackLimits(uintptr_t *low,uintptr_t *high)
+{
+    pthread_attr_t attr; void *base=NULL; size_t size=0;
+    if (pthread_getattr_np(pthread_self(),&attr)==0) {
+        (void)pthread_attr_getstack(&attr,&base,&size); pthread_attr_destroy(&attr);
+    }
+    if (low) *low=(uintptr_t)base;
+    if (high) *high=(uintptr_t)base+size;
+}
+/* Host tracer information is not the PE debugger/PEB flag. */
+static int32_t PE_MS_ABI IsDebuggerPresent(void)
+{
+    FILE *fp=fopen("/proc/self/status","r");
+    unsigned pid=0; char line[128];
+    if (fp) { while (fgets(line,sizeof(line),fp)) if (sscanf(line,"TracerPid: %u",&pid)==1) break; fclose(fp); }
+    return pid!=0;
+}
+static void PE_MS_ABI OutputDebugStringA(const char *message)
+{
+    if (message) PATCH_LOG(info,"guest debug: %.*s",4096,message);
+}
+
 static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-0.dll", "GetCurrentThreadId", GetCurrentThreadId, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-0.dll", "GetCurrentProcessId", GetCurrentProcessId, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-0.dll", "GetCurrentProcess", GetCurrentProcess, IAT_PATCH_FULL),
-    IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-2.dll", "SetProcessPriorityBoost", SetProcessPriorityBoost, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-2.dll", "SetProcessPriorityBoost", SetProcessPriorityBoost, IAT_PATCH_STUB),
     IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-0.dll", "GetStartupInfoW", GetStartupInfoW, IAT_PATCH_PARTIAL),
-    IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-0.dll", "GetThreadPriority", GetThreadPriority, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-0.dll", "GetThreadPriority", GetThreadPriority, IAT_PATCH_STUB),
     IAT_PATCH_EXPORT("api-ms-win-core-profile-l1-1-0.dll", "QueryPerformanceCounter", QueryPerformanceCounter, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-core-profile-l1-1-0.dll", "QueryPerformanceFrequency", QueryPerformanceFrequency, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-0.dll", "GetProcessId", GetProcessId, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-processthreads-l1-1-1.dll", "GetCurrentThreadStackLimits", GetCurrentThreadStackLimits, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-debug-l1-1-0.dll", "IsDebuggerPresent", IsDebuggerPresent, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-debug-l1-1-0.dll", "OutputDebugStringA", OutputDebugStringA, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };
 

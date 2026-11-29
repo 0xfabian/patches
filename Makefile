@@ -8,7 +8,7 @@ CPPFLAGS += -isystem ../loader/include
 LDFLAGS += -shared -pthread
 LDLIBS += -lm
 
-SOURCES := $(wildcard src/*.c)
+SOURCES := $(filter-out src/game_file.c,$(wildcard src/*.c))
 MODULES := $(patsubst src/%.c,%.so,$(SOURCES))
 
 .PHONY: all clean
@@ -23,8 +23,17 @@ all: $(MODULES)
 clean:
 	rm -f *.so
 
-sysinfo.so synch.so xcrdapi.so: src/game_path.h
-synch.so: src/game_file.inc
+synch.so xcrdapi.so: src/game_path.h
+sysinfo.so processthreads.so: src/win32_error.h
+# Preserve the original synch.so export/handle registry, without textual .inc inclusion.
+synch.so: src/synch.c src/game_file.c src/game_file.h src/win32_error.h sysinfo.so ../loader/include/iat_patch.h ../loader/include/pe_abi.h ../loader/include/host.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ src/synch.c src/game_file.c -L. -Wl,-rpath,'$$ORIGIN' -l:sysinfo.so $(LDLIBS)
+
+# Modules using the shared Win32 last-error state.
+processthreads.so: sysinfo.so
+processthreads.so: LDLIBS += -L. -Wl,-rpath,'$$ORIGIN' -l:sysinfo.so
+$(MODULES): src/patch_diagnostics.h
+
 
 # SDL3 window backend
 window.so: CPPFLAGS += $(shell pkg-config --cflags sdl3)
@@ -34,6 +43,6 @@ window.so: LDLIBS += $(shell pkg-config --libs sdl3)
 d3d12_xs.so: CPPFLAGS += $(shell pkg-config --cflags libvkd3d libvkd3d-utils | sed 's/-I/-isystem /g')
 d3d12_xs.so: LDLIBS += $(shell pkg-config --libs libvkd3d libvkd3d-utils)
 
-crt_stdio.so: CFLAGS += -Wno-format-nonliteral
+crt_stdio.so crt_time.so: CFLAGS += -Wno-format-nonliteral
 
 xcrdapi.so: LDLIBS += -lz

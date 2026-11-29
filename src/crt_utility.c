@@ -35,7 +35,7 @@ static void sift_down(unsigned char *base, size_t root, size_t count, size_t siz
 
 static void PE_MS_ABI runtime_qsort(void *array, size_t count, size_t size, pe_compare_fn compare)
 {
-    if (array == NULL || compare == NULL || size == 0 || count < 2)
+    if (array == NULL || compare == NULL || size == 0 || count > SIZE_MAX / size || count < 2)
         return;
 
     unsigned char *base = array;
@@ -51,7 +51,7 @@ static void PE_MS_ABI runtime_qsort(void *array, size_t count, size_t size, pe_c
 
 static void *PE_MS_ABI runtime_bsearch(const void *key, const void *array, size_t count, size_t size, pe_compare_fn compare)
 {
-    if (key == NULL || array == NULL || compare == NULL || size == 0)
+    if (key == NULL || array == NULL || compare == NULL || size == 0 || count > SIZE_MAX / size)
         return NULL;
 
     const unsigned char *base = array;

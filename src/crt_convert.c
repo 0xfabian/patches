@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <ctype.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -60,14 +61,23 @@ static int32_t PE_MS_ABI runtime_strtol(const char *text, char **end, int base)
 
 static uint32_t PE_MS_ABI runtime_strtoul(const char *text, char **end, int base)
 {
-    unsigned long long value = strtoull(text, end, base);
-
+    const char *p = text;
+    while (isspace((unsigned char)*p)) ++p;
+    int negative = *p == '-';
+    char *local_end = NULL;
+    int previous_errno = errno;
+    errno = 0;
+    unsigned long long value = strtoull(text, &local_end, base);
+    int parse_errno = errno;
+    if (!parse_errno) errno = previous_errno;
+    if (end) *end = local_end;
+    if (negative && local_end && local_end != text && parse_errno != ERANGE) value = 0ULL - value;
     if (value > UINT32_MAX) {
         errno = ERANGE;
         return UINT32_MAX;
     }
 
-    return (uint32_t)value;
+    return negative ? 0u - (uint32_t)value : (uint32_t)value;
 }
 
 static int64_t PE_MS_ABI runtime_strtoll(const char *text, char **end, int base)
@@ -115,18 +125,18 @@ static char *PE_MS_ABI runtime_itoa(int value, char *buffer, int radix)
 }
 
 static const struct iat_patch_export exports[] = {
-    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "_itoa", runtime_itoa, IAT_PATCH_FULL),
-    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "_strtoi64", runtime_strtoi64, IAT_PATCH_FULL),
-    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "_strtoui64", runtime_strtoui64, IAT_PATCH_FULL),
-    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "atof", runtime_atof, IAT_PATCH_FULL),
-    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "atoi", runtime_atoi, IAT_PATCH_FULL),
-    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "atoll", runtime_atoll, IAT_PATCH_FULL),
-    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "strtod", runtime_strtod, IAT_PATCH_FULL),
-    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "strtof", runtime_strtof, IAT_PATCH_FULL),
-    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "strtol", runtime_strtol, IAT_PATCH_FULL),
-    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "strtoll", runtime_strtoll, IAT_PATCH_FULL),
-    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "strtoul", runtime_strtoul, IAT_PATCH_FULL),
-    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "strtoull", runtime_strtoull, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "_itoa", runtime_itoa, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "_strtoi64", runtime_strtoi64, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "_strtoui64", runtime_strtoui64, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "atof", runtime_atof, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "atoi", runtime_atoi, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "atoll", runtime_atoll, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "strtod", runtime_strtod, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "strtof", runtime_strtof, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "strtol", runtime_strtol, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "strtoll", runtime_strtoll, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "strtoul", runtime_strtoul, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-convert-l1-1-0.dll", "strtoull", runtime_strtoull, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };
 

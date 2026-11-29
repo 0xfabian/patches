@@ -1,5 +1,5 @@
-#ifndef __GAME_PATH_H__
-#define __GAME_PATH_H__
+#ifndef PATCH_GAME_PATH_H
+#define PATCH_GAME_PATH_H
 
 #include <linux/openat2.h>
 #include <sys/syscall.h>
@@ -15,8 +15,19 @@
 #include <errno.h>
 #include <log.h>
 
-#define GAME_WRITE_ROOT "/home/fabi/gta6/guest-files"
-#define GAME_TEMP_ROOT  GAME_WRITE_ROOT "/tmp"
+/* Environment variables are host configuration, not guest paths. */
+static inline const char *game_write_root(void)
+{
+    const char *root = getenv("LOADER_GAME_WRITE_ROOT");
+    return root && *root ? root : "/home/fabi/gta6/guest-files";
+}
+static inline const char *game_temp_root(void)
+{
+    const char *root = getenv("LOADER_GAME_TEMP_ROOT");
+    return root && *root ? root : "/home/fabi/gta6/guest-files/tmp";
+}
+#define GAME_WRITE_ROOT game_write_root()
+#define GAME_TEMP_ROOT game_temp_root()
 
 static int decode_game_path(const uint16_t *path, char guest[PATH_MAX])
 {
@@ -289,4 +300,4 @@ static int open_game_path(const uint16_t *path, int flags, int create)
     return -1;
 }
 
-#endif /* __GAME_PATH_H__ */
+#endif /* PATCH_GAME_PATH_H */
