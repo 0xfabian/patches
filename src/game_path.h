@@ -268,6 +268,13 @@ static int open_game_path(const uint16_t *path, int flags, int create)
 
     int error = errno;
 
+    if (temporary && error == ENOENT && !writing) {
+        log_warn("guest temporary file absent: path=\"%s\" flags=0x%x errno=%d (%s)",
+                 guest, flags, error, strerror(error));
+        errno = error;
+        return -1;
+    }
+
     log_err(
         "guest file open failed: path=\"%s\" flags=0x%x "
         "create=%d errno=%d (%s)",

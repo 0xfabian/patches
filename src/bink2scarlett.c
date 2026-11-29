@@ -59,7 +59,7 @@ static int32_t PE_MS_ABI bink_start_async_thread(
     int32_t thread_num,
     const void *param)
 {
-    log_info(
+    log_warn(
         "BinkStartAsyncThread: caller=%p thread=%d param=%p (unavailable)",
         __builtin_return_address(0),
         (int)thread_num,
@@ -74,7 +74,7 @@ static int32_t PE_MS_ABI bink_start_async_thread(
 static void *PE_MS_ABI bink_open_with_options(
     const void *source, const void *options, uint32_t flags)
 {
-    log_info("BinkOpenWithOptions: caller=%p source=%p options=%p flags=%#x (no decoder)",
+    log_warn("BinkOpenWithOptions: caller=%p source=%p options=%p flags=%#x (no decoder)",
              __builtin_return_address(0), source, options, (unsigned)flags);
     return NULL;
 }
@@ -83,7 +83,7 @@ static int32_t PE_MS_ABI bink_set_sound_system(uintptr_t callback, uintptr_t par
 {
     atomic_store(&bink_state.sound_callback, callback);
     atomic_store(&bink_state.sound_param, param);
-    log_info("BinkSetSoundSystem: caller=%p callback=%p param=%#llx (audio unavailable)",
+    log_warn("BinkSetSoundSystem: caller=%p callback=%p param=%#llx (audio unavailable)",
              __builtin_return_address(0), (void *)callback, (unsigned long long)param);
     return 0;
 }
@@ -91,7 +91,7 @@ static int32_t PE_MS_ABI bink_set_sound_system(uintptr_t callback, uintptr_t par
 static int32_t PE_MS_ABI bink_get_platform_info(int32_t query, void *out)
 {
     /* Unknown Scarlett output layout: do not write guessed data. */
-    log_info("BinkGetPlatformInfo: caller=%p query=%d out=%p (unsupported)",
+    log_warn("BinkGetPlatformInfo: caller=%p query=%d out=%p (unsupported)",
              __builtin_return_address(0), (int)query, out);
     return 0;
 }
@@ -105,7 +105,7 @@ static void PE_MS_ABI bink_free_globals(void)
 {
     /* No allocated decoder state or worker threads. Preserve registered
      * callbacks: the real DLL's callback reset semantics are unverified. */
-    log_info("BinkFreeGlobals: no decoder resources to release");
+    log_warn("BinkFreeGlobals: no decoder resources to release");
 }
 
 /* Both desktop multi-stop exports accept two arguments. Keep them opaque

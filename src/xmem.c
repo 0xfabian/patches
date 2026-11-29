@@ -12,6 +12,7 @@
 
 #include <iat_patch.h>
 #include <log.h>
+#include "patch_diagnostics.h"
 
 #define XMEM_PAGE_SIZE ((size_t)0x10000)
 #define XMEM_PFN_STRIDE ((uintptr_t)16)
@@ -124,7 +125,7 @@ static __attribute__((sysv_abi, noipa)) void *host_virtual_alloc(
              caller, address, size, flags, attributes, protection_flags);
 
     if (!size || size > SIZE_MAX - (XMEM_PAGE_SIZE - 1))
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
 
     size_t rounded = (size + XMEM_PAGE_SIZE - 1) & ~(XMEM_PAGE_SIZE - 1);
     int protection = xmem_protection(protection_flags);
@@ -204,7 +205,7 @@ done:
         if (result)
             log_info("XMemVirtualAlloc: result=%p size=0x%zx", result, rounded);
         else
-            log_info("XMemVirtualAlloc: failed errno=%d", error);
+            log_err("XMemVirtualAlloc: failed errno=%d", error);
         errno = error;
     }
     return result;
@@ -221,7 +222,7 @@ static __attribute__((sysv_abi, noipa)) int32_t host_allocate_physical(
     uintptr_t flags, uintptr_t *page_count, uintptr_t *pages, void *caller)
 {
     if (!page_count || !pages)
-        return 0;
+        PATCH_RETURN_ERROR(0);
 
     size_t count = *page_count;
     log_info("XMemAllocatePhysicalPages: caller=%p flags=0x%lx count=%zu array=%p",
@@ -233,9 +234,9 @@ static __attribute__((sysv_abi, noipa)) int32_t host_allocate_physical(
      * Semantics of the additional 0x100 flag remain unknown.
      */
     if ((flags != 0x280 && flags != 0x380) || !count || count > INT64_MAX / XMEM_PAGE_SIZE) {
-        log_info("XMemAllocatePhysicalPages: unsupported flags or count");
+        log_err("XMemAllocatePhysicalPages: unsupported flags or count");
         *page_count = 0;
-        return 0;
+        PATCH_RETURN_ERROR(0);
     }
 
     int32_t result = 0;
@@ -270,7 +271,7 @@ done:
     pthread_mutex_unlock(&xmem_lock);
     if (!result) {
         *page_count = 0;
-        log_info("XMemAllocatePhysicalPages: failed");
+        log_err("XMemAllocatePhysicalPages: failed");
     } else {
         log_info("XMemAllocatePhysicalPages: allocated %zu pages (%zu bytes), first PFN=0x%lx",
                  count, count * XMEM_PAGE_SIZE, (unsigned long)pages[0]);
@@ -301,7 +302,7 @@ static __attribute__((sysv_abi, noipa)) void *host_map_physical(
 
     if (!address || (uintptr_t)address % XMEM_PAGE_SIZE || !page_count ||
         page_count > SIZE_MAX / XMEM_PAGE_SIZE)
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
 
     size_t size = page_count * XMEM_PAGE_SIZE;
     void *result = NULL;
@@ -340,7 +341,7 @@ static __attribute__((sysv_abi, noipa)) void *host_map_physical(
                        MAP_SHARED | MAP_FIXED, physical_fd, offset);
         if (p == MAP_FAILED) {
             /* Earlier runs may already be mapped; no transactional rollback. */
-            log_info("XMemMapPhysicalPages: failed after %zu pages, errno=%d", i, errno);
+            log_err("XMemMapPhysicalPages: failed after %zu pages, errno=%d", i, errno);
             goto done;
         }
         i += run;
@@ -349,7 +350,10 @@ static __attribute__((sysv_abi, noipa)) void *host_map_physical(
 
 done:
     pthread_mutex_unlock(&xmem_lock);
-    log_info("XMemMapPhysicalPages: result=%p", result);
+    if (!result)
+        PATCH_LOG(err, "XMemMapPhysicalPages: caller=%p failed result=%p", caller, result);
+    else
+        log_info("XMemMapPhysicalPages: result=%p", result);
     return result;
 }
 
@@ -378,7 +382,7 @@ int32_t host_map_physical_scatter(
 
     if (!addresses || !count ||
         count > SIZE_MAX / XMEM_PAGE_SIZE)
-        return 0;
+        PATCH_RETURN_ERROR(0);
 
     int32_t result = 0;
     pthread_mutex_lock(&xmem_lock);
@@ -390,7 +394,7 @@ int32_t host_map_physical_scatter(
         if (!address ||
             address % XMEM_PAGE_SIZE ||
             !find_region(address, XMEM_PAGE_SIZE)) {
-            log_info(
+            log_err(
                 "Scatter: invalid address at index %zu: %p",
                 i, addresses[i]
             );
@@ -398,7 +402,7 @@ int32_t host_map_physical_scatter(
         }
 
         if (pages && pages[i] && !valid_pfn(pages[i])) {
-            log_info(
+            log_err(
                 "Scatter: invalid PFN at index %zu: 0x%lx",
                 i, (unsigned long)pages[i]
             );
@@ -442,7 +446,7 @@ int32_t host_map_physical_scatter(
         }
 
         if (p == MAP_FAILED) {
-            log_info(
+            log_err(
                 "Scatter: mmap failed at index %zu "
                 "address=%p errno=%d",
                 i, address, errno
@@ -456,10 +460,11 @@ int32_t host_map_physical_scatter(
 done:
     pthread_mutex_unlock(&xmem_lock);
 
-    log_info(
-        "XMemMapPhysicalPagesScatter: result=%d",
-        result
-    );
+    if (!result)
+        PATCH_LOG(err, "XMemMapPhysicalPagesScatter: caller=%p failed count=%lu",
+                  caller, (unsigned long)count);
+    else
+        log_info("XMemMapPhysicalPagesScatter: result=%d", result);
 
     return result;
 }
@@ -484,7 +489,7 @@ static __attribute__((sysv_abi, noipa)) int32_t host_free_physical(
              caller, (unsigned long)page_count, (const void *)pages);
 
     if (!pages || !page_count)
-        return 0;
+        PATCH_RETURN_ERROR(0);
 
     int32_t result = 0;
     pthread_mutex_lock(&xmem_lock);
@@ -506,7 +511,10 @@ static __attribute__((sysv_abi, noipa)) int32_t host_free_physical(
     }
 
     pthread_mutex_unlock(&xmem_lock);
-    log_info("XMemFreePhysicalPages: result=%d", result);
+    if (!result)
+        PATCH_LOG(err, "XMemFreePhysicalPages: caller=%p failed result=%d", caller, result);
+    else
+        log_info("XMemFreePhysicalPages: result=%d", result);
     return result;
 }
 
@@ -574,7 +582,7 @@ static __attribute__((sysv_abi, noipa)) int32_t host_virtual_free(
 
     if (flags == XMEM_MEM_RELEASE) {
         if (!address || size != 0 || (uintptr_t)address % XMEM_PAGE_SIZE) {
-            log_warn("VirtualFree: invalid release address or size");
+            log_err("VirtualFree: invalid release address or size");
             return 0;
         }
 
@@ -597,18 +605,18 @@ static __attribute__((sysv_abi, noipa)) int32_t host_virtual_free(
         pthread_mutex_unlock(&xmem_lock);
 
         if (!result)
-            log_warn("VirtualFree: release failed address=%p", address);
+            log_err("VirtualFree: release failed address=%p", address);
         return result;
     }
 
     if (flags != (XMEM_MEM_RELEASE | XMEM_MEM_PRESERVE_PLACEHOLDER)) {
-        log_warn("VirtualFree: unsupported flags=0x%x", flags);
+        log_err("VirtualFree: unsupported flags=0x%x", flags);
         return 0;
     }
 
     if (!address || !size || (uintptr_t)address % XMEM_PAGE_SIZE ||
         size % XMEM_PAGE_SIZE) {
-        log_warn("VirtualFree: invalid placeholder range");
+        log_err("VirtualFree: invalid placeholder range");
         return 0;
     }
 
@@ -617,7 +625,7 @@ static __attribute__((sysv_abi, noipa)) int32_t host_virtual_free(
     pthread_mutex_unlock(&xmem_lock);
 
     if (!result)
-        log_warn("VirtualFree: placeholder split failed address=%p size=0x%zx",
+        log_err("VirtualFree: placeholder split failed address=%p size=0x%zx",
                  address, size);
     return result;
 }
@@ -718,7 +726,7 @@ static __attribute__((sysv_abi, noipa)) void *default_display_alloc(size_t size,
     }
     if (!allocation->address) {
         free(allocation);
-        log_warn("XMemAllocDefault: failed size=%#zx attributes=%#llx", size,
+        log_err("XMemAllocDefault: failed size=%#zx attributes=%#llx", size,
                  (unsigned long long)attributes);
         return NULL;
     }
@@ -767,7 +775,7 @@ static __attribute__((sysv_abi, noipa)) void default_display_free(void *address,
 
     if (allocation->mapped_size) {
         if (munmap(address, allocation->mapped_size) != 0)
-            log_warn("XMemFreeDefault: munmap failed address=%p errno=%d", address, errno);
+            log_err("XMemFreeDefault: munmap failed address=%p errno=%d", address, errno);
     } else {
         free(address);
     }

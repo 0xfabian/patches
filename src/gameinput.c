@@ -8,6 +8,7 @@
 
 #include <iat_patch.h>
 #include <log.h>
+#include "patch_diagnostics.h"
 
 enum gameinput_hresult {
     GAMEINPUT_S_OK = 0,
@@ -126,15 +127,15 @@ static int32_t PE_MS_ABI gameinput_query_interface(struct gameinput_interface *s
     static const struct gameinput_guid igameinput_id = {0xbbaa66d2, 0x837a, 0x40f7, {0xa3, 0x03, 0x91, 0x7d, 0x50, 0x09, 0x55, 0xf4}};
 
     if (result == NULL)
-        return GAMEINPUT_E_POINTER;
+        PATCH_RETURN_ERROR(GAMEINPUT_E_POINTER);
 
     *result = NULL;
 
     if (interface_id == NULL)
-        return GAMEINPUT_E_POINTER;
+        PATCH_RETURN_ERROR(GAMEINPUT_E_POINTER);
 
     if (memcmp(interface_id, &iunknown_id, sizeof(*interface_id)) != 0 && memcmp(interface_id, &igameinput_id, sizeof(*interface_id)) != 0)
-        return GAMEINPUT_E_NOINTERFACE;
+        PATCH_RETURN_WARN(GAMEINPUT_E_NOINTERFACE);
 
     gameinput_add_ref(self);
     *result = self;
@@ -178,7 +179,7 @@ static int32_t PE_MS_ABI gameinput_get_current_reading(struct gameinput_interfac
     log_dbg("IGameInput::GetCurrentReading kind=0x%08x device=%p", input_kind, device);
 
     if (reading == NULL)
-        return GAMEINPUT_E_POINTER;
+        PATCH_RETURN_ERROR(GAMEINPUT_E_POINTER);
 
     *reading = NULL;
 
@@ -192,7 +193,7 @@ static int32_t PE_MS_ABI gameinput_get_next_reading(struct gameinput_interface *
     log_dbg("IGameInput::GetNextReading reference=%p kind=0x%08x device=%p", reference_reading, input_kind, device);
 
     if (reading == NULL)
-        return GAMEINPUT_E_POINTER;
+        PATCH_RETURN_ERROR(GAMEINPUT_E_POINTER);
 
     *reading = NULL;
 
@@ -206,7 +207,7 @@ static int32_t PE_MS_ABI gameinput_get_previous_reading(struct gameinput_interfa
     log_dbg("IGameInput::GetPreviousReading reference=%p kind=0x%08x device=%p", reference_reading, input_kind, device);
 
     if (reading == NULL)
-        return GAMEINPUT_E_POINTER;
+        PATCH_RETURN_ERROR(GAMEINPUT_E_POINTER);
 
     *reading = NULL;
 
@@ -224,7 +225,7 @@ static int32_t PE_MS_ABI gameinput_get_temporal_reading(struct gameinput_interfa
     if (reading != NULL)
         *reading = NULL;
 
-    return GAMEINPUT_E_NOTIMPL;
+    PATCH_RETURN_ERROR(GAMEINPUT_E_NOTIMPL);
 }
 
 static int32_t PE_MS_ABI gameinput_register_reading_callback(struct gameinput_interface *self, void *device, uint32_t input_kind, float threshold, void *context, gameinput_reading_callback callback, uint64_t *token)
@@ -236,7 +237,7 @@ static int32_t PE_MS_ABI gameinput_register_reading_callback(struct gameinput_in
     (void)context;
 
     if (callback == NULL)
-        return GAMEINPUT_E_POINTER;
+        PATCH_RETURN_ERROR(GAMEINPUT_E_POINTER);
 
     log_info("IGameInput::RegisterReadingCallback kind=0x%08x", input_kind);
 
@@ -253,7 +254,7 @@ static int32_t PE_MS_ABI gameinput_register_device_callback(struct gameinput_int
     (void)context;
 
     if (callback == NULL)
-        return GAMEINPUT_E_POINTER;
+        PATCH_RETURN_ERROR(GAMEINPUT_E_POINTER);
 
     log_info("IGameInput::RegisterDeviceCallback kind=0x%08x status=0x%08x enumeration=%u", input_kind, status_filter, enumeration_kind);
 
@@ -268,7 +269,7 @@ static int32_t PE_MS_ABI gameinput_register_system_button_callback(struct gamein
     (void)context;
 
     if (callback == NULL)
-        return GAMEINPUT_E_POINTER;
+        PATCH_RETURN_ERROR(GAMEINPUT_E_POINTER);
 
     return write_callback_token(token);
 }
@@ -280,7 +281,7 @@ static int32_t PE_MS_ABI gameinput_register_keyboard_layout_callback(struct game
     (void)context;
 
     if (callback == NULL)
-        return GAMEINPUT_E_POINTER;
+        PATCH_RETURN_ERROR(GAMEINPUT_E_POINTER);
 
     return write_callback_token(token);
 }
@@ -305,11 +306,11 @@ static int32_t PE_MS_ABI gameinput_create_dispatcher(struct gameinput_interface 
     (void)self;
 
     if (dispatcher == NULL)
-        return GAMEINPUT_E_POINTER;
+        PATCH_RETURN_ERROR(GAMEINPUT_E_POINTER);
 
     *dispatcher = NULL;
 
-    return GAMEINPUT_E_NOTIMPL;
+    PATCH_RETURN_ERROR(GAMEINPUT_E_NOTIMPL);
 }
 
 static int32_t PE_MS_ABI gameinput_find_device_from_id(struct gameinput_interface *self, const void *device_id, void **device)
@@ -319,7 +320,7 @@ static int32_t PE_MS_ABI gameinput_find_device_from_id(struct gameinput_interfac
     log_dbg("IGameInput::FindDeviceFromId id=%p", device_id);
 
     if (device == NULL)
-        return GAMEINPUT_E_POINTER;
+        PATCH_RETURN_ERROR(GAMEINPUT_E_POINTER);
 
     *device = NULL;
 
@@ -333,7 +334,7 @@ static int32_t PE_MS_ABI gameinput_find_device_from_platform_string(struct gamei
     log_dbg("IGameInput::FindDeviceFromPlatformString path=%p", (const void *)platform_string);
 
     if (device == NULL)
-        return GAMEINPUT_E_POINTER;
+        PATCH_RETURN_ERROR(GAMEINPUT_E_POINTER);
 
     *device = NULL;
 
@@ -349,7 +350,7 @@ static void PE_MS_ABI gameinput_set_focus_policy(struct gameinput_interface *sel
 static int32_t PE_MS_ABI GameInputCreate(struct gameinput_interface **game_input)
 {
     if (game_input == NULL)
-        return GAMEINPUT_E_POINTER;
+        PATCH_RETURN_ERROR(GAMEINPUT_E_POINTER);
 
     *game_input = &gameinput_singleton;
     gameinput_add_ref(&gameinput_singleton);

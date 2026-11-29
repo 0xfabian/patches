@@ -448,7 +448,7 @@ static void host_show_window(void *userdata)
         break;
 
     default:
-        log_warn("ShowWindow: unsupported command=%d",
+        log_err("ShowWindow: unsupported command=%d",
                  request->command);
         return;
     }

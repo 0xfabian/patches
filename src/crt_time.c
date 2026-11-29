@@ -6,6 +6,7 @@
 #include <errno.h>
 
 #include <iat_patch.h>
+#include "patch_diagnostics.h"
 
 static int64_t PE_MS_ABI runtime_time64(int64_t *result)
 {
@@ -40,14 +41,14 @@ static struct windows_tm *PE_MS_ABI _gmtime64(
     if (timestamp == NULL || *timestamp < 0 ||
         *timestamp > INT64_C(32535215999)) {
         errno = EINVAL;
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
     }
 
     time_t native_time = (time_t)*timestamp;
     struct tm result;
 
     if (gmtime_r(&native_time, &result) == NULL)
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
 
     time_buffer = (struct windows_tm){
         .tm_sec   = result.tm_sec,

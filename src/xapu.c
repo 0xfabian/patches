@@ -20,6 +20,7 @@
 
 #include <iat_patch.h>
 #include <log.h>
+#include "patch_diagnostics.h"
 
 #define XAPU_INVALID_ARGUMENT ((int32_t)UINT32_C(0x80070057))
 #define XAPU_OUT_OF_MEMORY ((int32_t)UINT32_C(0x8007000e))
@@ -102,10 +103,10 @@ static void load_opus(void)
     if (!opus.library)
         opus.library = dlopen("libopus.so", RTLD_NOW | RTLD_LOCAL);
     if (opus.library) {
-        opus.create = dlsym(opus.library, "opus_decoder_create");
-        opus.destroy = dlsym(opus.library, "opus_decoder_destroy");
-        opus.decode = dlsym(opus.library, "opus_decode_float");
-        opus.ctl = dlsym(opus.library, "opus_decoder_ctl");
+        opus.create = __extension__ (__typeof__(opus.create))dlsym(opus.library, "opus_decoder_create");
+        opus.destroy = __extension__ (__typeof__(opus.destroy))dlsym(opus.library, "opus_decoder_destroy");
+        opus.decode = __extension__ (__typeof__(opus.decode))dlsym(opus.library, "opus_decode_float");
+        opus.ctl = __extension__ (__typeof__(opus.ctl))dlsym(opus.library, "opus_decoder_ctl");
         if (opus.create && opus.destroy && opus.decode && opus.ctl) {
             log_info("xapu: native libopus available");
             return;
@@ -237,7 +238,7 @@ static int32_t PE_MS_ABI XApuConnect(const struct xapu_connect_input *input,
                                     void **handle)
 {
     if (!input || !output || !handle)
-        return XAPU_INVALID_ARGUMENT;
+        PATCH_RETURN_ERROR(XAPU_INVALID_ARGUMENT);
     struct xapu_connect_input i;
     memcpy(&i, input, sizeof(i));
     memset(output, 0, sizeof(*output));
@@ -249,7 +250,7 @@ static int32_t PE_MS_ABI XApuConnect(const struct xapu_connect_input *input,
     pthread_once(&opus_once, load_opus);
     struct xapu_connection *x = calloc(1, sizeof(*x));
     if (!x)
-        return XAPU_OUT_OF_MEMORY;
+        PATCH_RETURN_ERROR(XAPU_OUT_OF_MEMORY);
     int32_t error = XAPU_OUT_OF_MEMORY;
     x->stream_count = i.streams ? i.streams : 1;
     x->frames_per_output = i.frames_per_output;
@@ -304,7 +305,7 @@ static int32_t PE_MS_ABI XApuDisconnect(void *handle)
     struct xapu_connection *x = *link;
     if (!x) {
         pthread_mutex_unlock(&xapu_lock);
-        return XAPU_INVALID_ARGUMENT;
+        PATCH_RETURN_ERROR(XAPU_INVALID_ARGUMENT);
     }
     *link = x->next;
     pthread_mutex_unlock(&xapu_lock);
@@ -327,7 +328,7 @@ static void activate(struct xapu_stream *s, unsigned channels)
         int error = 0;
         s->decoder = opus.create(48000, (int)channels, &error);
         if (!s->decoder)
-            log_warn("xapu: opus_decoder_create failed: %d", error);
+            log_err("xapu: opus_decoder_create failed: %d", error);
     }
 }
 
@@ -399,21 +400,21 @@ static int32_t PE_MS_ABI XApuEnqueueCommand(void *handle,
                                             uint32_t *count)
 {
     if (!command)
-        return XAPU_INVALID_ARGUMENT;
+        PATCH_RETURN_ERROR(XAPU_INVALID_ARGUMENT);
     pthread_mutex_lock(&xapu_lock);
     struct xapu_connection *x = lookup(handle);
     if (!x) {
         pthread_mutex_unlock(&xapu_lock);
-        return XAPU_INVALID_ARGUMENT;
+        PATCH_RETURN_ERROR(XAPU_INVALID_ARGUMENT);
     }
     if (x->pending == UINT32_MAX) {
         pthread_mutex_unlock(&xapu_lock);
-        return XAPU_OUT_OF_MEMORY;
+        PATCH_RETURN_ERROR(XAPU_OUT_OF_MEMORY);
     }
     struct xapu_pending *node = calloc(1, sizeof(*node));
     if (!node) {
         pthread_mutex_unlock(&xapu_lock);
-        return XAPU_OUT_OF_MEMORY;
+        PATCH_RETURN_ERROR(XAPU_OUT_OF_MEMORY);
     }
     struct xapu_result *r = &node->result;
     memcpy(&r->id, command, sizeof(r->id));
@@ -458,7 +459,7 @@ static int32_t PE_MS_ABI XApuEnqueueCommand(void *handle,
     if (count)
         memcpy(count, &n, sizeof(n));
     if (x->ready && (r->id.options & XAPU_NOTIFY) && !x->events.set(x->ready))
-        log_warn("xapu: SetEvent failed for %p", x->ready);
+        log_err("xapu: SetEvent failed for %p", x->ready);
     pthread_mutex_unlock(&xapu_lock);
     return 0;
 }
@@ -466,12 +467,12 @@ static int32_t PE_MS_ABI XApuEnqueueCommand(void *handle,
 static int32_t PE_MS_ABI XApuDequeueResult(void *handle, struct xapu_result *result)
 {
     if (!result)
-        return XAPU_INVALID_ARGUMENT;
+        PATCH_RETURN_ERROR(XAPU_INVALID_ARGUMENT);
     pthread_mutex_lock(&xapu_lock);
     struct xapu_connection *x = lookup(handle);
     if (!x) {
         pthread_mutex_unlock(&xapu_lock);
-        return XAPU_INVALID_ARGUMENT;
+        PATCH_RETURN_ERROR(XAPU_INVALID_ARGUMENT);
     }
     struct xapu_pending *node = x->head;
     if (!node) {
@@ -508,7 +509,7 @@ static int32_t PE_MS_ABI XApuGetUtilization(uint32_t a, uint32_t b, uint32_t *ut
     (void)a;
     (void)b;
     if (!utilization)
-        return XAPU_INVALID_ARGUMENT;
+        PATCH_RETURN_ERROR(XAPU_INVALID_ARGUMENT);
     const uint32_t values[2] = {256, 256};
     memcpy(utilization, values, sizeof(values));
     return 0;

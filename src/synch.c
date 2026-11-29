@@ -19,6 +19,7 @@
 #include <iat_patch.h>
 #include <log.h>
 #include <terminal.h>
+#include "patch_diagnostics.h"
 
 struct windows_critical_section {
     void *debug_info;
@@ -369,12 +370,12 @@ static uint32_t PE_MS_ABI GetModuleFileNameA(void *module, char *filename, uint3
     void *image_base = guest_process_image_base();
 
     if ((module != NULL && module != image_base) || filename == NULL || capacity == 0)
-        return 0;
+        PATCH_RETURN_ERROR(0);
 
     char *path = guest_executable_path();
 
     if (path == NULL)
-        return 0;
+        PATCH_RETURN_ERROR(0);
 
     size_t path_length = strlen(path);
     size_t copied = path_length < capacity - 1 ? path_length : capacity - 1;
@@ -390,12 +391,12 @@ static uint32_t PE_MS_ABI GetModuleFileNameW(void *module, uint16_t *filename, u
     void *image_base = guest_process_image_base();
 
     if ((module != NULL && module != image_base) || filename == NULL || capacity == 0)
-        return 0;
+        PATCH_RETURN_ERROR(0);
 
     char *path = guest_executable_path();
 
     if (path == NULL)
-        return 0;
+        PATCH_RETURN_ERROR(0);
 
     const uint8_t *cursor = (const uint8_t *)path;
     size_t written = 0;
@@ -512,7 +513,7 @@ static struct windows_semaphore_record *semaphore_create(int32_t initial_count, 
 
     if (record == NULL) {
         pthread_mutex_unlock(&semaphores_lock);
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
     }
 
     int status = pthread_mutex_init(&record->mutex, NULL);
@@ -526,7 +527,7 @@ static struct windows_semaphore_record *semaphore_create(int32_t initial_count, 
 
     if (status != 0) {
         pthread_mutex_unlock(&semaphores_lock);
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
     }
 
     record->count = (uint32_t)initial_count;
@@ -625,7 +626,7 @@ static struct windows_mutex_record *mutex_create(int32_t initial_owner)
 
     if (record == NULL) {
         pthread_mutex_unlock(&mutexes_lock);
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
     }
 
     pthread_mutexattr_t attributes;
@@ -651,7 +652,7 @@ static struct windows_mutex_record *mutex_create(int32_t initial_owner)
             (void)pthread_mutex_destroy(&record->mutex);
 
         pthread_mutex_unlock(&mutexes_lock);
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
     }
 
     record->users = 0;
@@ -705,7 +706,7 @@ static struct windows_event_record *event_create(int32_t manual_reset, int32_t i
 
     if (record == NULL) {
         pthread_mutex_unlock(&events_lock);
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
     }
 
     int status = pthread_mutex_init(&record->mutex, NULL);
@@ -719,7 +720,7 @@ static struct windows_event_record *event_create(int32_t manual_reset, int32_t i
 
     if (status != 0) {
         pthread_mutex_unlock(&events_lock);
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
     }
 
     record->users = 0;
@@ -767,7 +768,7 @@ static uint32_t event_wait(struct windows_event_record *record, uint32_t millise
 
     if (status != 0) {
         event_release(record);
-        return UINT32_MAX;
+        PATCH_RETURN_ERROR(UINT32_MAX);
     }
 
     if (milliseconds == UINT32_MAX) {
@@ -826,7 +827,7 @@ static uint32_t mutex_wait(struct windows_mutex_record *record, uint32_t millise
 
         if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
             mutex_release(record);
-            return UINT32_MAX;
+            PATCH_RETURN_ERROR(UINT32_MAX);
         }
 
         deadline.tv_sec += milliseconds / 1000;
@@ -1146,7 +1147,7 @@ static void *windows_thread_entry(void *argument)
 static void *PE_MS_ABI CreateThread(void *security_attributes, uint64_t stack_size, windows_thread_start_fn start, void *parameter, uint32_t creation_flags, uint32_t *thread_id)
 {
     if (security_attributes != NULL || start == NULL || (creation_flags & ~UINT32_C(4)) != 0)
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
 
     /* The supervisor reports faults itself; do not start the game's dump/upload worker. */
     if ((uintptr_t)start == PE_BREAKPAD_WORKER_VA) {
@@ -1154,25 +1155,25 @@ static void *PE_MS_ABI CreateThread(void *security_attributes, uint64_t stack_si
 
         log_dbg("skipping guest diagnostics worker at %s0x%016" PRIxPTR "%s",
                 terminal_address_color(color), (uintptr_t)start, terminal_color_reset(color));
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
     }
 
     pthread_mutex_lock(&threads_lock);
 
     if (threads_created == WINDOWS_THREAD_RECORD_COUNT) {
         pthread_mutex_unlock(&threads_lock);
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
     }
 
     struct windows_thread_record *record = &threads[threads_created++];
     pthread_mutex_unlock(&threads_lock);
 
     if (pthread_mutex_init(&record->mutex, NULL) != 0)
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
 
     if (pthread_cond_init(&record->condition, NULL) != 0) {
         (void)pthread_mutex_destroy(&record->mutex);
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
     }
 
     record->start = start;
@@ -1193,7 +1194,7 @@ static void *PE_MS_ABI CreateThread(void *security_attributes, uint64_t stack_si
 
         (void)pthread_cond_destroy(&record->condition);
         (void)pthread_mutex_destroy(&record->mutex);
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
     }
 
     pthread_attr_t attributes;
@@ -1222,7 +1223,7 @@ static void *PE_MS_ABI CreateThread(void *security_attributes, uint64_t stack_si
         guest_thread_environment_destroy(&record->guest_environment);
         (void)pthread_cond_destroy(&record->condition);
         (void)pthread_mutex_destroy(&record->mutex);
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
     }
 
     pthread_mutex_lock(&record->mutex);
@@ -1251,7 +1252,7 @@ static uint32_t PE_MS_ABI ResumeThread(void *handle)
     struct windows_thread_record *record = thread_find(handle);
 
     if (record == NULL)
-        return UINT32_MAX;
+        PATCH_RETURN_ERROR(UINT32_MAX);
 
     pthread_mutex_lock(&record->mutex);
     uint32_t previous_count = record->suspend_count;
@@ -1315,7 +1316,7 @@ static void *PE_MS_ABI OpenThread(uint32_t desired_access, int32_t inherit_handl
 
     if (thread == NULL) {
         pthread_mutex_unlock(&threads_lock);
-        return NULL;
+        PATCH_RETURN_WARN(NULL);
     }
 
     struct windows_thread_handle *handle = NULL;
@@ -1340,7 +1341,7 @@ static void *PE_MS_ABI OpenThread(uint32_t desired_access, int32_t inherit_handl
 static int32_t PE_MS_ABI GetThreadGroupAffinity(void *handle, struct windows_group_affinity *affinity)
 {
     if (thread_find(handle) == NULL || affinity == NULL)
-        return 0;
+        PATCH_RETURN_ERROR(0);
 
     /* The harness currently models a single processor group without pinning host threads. */
     affinity->mask = UINT64_MAX;
@@ -1353,10 +1354,10 @@ static int32_t PE_MS_ABI GetThreadGroupAffinity(void *handle, struct windows_gro
 static int32_t PE_MS_ABI SetThreadGroupAffinity(void *handle, const struct windows_group_affinity *affinity, struct windows_group_affinity *previous_affinity)
 {
     if (thread_find(handle) == NULL || affinity == NULL || affinity->group != 0 || affinity->mask == 0)
-        return 0;
+        PATCH_RETURN_ERROR(0);
 
     if (previous_affinity != NULL && GetThreadGroupAffinity(handle, previous_affinity) == 0)
-        return 0;
+        PATCH_RETURN_ERROR(0);
 
     /* Preserve guest startup flow; host CPU topology is deliberately left unchanged. */
     return 1;
@@ -1441,13 +1442,13 @@ static uint32_t thread_wait(void *handle, uint32_t milliseconds, int *recognized
 static uint32_t semaphore_wait(struct windows_semaphore_record *record, uint32_t milliseconds)
 {
     if (record == NULL)
-        return UINT32_MAX;
+        PATCH_RETURN_ERROR(UINT32_MAX);
 
     int status = pthread_mutex_lock(&record->mutex);
 
     if (status != 0) {
         semaphore_release(record);
-        return UINT32_MAX;
+        PATCH_RETURN_ERROR(UINT32_MAX);
     }
 
     if (milliseconds == UINT32_MAX) {
@@ -1514,7 +1515,7 @@ static uint32_t windows_object_wait(void *handle, uint32_t milliseconds)
     if (thread_recognized)
         return thread_result;
 
-    return UINT32_MAX;
+    PATCH_RETURN_ERROR(UINT32_MAX);
 }
 
 static void *PE_MS_ABI CreateMutexA(void *security_attributes, int32_t initial_owner, const char *name)
@@ -1522,7 +1523,7 @@ static void *PE_MS_ABI CreateMutexA(void *security_attributes, int32_t initial_o
     (void)security_attributes;
 
     if (name != NULL)
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
 
     return mutex_create(initial_owner);
 }
@@ -1532,7 +1533,7 @@ static int32_t PE_MS_ABI ReleaseMutex(void *handle)
     struct windows_mutex_record *record = mutex_acquire(handle);
 
     if (record == NULL)
-        return 0;
+        PATCH_RETURN_ERROR(0);
 
     int status = pthread_mutex_unlock(&record->mutex);
     mutex_release(record);
@@ -1545,7 +1546,7 @@ static void *PE_MS_ABI CreateEventA(void *security_attributes, int32_t manual_re
     (void)security_attributes;
 
     if (name != NULL)
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
 
     return event_create(manual_reset, initial_state);
 }
@@ -1555,7 +1556,7 @@ static void *PE_MS_ABI CreateEventW(void *security_attributes, int32_t manual_re
     (void)security_attributes;
 
     if (name != NULL)
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
 
     return event_create(manual_reset, initial_state);
 }
@@ -1565,7 +1566,7 @@ static int32_t PE_MS_ABI SetEvent(void *handle)
     struct windows_event_record *event = event_acquire(handle);
 
     if (event == NULL)
-        return 0;
+        PATCH_RETURN_ERROR(0);
 
     pthread_mutex_lock(&event->mutex);
     event->signaled = true;
@@ -1586,7 +1587,7 @@ static int32_t PE_MS_ABI ResetEvent(void *handle)
     struct windows_event_record *event = event_acquire(handle);
 
     if (event == NULL)
-        return 0;
+        PATCH_RETURN_ERROR(0);
 
     pthread_mutex_lock(&event->mutex);
     event->signaled = false;
@@ -1602,7 +1603,7 @@ static void *PE_MS_ABI CreateSemaphoreExW(void *security_attributes, int32_t ini
     (void)desired_access;
 
     if (initial_count < 0 || maximum_count <= 0 || initial_count > maximum_count || name != NULL || flags != 0)
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
 
     return semaphore_create(initial_count, maximum_count);
 }
@@ -1612,7 +1613,7 @@ static void *PE_MS_ABI CreateSemaphoreW(void *security_attributes, int32_t initi
     (void)security_attributes;
 
     if (initial_count < 0 || maximum_count <= 0 || initial_count > maximum_count || name != NULL)
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
 
     return semaphore_create(initial_count, maximum_count);
 }
@@ -1625,7 +1626,7 @@ static int32_t PE_MS_ABI ReleaseSemaphore(void *handle, int32_t release_count, i
         if (record != NULL)
             semaphore_release(record);
 
-        return 0;
+        PATCH_RETURN_ERROR(0);
     }
 
     pthread_mutex_lock(&record->mutex);
@@ -1633,7 +1634,7 @@ static int32_t PE_MS_ABI ReleaseSemaphore(void *handle, int32_t release_count, i
     if ((uint32_t)release_count > record->maximum_count - record->count) {
         pthread_mutex_unlock(&record->mutex);
         semaphore_release(record);
-        return 0;
+        PATCH_RETURN_ERROR(0);
     }
 
     if (previous_count != NULL)
@@ -1702,7 +1703,10 @@ static int32_t PE_MS_ABI CloseHandle(void *handle)
     if (record != NULL)
         return 1;
 
-    return event_close(handle);
+    int result = event_close(handle);
+    if (!result)
+        PATCH_LOG(err, "CloseHandle: caller=%p unknown handle=%p", __builtin_return_address(0), handle);
+    return result;
 }
 
 
@@ -1720,11 +1724,17 @@ static void PE_MS_ABI EnterCriticalSection(struct windows_critical_section *gues
 {
     struct critical_section_record *record = critical_section_find(guest);
 
-    if (record == NULL)
+    if (record == NULL) {
+        PATCH_LOG(err, "EnterCriticalSection: caller=%p unknown lock=%p",
+                  __builtin_return_address(0), (void *)guest);
         return;
+    }
 
-    if (pthread_mutex_lock(&record->mutex) != 0)
+    int status = pthread_mutex_lock(&record->mutex);
+    if (status != 0) {
+        PATCH_LOG(err, "EnterCriticalSection: lock=%p pthread status=%d", (void *)guest, status);
         return;
+    }
 
     ++guest->lock_count;
     ++guest->recursion_count;
@@ -1735,8 +1745,11 @@ static void PE_MS_ABI LeaveCriticalSection(struct windows_critical_section *gues
 {
     struct critical_section_record *record = critical_section_find(guest);
 
-    if (record == NULL || guest->recursion_count <= 0)
+    if (record == NULL || guest->recursion_count <= 0) {
+        PATCH_LOG(err, "LeaveCriticalSection: caller=%p invalid lock=%p or recursion",
+                  __builtin_return_address(0), (void *)guest);
         return;
+    }
 
     --guest->lock_count;
     --guest->recursion_count;
@@ -1782,8 +1795,12 @@ static int32_t PE_MS_ABI SleepConditionVariableCS(const void *guest_condition, s
     struct condition_variable_record *condition = condition_variable_get(guest_condition);
     struct critical_section_record *lock = critical_section_find(guest_lock);
 
-    if (condition == NULL || lock == NULL || guest_lock->recursion_count != 1 || milliseconds == 0)
+    if (condition == NULL || lock == NULL || guest_lock->recursion_count != 1 || milliseconds == 0) {
+        if (condition == NULL || lock == NULL || guest_lock->recursion_count != 1)
+            PATCH_LOG(err, "SleepConditionVariableCS: caller=%p condition=%p lock=%p invalid condition/lock/recursion",
+                      __builtin_return_address(0), guest_condition, (void *)guest_lock);
         return 0;
+    }
 
     guest_lock->lock_count = -1;
     guest_lock->recursion_count = 0;
@@ -1800,7 +1817,7 @@ static int32_t PE_MS_ABI SleepConditionVariableCS(const void *guest_condition, s
             guest_lock->lock_count = 0;
             guest_lock->recursion_count = 1;
             guest_lock->owning_thread = (void *)(uintptr_t)syscall(SYS_gettid);
-            return 0;
+            PATCH_RETURN_ERROR(0);
         }
 
         deadline.tv_sec += milliseconds / 1000;
@@ -1818,6 +1835,9 @@ static int32_t PE_MS_ABI SleepConditionVariableCS(const void *guest_condition, s
     guest_lock->recursion_count = 1;
     guest_lock->owning_thread = (void *)(uintptr_t)syscall(SYS_gettid);
 
+    if (status != 0 && status != ETIMEDOUT)
+        PATCH_LOG(err, "SleepConditionVariableCS: caller=%p condition=%p pthread status=%d",
+                  __builtin_return_address(0), guest_condition, status);
     return status == 0;
 }
 
@@ -1837,7 +1857,7 @@ static void *PE_MS_ABI GetModuleHandleW(const uint16_t *module_name)
     if (wide_ascii_equal(module_name, "api-ms-win-core-synch-l1-2-0.dll"))
         return &synch_module_token;
 
-    return NULL;
+    PATCH_RETURN_WARN(NULL);
 }
 
 static void *PE_MS_ABI GetModuleHandleA(const char *module_name)
@@ -1848,7 +1868,7 @@ static void *PE_MS_ABI GetModuleHandleA(const char *module_name)
     if (ascii_case_equal(module_name, "api-ms-win-core-synch-l1-2-0.dll"))
         return &synch_module_token;
 
-    return NULL;
+    PATCH_RETURN_WARN(NULL);
 }
 
 static void *PE_MS_ABI LoadLibraryExW(const uint16_t *module_name, void *file, uint32_t flags)
@@ -1856,7 +1876,7 @@ static void *PE_MS_ABI LoadLibraryExW(const uint16_t *module_name, void *file, u
     (void)flags;
 
     if (file != NULL || !wide_ascii_equal(module_name, "xgameruntime.dll"))
-        return NULL;
+        PATCH_RETURN_WARN(NULL);
 
     return &xgame_runtime_module_token;
 }
@@ -1865,7 +1885,7 @@ static void *PE_MS_ABI LoadLibraryW(const uint16_t *module_name)
 {
     (void)module_name;
 
-    return NULL;
+    PATCH_RETURN_WARN(NULL);
 }
 
 static int32_t PE_MS_ABI FreeLibrary(void *module)
@@ -1911,10 +1931,10 @@ static int32_t PE_MS_ABI xsystem_get_sandbox_id(
         *used = 0;
 
     if (!buffer)
-        return (int32_t)0x80070057u;
+        PATCH_RETURN_ERROR((int32_t)0x80070057u);
 
     if (capacity < 16)
-        return (int32_t)0x8007007au;
+        PATCH_RETURN_WARN((int32_t)0x8007007au);
 
     memcpy(buffer, "RETAIL", sizeof("RETAIL"));
 
@@ -1926,16 +1946,16 @@ static int32_t PE_MS_ABI xsystem_get_sandbox_id(
     return 0;
 }
 
-static void *xsystem_vtable[] = {
-    [0] = NULL,                     // QueryInterface
-    [1] = xsystem_addref,           // AddRef
-    [2] = xsystem_release,          // Release
-    [3] = NULL,                     // GetConsoleId
-    [4] = xsystem_get_sandbox_id,   // GetXboxLiveSandboxId
+static const uintptr_t xsystem_vtable[] = {
+    [0] = 0,                                  // QueryInterface
+    [1] = (uintptr_t)xsystem_addref,           // AddRef
+    [2] = (uintptr_t)xsystem_release,          // Release
+    [3] = 0,                                  // GetConsoleId
+    [4] = (uintptr_t)xsystem_get_sandbox_id,   // GetXboxLiveSandboxId
 };
 
 static struct {
-    void **vtable;
+    const uintptr_t *vtable;
 } xsystem_object = {
     .vtable = xsystem_vtable,
 };
@@ -1946,7 +1966,7 @@ static uint32_t PE_MS_ABI xgame_query_api_impl(
     void **api)
 {
     if (!api)
-        return UINT32_C(0x80070057);
+        PATCH_RETURN_ERROR(UINT32_C(0x80070057));
 
     *api = NULL;
 
@@ -1961,7 +1981,7 @@ static uint32_t PE_MS_ABI xgame_query_api_impl(
         return 0;
     }
 
-    return UINT32_C(0x80004002);
+    PATCH_RETURN_WARN(UINT32_C(0x80004002));
 }
 
 static uint32_t PE_MS_ABI xgame_initialize_api_impl(uint64_t first, uint64_t second)
@@ -1993,8 +2013,8 @@ static uint32_t PE_MS_ABI xgame_initialize_api_impl_ex2(uint64_t first, uint64_t
 
 static void PE_MS_ABI xgame_error_report(uint32_t error, const char *message)
 {
-    (void)error;
-    (void)message;
+    PATCH_LOG(err, "XErrorReport: caller=%p code=%#x message_ptr=%p",
+              __builtin_return_address(0), error, (const void *)message);
 }
 
 static void PE_MS_ABI xgame_uninitialize_api_impl(void)
@@ -2004,7 +2024,7 @@ static void PE_MS_ABI xgame_uninitialize_api_impl(void)
 static void *PE_MS_ABI GetProcAddress(void *module, const char *procedure_name)
 {
     if (procedure_name == NULL)
-        return NULL;
+        PATCH_RETURN_WARN(NULL);
 
     if (module == &xgame_runtime_module_token) {
         if (strcmp(procedure_name, "QueryApiImpl") == 0) {
@@ -2061,11 +2081,16 @@ static void *PE_MS_ABI GetProcAddress(void *module, const char *procedure_name)
             return target.address;
         }
 
+        PATCH_LOG(warn, "GetProcAddress: caller=%p missing XGameRuntime symbol=%s",
+                  __builtin_return_address(0), procedure_name);
         return NULL;
     }
 
-    if (module != &synch_module_token)
+    if (module != &synch_module_token) {
+        PATCH_LOG(warn, "GetProcAddress: caller=%p unknown module=%p procedure=%p",
+                  __builtin_return_address(0), module, (const void *)procedure_name);
         return NULL;
+    }
 
     if (strcmp(procedure_name, "SleepConditionVariableCS") == 0) {
         union {
@@ -2085,6 +2110,8 @@ static void *PE_MS_ABI GetProcAddress(void *module, const char *procedure_name)
         return target.address;
     }
 
+    PATCH_LOG(warn, "GetProcAddress: caller=%p missing synchronization symbol=%s",
+              __builtin_return_address(0), procedure_name);
     return NULL;
 }
 

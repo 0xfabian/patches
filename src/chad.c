@@ -8,6 +8,7 @@
 #include <stdatomic.h>
 
 #include <iat_patch.h>
+#include "patch_diagnostics.h"
 
 #define S_OK                           ((int32_t)0x00000000)
 #define E_POINTER                      ((int32_t)0x80004003)
@@ -132,17 +133,17 @@ static int32_t PE_MS_ABI XDspConnectWithMaximumStreamLimit(
     void **out_client)
 {
     if (!out_client)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out_client = NULL;
 
     if (!memory || !memory_size || !max_streams)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     struct xdsp_client *client = calloc(1, sizeof(*client));
 
     if (!client)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     client->memory = memory;
     client->memory_size = memory_size;
@@ -188,14 +189,14 @@ static int32_t PE_MS_ABI XDspDisconnect(void *handle)
 
     if (!*link) {
         pthread_mutex_unlock(&dsp_lock);
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
     }
 
     struct xdsp_client *client = *link;
 
     if (client->active_streams != 0) {
         pthread_mutex_unlock(&dsp_lock);
-        return XDSP_E_NOT_ALL_DEACTIVATED;
+        PATCH_RETURN_ERROR(XDSP_E_NOT_ALL_DEACTIVATED);
     }
 
     *link = client->next;
@@ -227,13 +228,13 @@ static int32_t PE_MS_ABI XDspActivate(
     void **out_stream)
 {
     if (!out_status || !out_stream)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out_status = NULL;
     *out_stream = NULL;
 
     if (!params)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     pthread_mutex_lock(&dsp_lock);
 
@@ -241,12 +242,12 @@ static int32_t PE_MS_ABI XDspActivate(
 
     if (!client) {
         pthread_mutex_unlock(&dsp_lock);
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
     }
 
     if (client->active_streams >= client->max_streams) {
         pthread_mutex_unlock(&dsp_lock);
-        return XDSP_E_NO_DEVICE_RESOURCES;
+        PATCH_RETURN_ERROR(XDSP_E_NO_DEVICE_RESOURCES);
     }
 
     uint32_t frames = params->frames;
@@ -270,14 +271,14 @@ static int32_t PE_MS_ABI XDspActivate(
                 channels);
 
         pthread_mutex_unlock(&dsp_lock);
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
     }
 
     struct xdsp_stream *stream = calloc(1, sizeof(*stream));
 
     if (!stream) {
         pthread_mutex_unlock(&dsp_lock);
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
     }
 
     stream->client = client;
@@ -332,7 +333,7 @@ static int32_t PE_MS_ABI XDspDeactivate(void *handle)
 
     if (!*link) {
         pthread_mutex_unlock(&dsp_lock);
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
     }
 
     struct xdsp_stream *stream = *link;
@@ -365,7 +366,7 @@ static int32_t PE_MS_ABI XDspSubmitCommand(
     uint32_t *out_sequence)
 {
     if (!command)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     pthread_mutex_lock(&dsp_lock);
 
@@ -373,7 +374,7 @@ static int32_t PE_MS_ABI XDspSubmitCommand(
 
     if (!stream) {
         pthread_mutex_unlock(&dsp_lock);
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
     }
 
     uint32_t sequence =

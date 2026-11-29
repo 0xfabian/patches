@@ -19,6 +19,7 @@
 #include <iat_patch.h>
 #include <log.h>
 #include "game_path.h"
+#include "patch_diagnostics.h"
 
 struct win_filetime {
     uint32_t low;
@@ -133,7 +134,7 @@ static int32_t PE_MS_ABI GetLogicalProcessorInformation(struct win_system_logica
 {
     if (returned_length == NULL) {
         SetLastError(87);
-        return 0;
+        PATCH_RETURN_ERROR(0);
     }
 
     struct win_system_logical_processor_information records[64] = {0};
@@ -141,7 +142,7 @@ static int32_t PE_MS_ABI GetLogicalProcessorInformation(struct win_system_logica
 
     if (record_count == 0) {
         SetLastError(31);
-        return 0;
+        PATCH_RETURN_ERROR(0);
     }
 
     uint32_t required_length = (uint32_t)(record_count * sizeof(records[0]));
@@ -149,7 +150,7 @@ static int32_t PE_MS_ABI GetLogicalProcessorInformation(struct win_system_logica
     if (buffer == NULL || *returned_length < required_length) {
         *returned_length = required_length;
         SetLastError(122);
-        return 0;
+        PATCH_RETURN_WARN(0);
     }
 
     memcpy(buffer, records, required_length);
@@ -189,7 +190,7 @@ static uint64_t PE_MS_ABI GetTickCount64(void)
 #endif
 
     if (clock_gettime(clock_id, &elapsed) != 0)
-        return 0;
+        PATCH_RETURN_ERROR(0);
 
     return (uint64_t)elapsed.tv_sec * 1000 + (uint64_t)elapsed.tv_nsec / 1000000;
 }
@@ -201,7 +202,7 @@ static int32_t PE_MS_ABI GetUserDefaultGeoName(uint16_t *geo_name, int32_t geo_n
 
     if (geo_name_count < 0) {
         SetLastError(87);
-        return 0;
+        PATCH_RETURN_ERROR(0);
     }
 
     if (geo_name_count == 0)
@@ -209,7 +210,7 @@ static int32_t PE_MS_ABI GetUserDefaultGeoName(uint16_t *geo_name, int32_t geo_n
 
     if (geo_name == NULL || geo_name_count < required_count) {
         SetLastError(122);
-        return 0;
+        PATCH_RETURN_WARN(0);
     }
 
     memcpy(geo_name, default_geo_name, sizeof(default_geo_name));
@@ -228,7 +229,7 @@ static int32_t PE_MS_ABI GetUserDefaultLocaleName(
     const int32_t length = sizeof(locale) / sizeof(locale[0]);
 
     if (!buffer || count < length)
-        return 0;
+        PATCH_RETURN_ERROR(0);
 
     memcpy(buffer, locale, sizeof(locale));
 
@@ -248,18 +249,18 @@ static int32_t PE_MS_ABI MultiByteToWideChar(uint32_t page, uint32_t flags, cons
 
     if (page != 65001 || input == NULL || length < -1 || length == 0 || capacity < 0 || (capacity != 0 && output == NULL)) {
         SetLastError(87);
-        return 0;
+        PATCH_RETURN_ERROR(0);
     }
 
     if ((flags & ~8u) != 0) {
         SetLastError(1004);
-        return 0;
+        PATCH_RETURN_ERROR(0);
     }
 
     iconv_t converter = iconv_open("UTF-16LE", "UTF-8");
     if (converter == (iconv_t)-1) {
         SetLastError(8);
-        return 0;
+        PATCH_RETURN_ERROR(0);
     }
 
     char *cursor = (char *)input;
@@ -278,13 +279,13 @@ static int32_t PE_MS_ABI MultiByteToWideChar(uint32_t page, uint32_t flags, cons
         /* Invalid UTF-8 currently takes the strict failure path in both modes. */
         SetLastError(errno == E2BIG ? 122 : 1113);
         iconv_close(converter);
-        return 0;
+        PATCH_RETURN_WARN(0);
     }
 
     iconv_close(converter);
     if (units > INT_MAX) {
         SetLastError(122);
-        return 0;
+        PATCH_RETURN_WARN(0);
     }
 
     return (int32_t)units;
@@ -331,7 +332,7 @@ static uint32_t PE_MS_ABI LocaleNameToLCID(
 
     for (size_t i = 0; i < sizeof(en_us) / sizeof(en_us[0]); ++i) {
         if (name[i] != en_us[i])
-            return 0;
+            PATCH_RETURN_ERROR(0);
     }
 
     log_dbg("LocaleNameToLCID: en-US -> 0x0409");

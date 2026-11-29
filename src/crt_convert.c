@@ -4,6 +4,7 @@
 #include <stdlib.h>
 
 #include <iat_patch.h>
+#include "patch_diagnostics.h"
 
 static double PE_MS_ABI runtime_atof(const char *text)
 {
@@ -83,7 +84,7 @@ static char *PE_MS_ABI runtime_itoa(int value, char *buffer, int radix)
 {
     if (buffer == NULL || radix < 2 || radix > 36) {
         errno = EINVAL;
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
     }
 
     static const char digits[] = "0123456789abcdefghijklmnopqrstuvwxyz";

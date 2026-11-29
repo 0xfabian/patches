@@ -18,6 +18,7 @@
 #include <log.h>
 
 #include "game_path.h"
+#include "patch_diagnostics.h"
 
 #define S_OK           ((int32_t)0x00000000u)
 #define E_PENDING      ((int32_t)0x8000000au)
@@ -105,10 +106,10 @@ static int32_t PE_MS_ABI com_query(struct com_object *object,
                                   const void *iid, void **out)
 {
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
     *out = NULL;
     if (!iid_equal(iid, object->iid) && !iid_equal(iid, unknown_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
     com_add_ref(object);
     *out = object;
     return S_OK;
@@ -167,7 +168,7 @@ static struct com_object *com_create(size_t size, const char *name,
     object->name = name;
     object->sentinels = com_map_sentinels(object);
     if (object->sentinels == MAP_FAILED) {
-        log_dbg("DirectStorage %s: named sentinel mapping unavailable", name);
+        log_err("DirectStorage %s: named sentinel mapping unavailable", name);
         goto fail_methods;
     }
 
@@ -231,7 +232,7 @@ static int32_t PE_MS_ABI status_array_get_hresult(struct storage_status_array *s
                                                  uint32_t index)
 {
     if (index >= status->capacity)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
     return atomic_load_explicit(&status->entries[index], memory_order_acquire);
 }
 
@@ -242,12 +243,12 @@ static int32_t PE_MS_ABI storage_open(struct com_object *self,
 {
     (void)self;
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
     *out = NULL;
     if (!iid_equal(iid, file_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
     if (path == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     int fd = open_game_path(path, O_RDONLY, 0);
     if (fd < 0)
@@ -257,7 +258,7 @@ static int32_t PE_MS_ABI storage_open(struct com_object *self,
         com_create(sizeof(*file), "DStorageFileX", file_iid);
     if (file == NULL) {
         close(fd);
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
     }
 
     atomic_init(&file->fd, fd);
@@ -275,12 +276,12 @@ static int32_t PE_MS_ABI factory_create_status_array(struct com_object *self,
 {
     (void)self;
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
     *out = NULL;
     if (!iid_equal(iid, status_array_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
     if (capacity == 0)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     /* capacity is uint32_t and the host is x86-64: size cannot overflow. */
     size_t size = sizeof(struct storage_status_array) +
@@ -288,7 +289,7 @@ static int32_t PE_MS_ABI factory_create_status_array(struct com_object *self,
     struct storage_status_array *status = (struct storage_status_array *)
         com_create(size, "DStorageStatusArrayX", status_array_iid);
     if (status == NULL)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     status->capacity = capacity;
     /* Undefined before enqueue; follow Microsoft's sample wrapper: idle
@@ -382,7 +383,7 @@ static int32_t read_exact(struct storage_file *file, void *buffer,
                           uint32_t size, uint64_t offset)
 {
     if (!file || offset > (uint64_t)INT64_MAX - size)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     int32_t hr = S_OK;
     pthread_mutex_lock(&storage_fd_lock);
@@ -411,19 +412,19 @@ static int32_t execute_request(const struct storage_queue *queue,
                                const struct storage_request *r)
 {
     if (r->options & ~(DS_ZLIB | DS_SOURCE_MEMORY))
-        return DS_E_NOTIMPL;
+        PATCH_RETURN_ERROR(DS_E_NOTIMPL);
     bool memory = (r->options & DS_SOURCE_MEMORY) != 0;
     bool compressed = (r->options & DS_ZLIB) != 0;
     if ((uint64_t)memory != queue->desc.source_type || !r->destination ||
         !r->source_size || !r->destination_size || r->intermediate_size ||
         r->source_size > DS_MAX_BUFFER || r->destination_size > DS_MAX_BUFFER)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
     if (!compressed && r->source_size != r->destination_size)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
     if (memory && !r->source.memory)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
     if (!memory && !r->source.file)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     if (!compressed && memory) {
         memmove(r->destination, r->source.memory, r->source_size);
@@ -434,7 +435,7 @@ static int32_t execute_request(const struct storage_queue *queue,
      * modify the guest destination. */
     void *input = malloc(r->source_size);
     if (!input)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
     int32_t hr = S_OK;
     if (memory)
         memcpy(input, r->source.memory, r->source_size);
@@ -456,7 +457,7 @@ static int32_t execute_request(const struct storage_queue *queue,
     uLongf output_size = r->destination_size;
     int z = uncompress(output, &output_size, input, r->source_size);
     if (z != Z_OK || output_size != r->destination_size) {
-        log_warn("DirectStorage inflate: zlib=%d output=%lu expected=%u",
+        log_err("DirectStorage inflate: zlib=%d output=%lu expected=%u",
                  z, (unsigned long)output_size, r->destination_size);
         hr = DS_E_FAIL;
     } else {
@@ -488,12 +489,22 @@ static void submit_locked(struct storage_queue *queue)
         if (entry->is_status) {
             atomic_store_explicit(&entry->status->entries[entry->index],
                                   queue->batch_error, memory_order_release);
-            log_info("DirectStorage status: index=%u HRESULT=0x%08x",
-                     entry->index, (unsigned)queue->batch_error);
+            if (queue->batch_error < 0)
+                PATCH_LOG(err, "DirectStorage status: queue=%p index=%u HRESULT=0x%08x",
+                          (void *)queue, entry->index, (unsigned)queue->batch_error);
+            else
+                log_info("DirectStorage status: index=%u HRESULT=0x%08x",
+                         entry->index, (unsigned)queue->batch_error);
             queue->batch_error = S_OK;
         } else {
             int32_t hr = execute_request(queue, &entry->request);
-            log_info("DirectStorage read: options=0x%llx offset=0x%llx "
+            if (hr < 0)
+                PATCH_LOG(err, "DirectStorage read failed: queue=%p options=0x%llx offset=0x%llx src=%u dst=%u HRESULT=0x%08x",
+                          (void *)queue, (unsigned long long)entry->request.options,
+                          (unsigned long long)entry->request.file_offset,
+                          entry->request.source_size, entry->request.destination_size, (unsigned)hr);
+            else
+                log_info("DirectStorage read: options=0x%llx offset=0x%llx "
                      "src=%u dst=%u HRESULT=0x%08x",
                      (unsigned long long)entry->request.options,
                      (unsigned long long)entry->request.file_offset,
@@ -510,7 +521,7 @@ static void submit_locked(struct storage_queue *queue)
 static struct queue_entry *append_entry(struct storage_queue *queue)
 {
     if (queue->count >= (size_t)queue->desc.capacity - 1) {
-        log_warn("DirectStorage queue full: blocking enqueue not implemented");
+        log_err("DirectStorage queue full: blocking enqueue not implemented");
         abort();
     }
     struct queue_entry *entry = &queue->entries[queue->count++];
@@ -550,7 +561,7 @@ static __attribute__((sysv_abi, noipa)) void host_enqueue_status(
     struct storage_queue *queue, struct storage_status_array *status, uint32_t index)
 {
     if (!status || index >= status->capacity) {
-        log_warn("DirectStorage: invalid status marker index=%u", index);
+        log_err("DirectStorage: invalid status marker index=%u", index);
         abort();
     }
     pthread_mutex_lock(&queue->lock);
@@ -606,23 +617,23 @@ static int32_t PE_MS_ABI factory_create_queue1(struct com_object *self,
 {
     (void)self;
     if (!out)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
     *out = NULL;
     if (!desc)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
     if (!iid_equal(iid, queue_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
     if (desc->capacity < 2 || desc->source_type > 1 ||
         desc->priority < -1 || desc->priority > 2 || (desc->options & ~UINT64_C(1)))
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     struct storage_queue *queue = (struct storage_queue *)
         com_create(sizeof(*queue), "DStorageQueueX", queue_iid);
     if (!queue)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
     if (pthread_mutex_init(&queue->lock, NULL) != 0) {
         com_release(&queue->base);
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
     }
     queue->base.destroy = queue_destroy;
     queue->desc = *desc;
@@ -630,7 +641,7 @@ static int32_t PE_MS_ABI factory_create_queue1(struct com_object *self,
     queue->entries = calloc(desc->capacity, sizeof(*queue->entries));
     if (!queue->entries || (desc->name && !(queue->name = strdup(desc->name)))) {
         com_release(&queue->base);
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
     }
     queue->desc.name = queue->name;
     COM_METHOD(&queue->base, 3, queue_enqueue_request);
@@ -669,13 +680,13 @@ static void factory_init(void)
 static int32_t PE_MS_ABI DStorageGetFactory(const void *iid, const void **out)
 {
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
     *out = NULL;
     if (!iid_equal(iid, factory_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     if (pthread_once(&factory_once, factory_init) != 0 || factory == NULL)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     com_add_ref(factory);
     *out = factory;

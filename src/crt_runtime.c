@@ -12,6 +12,7 @@
 
 #include <iat_patch.h>
 #include <log.h>
+#include "patch_diagnostics.h"
 
 typedef int32_t(PE_MS_ABI *pe_initializer_fn)(void);
 typedef void(PE_MS_ABI *pe_void_initializer_fn)(void);
@@ -204,7 +205,7 @@ static int32_t PE_MS_ABI _set_fmode(int32_t mode)
 static int32_t PE_MS_ABI _set_new_mode(int32_t mode)
 {
     if (mode != 0 && mode != 1)
-        return -1;
+        PATCH_RETURN_ERROR(-1);
 
     return atomic_exchange_explicit(&crt_new_mode, mode, memory_order_relaxed);
 }
@@ -217,7 +218,7 @@ static int32_t *PE_MS_ABI __p__commode(void)
 static int32_t PE_MS_ABI _crt_atexit(void(PE_MS_ABI *callback)(void))
 {
     if (callback == NULL || crt_exit_callback_count == sizeof(crt_exit_callbacks) / sizeof(crt_exit_callbacks[0]))
-        return -1;
+        PATCH_RETURN_ERROR(-1);
 
     crt_exit_callbacks[crt_exit_callback_count++] = callback;
 

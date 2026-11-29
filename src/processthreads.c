@@ -8,6 +8,7 @@
 
 #include <iat_patch.h>
 #include <log.h>
+#include "patch_diagnostics.h"
 
 struct win_large_integer {
     int64_t quad_part;
@@ -57,7 +58,7 @@ static int32_t PE_MS_ABI QueryPerformanceCounter(struct win_large_integer *count
     struct timespec now;
 
     if (counter == NULL || clock_gettime(CLOCK_MONOTONIC, &now) != 0)
-        return 0;
+        PATCH_RETURN_ERROR(0);
 
     counter->quad_part = (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
 
@@ -67,7 +68,7 @@ static int32_t PE_MS_ABI QueryPerformanceCounter(struct win_large_integer *count
 static int32_t PE_MS_ABI QueryPerformanceFrequency(struct win_large_integer *frequency)
 {
     if (frequency == NULL)
-        return 0;
+        PATCH_RETURN_ERROR(0);
 
     frequency->quad_part = 1000000000LL;
 

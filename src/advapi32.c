@@ -2,6 +2,7 @@
 #include <stdint.h>
 
 #include <iat_patch.h>
+#include "patch_diagnostics.h"
 
 static int32_t PE_MS_ABI RegOpenKeyW(void *key, const uint16_t *sub_key, void **result)
 {
@@ -11,7 +12,7 @@ static int32_t PE_MS_ABI RegOpenKeyW(void *key, const uint16_t *sub_key, void **
     if (result != NULL)
         *result = NULL;
 
-    return 2;
+    PATCH_RETURN_WARN(2); /* registry unavailable in this backend */
 }
 
 static const struct iat_patch_export exports[] = {

@@ -19,6 +19,7 @@
 #include <iat_patch.h>
 #include <host.h>
 #include <log.h>
+#include "patch_diagnostics.h"
 
 #define COM_SLOT_COUNT 512
 #define SENTINEL_STRIDE 8
@@ -299,7 +300,7 @@ static int32_t PE_MS_ABI com_query(struct com_object *object,
                                    const void *iid, void **out)
 {
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
     *out = NULL;
     if (!iid_equal(iid, object->iid) &&
         !iid_equal(iid, unknown_iid) &&
@@ -309,7 +310,7 @@ static int32_t PE_MS_ABI com_query(struct com_object *object,
         !(object->parent == NULL && iid_equal(iid, device_base_iid))) {
         if (iid != NULL)
             log_iid("QueryInterface unsupported", iid);
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
     }
     com_add_ref(object);
     *out = object;
@@ -326,7 +327,7 @@ static void com_set_method(struct com_object *object, size_t slot,
                            iat_patch_target method)
 {
     if (slot >= COM_SLOT_COUNT || method == NULL)
-        abort();
+        PATCH_ABORT();
     object->methods[slot] = (uintptr_t)method;
 }
 
@@ -356,7 +357,7 @@ static void *com_map_sentinels(struct com_object *object)
                 return mapping;
         }
     }
-    log_dbg("D3D12 %s: named sentinel mapping unavailable", object->name);
+    log_err("D3D12 %s: named sentinel mapping unavailable", object->name);
     return mmap(NULL, object->mapping_size, PROT_NONE,
                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 }
@@ -466,7 +467,7 @@ device_get_custom_heap_properties(
         break;
 
     default:
-        log_warn("Unsupported D3D12 heap type: %u", heap_type);
+        log_err("Unsupported D3D12 heap type: %u", heap_type);
         *out = (struct d3d12_heap_properties){0};
         break;
     }
@@ -523,7 +524,7 @@ static int32_t PE_MS_ABI queue_get_timestamp_frequency(
     uint64_t *frequency)
 {
     if (!frequency)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *frequency = GPU_TIMESTAMP_FREQUENCY;
 
@@ -557,7 +558,7 @@ static int32_t PE_MS_ABI queue_signal(
     uint64_t value)
 {
     if (!fence)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     log_info(
         "D3D12CommandQueue::Signal: "
@@ -838,7 +839,7 @@ static void PE_MS_ABI queue_copy_page_mappings_batch_x(
 fail:
     free(updates);
     log_err("CopyPageMappingsBatchX: %s; no mappings applied", failure);
-    abort();
+    PATCH_ABORT();
 }
 
 static int32_t create_queue(struct xbox_device *device,
@@ -847,12 +848,12 @@ static int32_t create_queue(struct xbox_device *device,
 {
     log_iid("CreateCommandQueue", iid);
     if (!iid_equal(iid, queue_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     struct xbox_command_queue *queue = (struct xbox_command_queue *)
         com_create(sizeof(*queue), "CommandQueue", queue_iid, &device->base, true);
     if (queue == NULL)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     queue->desc = *desc;
     queue->is_extended = is_extended;
@@ -873,10 +874,10 @@ static int32_t PE_MS_ABI device_create_command_queue(
     const uint8_t *iid, void **out)
 {
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
     *out = NULL;
     if (desc == NULL || iid == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     log_info("D3D12Device::CreateCommandQueue: caller=%p type=%u priority=%d flags=0x%x node_mask=0x%x",
              __builtin_return_address(0), desc->type, desc->priority,
@@ -891,10 +892,10 @@ static int32_t PE_MS_ABI device_create_command_queue_x(
     const uint8_t *iid, void **out)
 {
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
     *out = NULL;
     if (desc == NULL || iid == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     log_info("D3D12Device::CreateCommandQueueX: caller=%p type=%u priority=%d flags=0x%x node_mask=0x%x "
              "extended=[0x%x, 0x%x, 0x%x, 0x%x]",
@@ -945,21 +946,21 @@ static int32_t PE_MS_ABI device_create_fence(
     const uint8_t *iid, void **out)
 {
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
     *out = NULL;
     if (iid == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     log_iid("CreateFence", iid);
     log_info("D3D12Device::CreateFence: caller=%p initial_value=%llu flags=0x%x",
              __builtin_return_address(0), (unsigned long long)initial_value, flags);
     if (!iid_equal(iid, fence_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     struct xbox_fence *fence = (struct xbox_fence *)
         com_create(sizeof(*fence), "Fence", fence_iid, &device->base, true);
     if (fence == NULL)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     atomic_init(&fence->value, initial_value);
     fence->flags = flags;
@@ -986,16 +987,20 @@ static int32_t PE_MS_ABI serialize_versioned_root_signature(
         *diagnostic = NULL;
 
     if (blob == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *blob = NULL;
     if (desc == NULL)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     HRESULT result = D3D12SerializeVersionedRootSignature(desc, blob, diagnostic);
 
-    log_dbg("D3D12SerializeVersionedRootSignature: HRESULT %#x, blob %p",
-            (unsigned)result, (void *)*blob);
+    if (result < 0)
+        PATCH_LOG(err, "D3D12SerializeVersionedRootSignature: caller=%p HRESULT %#x, blob %p",
+                  __builtin_return_address(0), (unsigned)result, (void *)*blob);
+    else
+        log_dbg("D3D12SerializeVersionedRootSignature: HRESULT %#x, blob %p",
+                (unsigned)result, (void *)*blob);
 
     return result;
 }
@@ -1023,29 +1028,29 @@ static int32_t PE_MS_ABI device_create_root_signature(struct xbox_device *device
     };
 
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out = NULL;
     if (iid == NULL || bytes == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     if (!iid_equal(iid, signature_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     if (mask > 1 || size < 36 || size > SIZE_MAX - sizeof(struct xbox_root_signature) ||
         memcmp(bytes, "DXBC", 4) != 0 || blob_word(bytes + 24) != size || blob_word(bytes + 28) != 1)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     size_t chunk = blob_word(bytes + 32);
 
     if (chunk < 36 || chunk > size - 8 || memcmp(bytes + chunk, "RTS0", 4) != 0 ||
         blob_word(bytes + chunk + 4) != size - chunk - 8 || size - chunk - 8 < 24)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     struct xbox_root_signature *signature = (struct xbox_root_signature *)com_create(sizeof(*signature) + size, "RootSignature", iid, &device->base, false);
 
     if (signature == NULL)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     memcpy(signature->bytes, bytes, size);
     signature->size = size;
@@ -1082,17 +1087,17 @@ static int32_t PE_MS_ABI device_create_command_signature(struct xbox_device *dev
     };
 
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out = NULL;
     if (iid == NULL || desc == NULL || desc->arguments == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     if (!iid_equal(iid, signature_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     if (desc->argument_count != 1 || root_signature != NULL || desc->node_mask > 1)
-        return E_NOTIMPL;
+        PATCH_RETURN_ERROR(E_NOTIMPL);
 
     uint32_t type = desc->arguments[0].type;
 
@@ -1110,14 +1115,14 @@ static int32_t PE_MS_ABI device_create_command_signature(struct xbox_device *dev
     }
 
     if (minimum == 0 || desc->byte_stride < minimum || (desc->byte_stride & 3) != 0) {
-        log_warn("Unsupported indirect command: type %u, stride %u", type, desc->byte_stride);
+        log_err("Unsupported indirect command: type %u, stride %u", type, desc->byte_stride);
         return E_NOTIMPL;
     }
 
     struct xbox_command_signature *signature = (struct xbox_command_signature *)com_create(sizeof(*signature), "CommandSignature", iid, &device->base, true);
 
     if (signature == NULL)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     signature->byte_stride = desc->byte_stride;
     signature->argument = desc->arguments[0];
@@ -1145,24 +1150,24 @@ static int32_t PE_MS_ABI device_create_query_heap(struct xbox_device *device, co
     };
 
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out = NULL;
     if (desc == NULL || iid == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     if (!iid_equal(iid, query_heap_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     if ((desc->type != 0 && desc->type != 2) || desc->count == 0 || desc->node_mask > 1) {
-        log_warn("Unsupported query heap: type %u, count %u, node mask %#x", desc->type, desc->count, desc->node_mask);
+        log_err("Unsupported query heap: type %u, count %u, node mask %#x", desc->type, desc->count, desc->node_mask);
         return E_INVALIDARG;
     }
 
     struct xbox_query_heap *heap = (struct xbox_query_heap *)com_create(sizeof(*heap), "QueryHeap", query_heap_iid, &device->base, true);
 
     if (heap == NULL)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     /* Query recording and GPU result resolution belong to the command list. */
     heap->desc = *desc;
@@ -1214,22 +1219,22 @@ static int32_t PE_MS_ABI device_create_command_allocator(
     struct xbox_device *device, uint32_t type, const uint8_t *iid, void **out)
 {
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
     *out = NULL;
     if (iid == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     log_iid("CreateCommandAllocator", iid);
     log_info("D3D12Device::CreateCommandAllocator: caller=%p type=%u",
              __builtin_return_address(0), type);
     if (!iid_equal(iid, allocator_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     struct xbox_command_allocator *allocator = (struct xbox_command_allocator *)
         com_create(sizeof(*allocator), "CommandAllocator", allocator_iid,
                    &device->base, true);
     if (allocator == NULL)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     allocator->type = type;
     allocator->base.destroy = allocator_destroy;
@@ -1407,7 +1412,7 @@ static int32_t PE_MS_ABI command_list_reset_x(
     uint32_t flags)
 {
     if (!allocator)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     com_add_ref(&allocator->base);
 
@@ -1447,7 +1452,7 @@ static void PE_MS_ABI command_list_set_descriptor_heaps(
     void *const *heaps)
 {
     if (count > 2 || (count && !heaps)) {
-        log_warn("SetDescriptorHeaps: invalid count=%u", count);
+        log_err("SetDescriptorHeaps: invalid count=%u", count);
         return;
     }
 
@@ -1480,7 +1485,7 @@ static void command_list_record_memory_op(
 
         if (capacity < list->write_capacity ||
             capacity > SIZE_MAX / sizeof(*list->writes))
-            abort();
+            PATCH_ABORT();
 
         void *memory = realloc(
             list->writes,
@@ -1488,7 +1493,7 @@ static void command_list_record_memory_op(
         );
 
         if (!memory)
-            abort();
+            PATCH_ABORT();
 
         list->writes = memory;
         list->write_capacity = capacity;
@@ -1588,7 +1593,7 @@ static void PE_MS_ABI command_list_barrier(
     );
 
     if (count && !groups)
-        abort();
+        PATCH_ABORT();
 
     for (uint32_t i = 0; i < count; ++i) {
         log_info(
@@ -1611,7 +1616,7 @@ static void PE_MS_ABI command_list_clear_render_target_view(
     const struct d3d12_rect *rects)
 {
     if (!destination || !color)
-        abort();
+        PATCH_ABORT();
 
     log_info(
         "D3D12CommandList::ClearRenderTargetView: "
@@ -1635,7 +1640,7 @@ static uint64_t gpu_timestamp_now(void)
     struct timespec ts;
 
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-        abort();
+        PATCH_ABORT();
 
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000)
          + (uint64_t)ts.tv_nsec;
@@ -1757,7 +1762,7 @@ static bool execute_gpu_write(
     );
 
     if (result != (ssize_t)write->width) {
-        log_warn(
+        log_err(
             "GPU write failed: address=0x%llx width=%u",
             (unsigned long long)write->address,
             write->width
@@ -1796,13 +1801,13 @@ static void PE_MS_ABI queue_execute_command_lists_x(
     );
 
     if (count && !lists)
-        abort();
+        PATCH_ABORT();
 
     for (uint32_t i = 0; i < count; ++i) {
         struct xbox_command_list *list = lists[i];
 
         if (!list)
-            abort();
+            PATCH_ABORT();
 
         log_info(
             "Executing command list: "
@@ -1824,8 +1829,8 @@ static void PE_MS_ABI queue_execute_command_lists_x(
         for (size_t j = 0; j < list->write_count; ++j) {
             if (!execute_gpu_write(&list->writes[j])) {
                 const char *v = getenv("LOADER_D3D12_SKIP_FAILED_OPS");
-                log_warn("Deferred GPU operation failed: list=%p index=%zu", (void *)list, j);
-                if (!v || strcmp(v, "1") != 0) abort();
+                log_err("Deferred GPU operation failed: list=%p index=%zu", (void *)list, j);
+                if (!v || strcmp(v, "1") != 0) PATCH_ABORT();
             }
         }
     }
@@ -1956,7 +1961,7 @@ static void PE_MS_ABI command_list_rs_set_viewports(
     log_info("D3D12CommandList::RSSetViewports: caller=%p list=%p count=%u views=%p",
              __builtin_return_address(0), (void *)list, count, (const void *)views);
     if (count > DISCOVERY_VIEWPORTS || (count && !views))
-        abort();
+        PATCH_ABORT();
     list->graphics.viewport_count = count;
     memset(list->graphics.viewports, 0, sizeof(list->graphics.viewports));
     if (count)
@@ -1973,7 +1978,7 @@ static void PE_MS_ABI command_list_rs_set_scissor_rects(
     log_info("D3D12CommandList::RSSetScissorRects: caller=%p list=%p count=%u rects=%p",
              __builtin_return_address(0), (void *)list, count, (const void *)rects);
     if (count > DISCOVERY_VIEWPORTS || (count && !rects))
-        abort();
+        PATCH_ABORT();
     list->graphics.scissor_count = count;
     memset(list->graphics.scissors, 0, sizeof(list->graphics.scissors));
     if (count)
@@ -2049,7 +2054,7 @@ static void command_list_root_constants(struct xbox_command_list *list,
     uint32_t offset)
 {
     if (offset > 64 || count > 64 - offset || (count && !values)) {
-        log_warn("Root constants: invalid index=%u offset=%u count=%u", index, offset, count);
+        log_err("Root constants: invalid index=%u offset=%u count=%u", index, offset, count);
         abort();
     }
     struct discovery_root_binding *binding = command_list_root_binding(
@@ -2179,7 +2184,7 @@ static void PE_MS_ABI command_list_ia_set_vertex_buffers(
              __builtin_return_address(0), (void *)list, start, count, (const void *)views);
     if (start > DISCOVERY_VERTEX_SLOTS || count > DISCOVERY_VERTEX_SLOTS - start ||
         (count && !views))
-        abort();
+        PATCH_ABORT();
     for (uint32_t i = 0; i < count; ++i) {
         list->graphics.vertex_buffers[start + i] = views[i];
         log_info("VertexBuffer[%u]: address=0x%llx size=%u stride=%u", start + i,
@@ -2195,7 +2200,7 @@ static void PE_MS_ABI command_list_om_set_render_targets(
              __builtin_return_address(0), (void *)list, count, (const void *)targets,
              contiguous, (const void *)depth);
     if (count > DISCOVERY_RENDER_TARGETS || (count && !targets))
-        abort();
+        PATCH_ABORT();
     memset(list->graphics.render_targets, 0, sizeof(list->graphics.render_targets));
     list->graphics.render_target_count = count;
     list->graphics.depth_target = depth ? *depth : 0;
@@ -2216,7 +2221,7 @@ static void PE_MS_ABI command_list_clear_depth_stencil_view(
              __builtin_return_address(0), (void *)list, (unsigned long long)target,
              flags, depth, (unsigned)stencil, count, (const void *)rects);
     if (!target || (count && !rects))
-        abort();
+        PATCH_ABORT();
 }
 
 static void PE_MS_ABI command_list_set_marker(
@@ -2323,16 +2328,16 @@ static void *PE_MS_ABI command_list_allocate_upload_memory(
 {
     if (!list->allocator || !size || !alignment ||
         (alignment & (alignment - 1)) || size > SIZE_MAX || alignment > SIZE_MAX)
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
     if (alignment < sizeof(void *))
         alignment = sizeof(void *);
 
     struct xbox_upload_block *block = malloc(sizeof(*block));
     if (!block)
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
     if (posix_memalign(&block->memory, (size_t)alignment, (size_t)size)) {
         free(block);
-        return NULL;
+        PATCH_RETURN_ERROR(NULL);
     }
     block->next = list->allocator->uploads;
     list->allocator->uploads = block;
@@ -2366,7 +2371,7 @@ static void PE_MS_ABI list_copy_memory(struct xbox_command_list *list, uint64_t 
                                      uint64_t src, uint64_t size, uint32_t flags)
 {
     if (flags || !size || (size & 3)) {
-        log_warn("CopyMemoryToMemoryX: unsupported size/flags");
+        log_err("CopyMemoryToMemoryX: unsupported size/flags");
         return;
     }
     command_list_record_memory_op(list, (struct deferred_gpu_write){
@@ -2376,7 +2381,7 @@ static void list_fill(struct xbox_command_list *list, uint64_t dst, uint64_t siz
                       const void *pattern, unsigned width)
 {
     if (!pattern || !size || size % width || size > (UINT64_C(256) << 20)) {
-        log_warn("FillMemoryX: invalid size/pattern"); return;
+        log_err("FillMemoryX: invalid size/pattern"); return;
     }
     struct deferred_gpu_write op = {.address=dst, .size=size, .bulk_kind=2};
     for (unsigned i=0; i<16; i+=width) memcpy(op.pattern+i, pattern, width);
@@ -2437,7 +2442,7 @@ static void PE_MS_ABI list_copy_resource_flags(struct xbox_command_list *l,
 /* HRESULT-returning metadata methods must not pretend to succeed. */
 static int32_t PE_MS_ABI list_metadata_unsupported(struct xbox_command_list *l)
 {
-    log_warn("D3D12 list metadata unsupported: list=%p caller=%p", (void *)l, __builtin_return_address(0));
+    log_err("D3D12 list metadata unsupported: list=%p caller=%p", (void *)l, __builtin_return_address(0));
     return E_NOTIMPL;
 }
 
@@ -2480,12 +2485,12 @@ static int32_t PE_MS_ABI device_create_command_list_x(
     void **out)
 {
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out = NULL;
 
     if (desc == NULL || allocator == NULL || iid == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     log_iid("CreateCommandListX", iid);
 
@@ -2507,7 +2512,7 @@ static int32_t PE_MS_ABI device_create_command_list_x(
 
     if (!is_extended &&
         !iid_equal(iid, graphics_command_list_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     struct xbox_command_list *list =
         (struct xbox_command_list *)
@@ -2520,7 +2525,7 @@ static int32_t PE_MS_ABI device_create_command_list_x(
         );
 
     if (list == NULL)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     list->desc = *desc;
     list->allocator = allocator;
@@ -2651,7 +2656,7 @@ static int32_t PE_MS_ABI device_wait_frame_event_x(
     (void)device;
 
     if (!token)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *token = atomic_fetch_add_explicit(
         &next_frame_token, 1, memory_order_relaxed
@@ -2777,7 +2782,7 @@ static void PE_MS_ABI list_copy_buffer(struct xbox_command_list *list,
         doff > dst->desc.width || size > dst->desc.width-doff ||
         soff > src->desc.width || size > src->desc.width-soff ||
         doff > UINT64_MAX-dst->gpu_address || soff > UINT64_MAX-src->gpu_address) {
-        log_warn("CopyBufferRegion: unsupported or out of bounds"); return;
+        log_err("CopyBufferRegion: unsupported or out of bounds"); return;
     }
     if (size) command_list_record_memory_op(list,(struct deferred_gpu_write){
         .address=dst->gpu_address+doff,.source=src->gpu_address+soff,.size=size,.bulk_kind=1});
@@ -2810,7 +2815,7 @@ static int32_t PE_MS_ABI queue_present_x(
     );
 
     if (plane_count && !planes)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     for (uint32_t i = 0; i < plane_count; ++i) {
         const struct xbox_present_plane *plane = &planes[i];
@@ -2827,13 +2832,13 @@ static int32_t PE_MS_ABI queue_present_x(
         );
 
         if (plane->resource_count && !plane->resources)
-            return E_POINTER;
+            PATCH_RETURN_ERROR(E_POINTER);
 
         for (uint32_t j = 0; j < plane->resource_count; ++j) {
             struct xbox_resource *resource = plane->resources[j];
 
             if (!resource)
-                return E_POINTER;
+                PATCH_RETURN_ERROR(E_POINTER);
 
             log_info(
                 "Present resource[%u]: object=%p "
@@ -2890,7 +2895,7 @@ static int32_t PE_MS_ABI resource_map(
     void **out)
 {
     if (!out)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out = NULL;
 
@@ -2908,17 +2913,17 @@ static int32_t PE_MS_ABI resource_map(
     );
 
     if (subresource != 0)
-        return E_NOTIMPL;
+        PATCH_RETURN_ERROR(E_NOTIMPL);
 
     if (!resource->gpu_address)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     if (range && range->end < range->begin)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     if (range && resource->owned_length &&
         range->end > resource->owned_length)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     *out = (void *)(uintptr_t)resource->gpu_address;
 
@@ -2957,7 +2962,7 @@ static struct d3d12_resource_desc *PE_MS_ABI resource_get_desc(
 static int32_t create_resource(struct xbox_device *device, uint64_t address, const struct d3d12_resource_desc *desc, uint32_t initial_state, const uint8_t *iid, void **out)
 {
     if (!iid_equal(iid, resource_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     struct xbox_resource *resource =
         (struct xbox_resource *)
@@ -2970,7 +2975,7 @@ static int32_t create_resource(struct xbox_device *device, uint64_t address, con
         );
 
     if (resource == NULL)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     resource->gpu_address = address;
     resource->desc = *desc;
@@ -2998,12 +3003,12 @@ static int32_t PE_MS_ABI device_create_placed_resource_x(
     void **out)
 {
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out = NULL;
 
     if (desc == NULL || iid == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     log_iid("CreatePlacedResourceX", iid);
 
@@ -3121,12 +3126,12 @@ static int32_t PE_MS_ABI device_create_descriptor_heap(
     void **out)
 {
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out = NULL;
 
     if (desc == NULL || iid == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     log_iid("CreateDescriptorHeap", iid);
 
@@ -3142,14 +3147,14 @@ static int32_t PE_MS_ABI device_create_descriptor_heap(
     );
 
     if (!iid_equal(iid, descriptor_heap_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     uint32_t increment =
         descriptor_increment_size(desc->type);
 
     if (!increment || !desc->num_descriptors ||
         desc->num_descriptors > SIZE_MAX / increment)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     struct xbox_descriptor_heap *heap =
         (struct xbox_descriptor_heap *)
@@ -3162,7 +3167,7 @@ static int32_t PE_MS_ABI device_create_descriptor_heap(
         );
 
     if (heap == NULL)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     heap->desc = *desc;
     heap->increment_size = increment;
@@ -3182,7 +3187,7 @@ static int32_t PE_MS_ABI device_create_descriptor_heap(
    if (desc->backing_address != NULL && desc->backing_size != 0) {
         if (desc->backing_size < heap->memory_size) {
             com_release(&heap->base);
-            return E_INVALIDARG;
+            PATCH_RETURN_ERROR(E_INVALIDARG);
         }
 
         heap->memory = desc->backing_address;
@@ -3203,7 +3208,7 @@ static int32_t PE_MS_ABI device_create_descriptor_heap(
         if (heap->memory == MAP_FAILED) {
             heap->memory = NULL;
             com_release(&heap->base);
-            return E_OUTOFMEMORY;
+            PATCH_RETURN_ERROR(E_OUTOFMEMORY);
         }
 
         heap->owns_memory = true;
@@ -3281,7 +3286,7 @@ static void PE_MS_ABI device_create_shader_resource_view(
         return;
     }
 
-    log_warn("Non-null SRV encoding not implemented");
+    log_err("Non-null SRV encoding not implemented");
 }
 
 /*
@@ -3304,7 +3309,7 @@ static void PE_MS_ABI device_create_render_target_view(struct xbox_device *devic
 {
     (void)device;
     if (destination == 0 || desc == NULL || resource == NULL || desc[1] != 4) {
-        log_warn("CreateRenderTargetView: unsupported view, destination=%p", (void *)destination);
+        log_err("CreateRenderTargetView: unsupported view, destination=%p", (void *)destination);
         return;
     }
 
@@ -3350,7 +3355,7 @@ static void PE_MS_ABI device_create_depth_stencil_view(
     (void)device;
 
     if (!destination || !resource || !desc) {
-        log_warn(
+        log_err(
             "CreateDepthStencilView: unsupported arguments"
         );
         return;
@@ -3383,7 +3388,7 @@ static void PE_MS_ABI device_create_depth_stencil_view(
         break;
 
     default:
-        log_warn(
+        log_err(
             "CreateDepthStencilView: unsupported dimension=%u",
             desc->dimension
         );
@@ -3454,7 +3459,7 @@ static void PE_MS_ABI device_create_unordered_access_view(
         return;
     }
 
-    log_warn("Non-null UAV encoding not implemented");
+    log_err("Non-null UAV encoding not implemented");
 }
 
 static void PE_MS_ABI device_create_raw_srv_x(
@@ -3811,7 +3816,7 @@ static int32_t create_committed_storage(struct xbox_device *device, const struct
 
     device_get_resource_allocation_info(&info, device, 1, 1, desc);
     if (info.size == UINT64_MAX || info.size > SIZE_MAX - info.alignment)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     const struct xmem_allocation_hooks *hooks = display ? host_guest_export("__XMemAllocationHooks__", sizeof(*hooks)) : NULL;
     void *mapping;
@@ -3820,18 +3825,18 @@ static int32_t create_committed_storage(struct xbox_device *device, const struct
 
     if (hooks != NULL) {
         if (hooks->allocate == NULL || hooks->release == NULL || info.alignment > 65536)
-            return E_NOTIMPL;
+            PATCH_RETURN_ERROR(E_NOTIMPL);
 
         mapping = hooks->allocate(info.size, DISPLAY_XMEM_ATTRIBUTES);
         if (mapping == NULL)
-            return E_OUTOFMEMORY;
+            PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
         address = (uintptr_t)mapping;
     } else {
         length = info.size + info.alignment - 1;
         mapping = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mapping == MAP_FAILED)
-            return E_OUTOFMEMORY;
+            PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
         address = ((uintptr_t)mapping + info.alignment - 1) & ~(info.alignment - 1);
     }
@@ -3844,6 +3849,8 @@ static int32_t create_committed_storage(struct xbox_device *device, const struct
         else
             munmap(mapping, length);
 
+        PATCH_LOG(err, "create_committed_resource: caller=%p HRESULT=%#x",
+                  __builtin_return_address(0), (unsigned)result);
         return result;
     }
 
@@ -3861,18 +3868,18 @@ static int32_t create_committed_storage(struct xbox_device *device, const struct
 static int32_t PE_MS_ABI device_create_committed_resource(struct xbox_device *device, const struct d3d12_heap_properties *heap, uint32_t flags, const struct d3d12_resource_desc *desc, uint32_t state, const void *clear_value, const uint8_t *iid, void **out)
 {
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out = NULL;
     if (heap == NULL || desc == NULL || iid == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     if (!iid_equal(iid, resource_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     if (heap->type != 3 || flags != 0 || desc->dimension != 1 || desc->height != 1 || desc->depth_or_array_size != 1 || desc->mip_levels != 1 ||
         desc->layout != 1 || desc->format != 0 || desc->sample_count != 1 || desc->sample_quality != 0 || desc->flags != 0 || state != 0x400 || clear_value != NULL) {
-        log_warn("Unsupported committed resource: heap %u flags %#x dimension %u state %#x", heap->type, flags, desc->dimension, state);
+        log_err("Unsupported committed resource: heap %u flags %#x dimension %u state %#x", heap->type, flags, desc->dimension, state);
         return E_NOTIMPL;
     }
 
@@ -3888,17 +3895,17 @@ static int32_t PE_MS_ABI device_create_committed_resource_x(struct xbox_device *
 {
     (void)clear_value;
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out = NULL;
     if (heap == NULL || desc == NULL || iid == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     if (!iid_equal(iid, resource_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     if (heap->type != 1 || heap_flags != 8 || ext1 != 0 || ext2 != 0 || ext3 != 0) {
-        log_warn("Device slot 127: unsupported heap type %u flags %#x or extension arguments", heap->type, heap_flags);
+        log_err("Device slot 127: unsupported heap type %u flags %#x or extension arguments", heap->type, heap_flags);
         return E_NOTIMPL;
     }
 
@@ -3989,19 +3996,19 @@ static int32_t PE_MS_ABI device_register_page_pool_x(
     void **out)
 {
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out = NULL;
 
     if (!address || !page_count || (address & 0xffff))
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     struct xbox_page_pool *pool = &device->page_pool;
 
     if (pool->page_count != 0 &&
         (pool->address != address ||
          pool->page_count != page_count)) {
-        log_warn("RegisterPagePoolX: multiple pools not supported");
+        log_err("RegisterPagePoolX: multiple pools not supported");
         return E_NOTIMPL;
     }
 
@@ -4062,18 +4069,18 @@ static int32_t PE_MS_ABI device_create_pipeline_state_x(
     };
 
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out = NULL;
 
     if (desc == NULL || iid == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     if (!iid_equal(iid, pipeline_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     if (desc->size == 0 || desc->stream == NULL)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     struct xbox_pipeline_state *pipeline =
         (struct xbox_pipeline_state *)
@@ -4086,7 +4093,7 @@ static int32_t PE_MS_ABI device_create_pipeline_state_x(
         );
 
     if (pipeline == NULL)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     pipeline->stream_size = desc->size;
 
@@ -4151,27 +4158,27 @@ static int32_t PE_MS_ABI device_deserialize_compute_pipeline_state_x(
     };
 
     if (!out)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out = NULL;
 
     if (!desc || !iid)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     if (!iid_equal(iid, expected_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     if (!desc->parts[2].data || !desc->parts[2].size)
-        return (int32_t)0x80070057u;
+        PATCH_RETURN_ERROR((int32_t)0x80070057u);
 
     size_t size = sizeof(struct xbox_compute_pipeline_state);
 
     for (size_t i = 0; i < 4; ++i) {
         if (desc->parts[i].size && !desc->parts[i].data)
-            return E_POINTER;
+            PATCH_RETURN_ERROR(E_POINTER);
 
         if (desc->parts[i].size > SIZE_MAX - size)
-            return E_OUTOFMEMORY;
+            PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
         size += desc->parts[i].size;
     }
@@ -4187,7 +4194,7 @@ static int32_t PE_MS_ABI device_deserialize_compute_pipeline_state_x(
         );
 
     if (!pipeline)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     pipeline->pipeline.base.destroy = compute_pipeline_destroy;
     pipeline->root_signature = desc->root_signature;
@@ -4255,15 +4262,15 @@ static int32_t PE_MS_ABI device_create_derived_pipeline_state_x(
     };
 
     if (!out)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out = NULL;
 
     if (!original || (count && !records))
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     if (!iid || !iid_equal(iid, expected_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     size_t records_size;
 
@@ -4271,7 +4278,7 @@ static int32_t PE_MS_ABI device_create_derived_pipeline_state_x(
             (size_t)count,
             sizeof(*records),
             &records_size))
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     size_t size;
 
@@ -4279,7 +4286,7 @@ static int32_t PE_MS_ABI device_create_derived_pipeline_state_x(
             sizeof(struct xbox_derived_pipeline_state),
             records_size,
             &size))
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     struct xbox_derived_pipeline_state *pipeline =
         (struct xbox_derived_pipeline_state *)com_create(
@@ -4291,7 +4298,7 @@ static int32_t PE_MS_ABI device_create_derived_pipeline_state_x(
         );
 
     if (!pipeline)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     pipeline->pipeline.base.destroy = derived_pipeline_destroy;
 
@@ -4370,24 +4377,24 @@ static int32_t PE_MS_ABI device_deserialize_graphics_pipeline_state_x(
     };
 
     if (!out)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out = NULL;
 
     if (!desc || !iid)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     if (!iid_equal(iid, expected_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     size_t size = sizeof(struct xbox_graphics_pipeline_state);
 
     for (size_t i = 0; i < 6; ++i) {
         if (desc->parts[i].size && !desc->parts[i].data)
-            return E_POINTER;
+            PATCH_RETURN_ERROR(E_POINTER);
 
         if (desc->parts[i].size > SIZE_MAX - size)
-            return E_OUTOFMEMORY;
+            PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
         size += desc->parts[i].size;
     }
@@ -4403,7 +4410,7 @@ static int32_t PE_MS_ABI device_deserialize_graphics_pipeline_state_x(
         );
 
     if (!pipeline)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     pipeline->pipeline.base.destroy = graphics_pipeline_destroy;
     pipeline->root_signature = desc->root_signature;
@@ -4458,9 +4465,9 @@ static int32_t PE_MS_ABI device_get_frame_statistics_x(
     log_dbg("GetFrameStatisticsX: device=%p token=%llu type=%#x (no actual flip)",
             (void *)device, (unsigned long long)token, type);
     if (!count || !statistics)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
     *count = 0;
-    return (int32_t)UINT32_C(0x80004005); /* E_FAIL: frame not flipped */
+    PATCH_RETURN_WARN((int32_t)UINT32_C(0x80004005)); /* E_FAIL: frame not flipped */
 }
 
 static uint32_t PE_MS_ABI device_get_node_count(struct xbox_device *device)
@@ -4478,8 +4485,8 @@ static int32_t PE_MS_ABI device_set_debug_flags_x(struct xbox_device *device, ui
 
 static int32_t PE_MS_ABI device_serialize_pso_x(struct xbox_device *device, void *pipeline)
 {
-    log_dbg("SerializePipelineStateX: device=%p pipeline=%p unavailable", (void *)device, pipeline);
-    return (int32_t)UINT32_C(0x80070005); /* E_ACCESSDENIED */
+    log_err("SerializePipelineStateX: device=%p pipeline=%p unavailable", (void *)device, pipeline);
+    PATCH_RETURN_ERROR((int32_t)UINT32_C(0x80070005)); /* E_ACCESSDENIED */
 }
 
 static int32_t PE_MS_ABI device_unregister_page_pool_x(struct xbox_device *device, uint64_t handle)
@@ -4488,7 +4495,7 @@ static int32_t PE_MS_ABI device_unregister_page_pool_x(struct xbox_device *devic
      * Keep the observed registration path and accept either representation. */
     if (!device->page_pool.page_count ||
         (handle != 0 && handle != (uintptr_t)&device->page_pool))
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
     device->page_pool = (struct xbox_page_pool){0};
     log_info("UnregisterPagePoolX: handle=%#llx", (unsigned long long)handle);
     return S_OK;
@@ -4502,7 +4509,7 @@ static int32_t PE_MS_ABI device_create_command_list_pc(
     struct d3d12_command_list_desc_x desc = {.type = type, .reserved = {0, node, 0}};
     if (node > 1 || type == 0x10) {
         if (out) *out = NULL;
-        return E_NOTIMPL; /* separate DMA vtable not implemented */
+        PATCH_RETURN_ERROR(E_NOTIMPL); /* separate DMA vtable not implemented */
     }
     return device_create_command_list_x(device, &desc, allocator, pipeline, iid, out);
 }
@@ -4575,7 +4582,7 @@ static void PE_MS_ABI device_copy_descriptors(struct xbox_device *device,
         if (!dsts[d] || !srcs[t] || doff > UINTPTR_MAX-dsts[d] ||
             soff > UINTPTR_MAX-srcs[t] || bytes > UINTPTR_MAX-dsts[d]-doff ||
             bytes > UINTPTR_MAX-srcs[t]-soff) {
-            log_warn("CopyDescriptors: invalid address range"); return;
+            log_err("CopyDescriptors: invalid address range"); return;
         }
         device_copy_descriptors_simple(device,n,dsts[d]+doff,srcs[t]+soff,type);
         di += n; si += n;
@@ -4590,13 +4597,13 @@ static int32_t create_discovery_pso(struct xbox_device *device, const void *desc
     static const uint8_t pipeline_iid[16] = {
         0xf3,0x30,0x5a,0x76,0x24,0xf6,0x6f,0x4c,0xa8,0x28,0xac,0xe9,0x48,0x62,0x24,0x45
     };
-    if (!out) return E_POINTER;
+    if (!out) PATCH_RETURN_ERROR(E_POINTER);
     *out = NULL;
-    if (!desc || !iid) return E_POINTER;
-    if (!iid_equal(iid,pipeline_iid)) return E_NOINTERFACE;
+    if (!desc || !iid) PATCH_RETURN_ERROR(E_POINTER);
+    if (!iid_equal(iid,pipeline_iid)) PATCH_RETURN_WARN(E_NOINTERFACE);
     struct xbox_pipeline_state *p = (struct xbox_pipeline_state *)
         com_create(sizeof(*p), name, pipeline_iid, &device->base, true);
-    if (!p) return E_OUTOFMEMORY;
+    if (!p) PATCH_RETURN_ERROR(E_OUTOFMEMORY);
     *out = p;
     com_log_created(&p->base);
     log_info("%s: desc=%p (placeholder PSO, no shader compilation)", name, desc);
@@ -4627,9 +4634,9 @@ static int32_t PE_MS_ABI device_create_placed_resource_pc(struct xbox_device *d,
     uint32_t state, const void *clear, const uint8_t *iid, void **out)
 {
     (void)d; (void)desc; (void)state; (void)clear; (void)iid;
-    if (!out) return E_POINTER;
+    if (!out) PATCH_RETURN_ERROR(E_POINTER);
     *out = NULL;
-    log_warn("CreatePlacedResource: heap=%p offset=%#llx (heap backing not implemented)",
+    log_err("CreatePlacedResource: heap=%p offset=%#llx (heap backing not implemented)",
              heap,(unsigned long long)offset);
     return E_NOTIMPL;
 }
@@ -4640,11 +4647,11 @@ static int32_t PE_MS_ABI device_create_committed_resource_76(struct xbox_device 
     const void *clear, const uint8_t *iid, void **out)
 {
     (void)clear;
-    if (!out) return E_POINTER;
+    if (!out) PATCH_RETURN_ERROR(E_POINTER);
     *out = NULL;
-    if (!heap || !desc || !iid) return E_POINTER;
-    if (!iid_equal(iid,resource_iid)) return E_NOINTERFACE;
-    if (heap->type < 1 || heap->type > 3) return E_NOTIMPL;
+    if (!heap || !desc || !iid) PATCH_RETURN_ERROR(E_POINTER);
+    if (!iid_equal(iid,resource_iid)) PATCH_RETURN_WARN(E_NOINTERFACE);
+    if (heap->type < 1 || heap->type > 3) PATCH_RETURN_ERROR(E_NOTIMPL);
     log_dbg("CreateCommittedResourceX #76: heap=%u flags=%#x (CPU storage)",heap->type,flags);
     return create_committed_storage(d,desc,state,iid,out,false);
 }
@@ -4806,22 +4813,22 @@ static int32_t PE_MS_ABI D3D12XboxCreateDevice(
     );
 
     if (out == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out = NULL;
 
     if (iid == NULL)
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     log_iid("D3D12XboxCreateDevice", iid);
 
     if (!iid_equal(iid, device_iid) && !iid_equal(iid, device_base_iid))
-        return E_NOINTERFACE;
+        PATCH_RETURN_WARN(E_NOINTERFACE);
 
     struct xbox_device *device = host_create_device();
 
     if (device == NULL)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     *out = device;
 

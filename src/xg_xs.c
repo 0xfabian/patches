@@ -5,6 +5,7 @@
 
 #include <iat_patch.h>
 #include <log.h>
+#include "patch_diagnostics.h"
 
 #define S_OK          ((int32_t)0x00000000u)
 #define E_POINTER     ((int32_t)0x80004003u)
@@ -38,10 +39,10 @@ static int32_t PE_MS_ABI XGSuggestSwizzleMode(
     uint32_t *layout)
 {
     if (desc == NULL || layout == NULL)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     if (!desc->width || !desc->height)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     /*
      * Provisional layout selection for discovery.
@@ -113,7 +114,7 @@ static int32_t PE_MS_ABI texture_computer_copy_into(
         slice_pitch
     );
 
-    return E_NOTIMPL;
+    PATCH_RETURN_ERROR(E_NOTIMPL);
 }
 
 static void xg_write_u32(void *out, size_t offset, uint32_t value)
@@ -131,7 +132,7 @@ static int32_t PE_MS_ABI texture_computer_get_resource_layout(
     void *out)
 {
     if (!out)
-        return (int32_t)0x80004003u;
+        PATCH_RETURN_ERROR((int32_t)0x80004003u);
 
     const struct xg_resource_desc *desc = &computer->desc;
 
@@ -158,7 +159,13 @@ static int32_t PE_MS_ABI texture_computer_get_resource_layout(
         (desc->layout != 0x100 && desc->layout != 1) ||
         !desc->width || desc->width > 16384 ||
         !desc->height || desc->height > 16384) {
-        log_warn("XG GetResourceLayout: unsupported texture");
+        log_err("XG GetResourceLayout: unsupported texture: caller=%p "
+                "dimension=%u width=%llu height=%u format=%u mips=%u "
+                "array=%u samples=%u layout=%#x flags=%#x",
+                __builtin_return_address(0), desc->dimension,
+                (unsigned long long)desc->width, desc->height, desc->format,
+                (unsigned)desc->mip_levels, (unsigned)desc->depth_or_array_size,
+                desc->sample_count, desc->layout, desc->flags);
         abort();
     }
 
@@ -260,7 +267,7 @@ static int32_t PE_MS_ABI texture_computer_get_resource_tiling(
     struct xg_subresource_tiling *tilings)
 {
     if (!self)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     const struct xg_resource_desc *desc = &self->desc;
 
@@ -304,13 +311,19 @@ static int32_t PE_MS_ABI texture_computer_get_resource_tiling(
         desc->width % 512 != 0 ||
         desc->height % 256 != 0) {
         log_err(
-            "XG GetResourceTiling: unsupported texture profile"
+            "XG GetResourceTiling: unsupported texture profile: "
+            "caller=%p dimension=%u width=%llu height=%u format=%u "
+            "mips=%u array=%u samples=%u layout=%#x flags=%#x",
+            __builtin_return_address(0), desc->dimension,
+            (unsigned long long)desc->width, desc->height, desc->format,
+            (unsigned)desc->mip_levels, (unsigned)desc->depth_or_array_size,
+            desc->sample_count, desc->layout, desc->flags
         );
         abort();
     }
 
     if (tilings && !num_subresource_tilings)
-        return E_INVALIDARG;
+        PATCH_RETURN_ERROR(E_INVALIDARG);
 
     const uint32_t tile_width = 512;
     const uint32_t tile_height = 256;
@@ -385,18 +398,18 @@ static int32_t PE_MS_ABI XGCreateTextureComputer(
     void **out)
 {
     if (!out)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     *out = NULL;
 
     if (!desc)
-        return E_POINTER;
+        PATCH_RETURN_ERROR(E_POINTER);
 
     struct xg_texture_computer *computer =
         calloc(1, sizeof(*computer));
 
     if (!computer)
-        return E_OUTOFMEMORY;
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     computer->vtable = texture_computer_vtable;
     computer->desc = *desc;

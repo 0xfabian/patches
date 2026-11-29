@@ -2,6 +2,7 @@
 #include <stdint.h>
 
 #include <iat_patch.h>
+#include "patch_diagnostics.h"
 
 /*
  * These callbacks report Windows app suspension and constrained-state changes.
@@ -24,7 +25,7 @@ static uint32_t register_notification(struct app_notification_registration *reco
                                       void **registration)
 {
     if (callback == NULL || registration == NULL)
-        return 87;
+        PATCH_RETURN_ERROR(87);
 
     record->callback = callback;
     record->context = context;

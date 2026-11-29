@@ -9,6 +9,7 @@
 
 #include <iat_patch.h>
 #include <log.h>
+#include "patch_diagnostics.h"
 
 #define STATUS_SUCCESS           ((int32_t)0)
 #define STATUS_UNSUCCESSFUL      ((int32_t)UINT32_C(0xc0000001))
@@ -66,28 +67,28 @@ static int32_t PE_MS_ABI BCryptOpenAlgorithmProvider(
     const uint16_t *implementation, uint32_t flags)
 {
     if (!out || !algorithm)
-        return STATUS_INVALID_PARAMETER;
+        PATCH_RETURN_ERROR(STATUS_INVALID_PARAMETER);
     *out = NULL;
     if (flags != 0) {
-        log_warn("BCryptOpenAlgorithmProvider: unsupported flags=%#x", flags);
+        log_err("BCryptOpenAlgorithmProvider: unsupported flags=%#x", flags);
         return STATUS_NOT_SUPPORTED;
     }
     if (!utf16_equals_ascii(algorithm, "RNG")) {
-        log_warn("BCryptOpenAlgorithmProvider: unsupported algorithm, caller=%p", __builtin_return_address(0));
+        log_err("BCryptOpenAlgorithmProvider: unsupported algorithm, caller=%p", __builtin_return_address(0));
         return STATUS_NOT_SUPPORTED;
     }
     if (implementation && !utf16_equals_ascii(implementation, "Microsoft Primitive Provider")) {
-        log_warn("BCryptOpenAlgorithmProvider: unsupported provider, caller=%p", __builtin_return_address(0));
+        log_err("BCryptOpenAlgorithmProvider: unsupported provider, caller=%p", __builtin_return_address(0));
         return STATUS_NOT_FOUND;
     }
     struct rng_provider *p = malloc(sizeof(*p));
     if (!p)
-        return STATUS_NO_MEMORY;
+        PATCH_RETURN_ERROR(STATUS_NO_MEMORY);
     pthread_mutex_lock(&rng_lock);
     if (next_handle > UINTPTR_MAX - 4) {
         pthread_mutex_unlock(&rng_lock);
         free(p);
-        return STATUS_NO_MEMORY;
+        PATCH_RETURN_ERROR(STATUS_NO_MEMORY);
     }
     uintptr_t handle = next_handle;
     next_handle += 4;
@@ -104,15 +105,15 @@ static int32_t PE_MS_ABI BCryptGenRandom(
     void *algorithm, uint8_t *buffer, uint32_t size, uint32_t flags)
 {
     if ((flags & ~(RNG_USE_ENTROPY_IN_BUFFER | USE_SYSTEM_PREFERRED_RNG)) != 0)
-        return STATUS_INVALID_PARAMETER;
+        PATCH_RETURN_ERROR(STATUS_INVALID_PARAMETER);
     if (flags & USE_SYSTEM_PREFERRED_RNG) {
         if (algorithm)
-            return STATUS_INVALID_PARAMETER;
+            PATCH_RETURN_ERROR(STATUS_INVALID_PARAMETER);
     } else if (!rng_handle_valid((uintptr_t)algorithm)) {
-        return STATUS_INVALID_HANDLE;
+        PATCH_RETURN_ERROR(STATUS_INVALID_HANDLE);
     }
     if (!buffer)
-        return STATUS_INVALID_PARAMETER;
+        PATCH_RETURN_ERROR(STATUS_INVALID_PARAMETER);
 
     /* Modern Windows ignores RNG_USE_ENTROPY_IN_BUFFER. Linux getrandom()
      * supplies fresh kernel CSPRNG output, without GRND_NONBLOCK. */
@@ -125,11 +126,11 @@ static int32_t PE_MS_ABI BCryptGenRandom(
             int error = errno;
             if (error == EINTR)
                 continue;
-            log_warn("BCryptGenRandom: getrandom failed errno=%d", error);
+            log_err("BCryptGenRandom: getrandom failed errno=%d", error);
             return error == EFAULT ? STATUS_ACCESS_VIOLATION : STATUS_UNSUCCESSFUL;
         }
         if (n == 0)
-            return STATUS_UNSUCCESSFUL;
+            PATCH_RETURN_ERROR(STATUS_UNSUCCESSFUL);
         cursor += (size_t)n;
         remaining -= (size_t)n;
     }
@@ -140,7 +141,7 @@ static int32_t PE_MS_ABI BCryptGenRandom(
 static int32_t PE_MS_ABI BCryptCloseAlgorithmProvider(void *algorithm, uint32_t flags)
 {
     if (flags != 0)
-        return STATUS_INVALID_PARAMETER;
+        PATCH_RETURN_ERROR(STATUS_INVALID_PARAMETER);
     uintptr_t handle = (uintptr_t)algorithm;
     pthread_mutex_lock(&rng_lock);
     struct rng_provider **link = &providers;
@@ -151,7 +152,7 @@ static int32_t PE_MS_ABI BCryptCloseAlgorithmProvider(void *algorithm, uint32_t 
         *link = p->next;
     pthread_mutex_unlock(&rng_lock);
     if (!p)
-        return STATUS_INVALID_HANDLE;
+        PATCH_RETURN_ERROR(STATUS_INVALID_HANDLE);
     free(p);
     log_info("BCryptCloseAlgorithmProvider: handle=%p", algorithm);
     return STATUS_SUCCESS;

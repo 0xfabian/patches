@@ -8,6 +8,7 @@
 #include <strings.h>
 #include <stdatomic.h>
 #include <iat_patch.h>
+#include "patch_diagnostics.h"
 
 /* Offline Winsock backend. No host sockets, DNS, or NSS lookups. */
 typedef uint64_t win_socket;
@@ -70,8 +71,16 @@ _Static_assert(sizeof(struct win_timeval) == 8, "Windows timeval size");
 /* Partial: this is not yet shared with the guest TEB GetLastError slot. */
 static _Thread_local int32_t wsa_error;
 static atomic_bool started;
-static int32_t fail(int32_t error) { wsa_error = error; return -1; }
-static int32_t lookup_error(int32_t error) { wsa_error = error; return error; }
+static int32_t fail(int32_t error) {
+    wsa_error = error;
+    PATCH_LOG(warn, "Winsock offline failure: error=%d caller=%p", error, __builtin_return_address(0));
+    return -1;
+}
+static int32_t lookup_error(int32_t error) {
+    wsa_error = error;
+    PATCH_LOG(warn, "Winsock lookup failed: error=%d caller=%p", error, __builtin_return_address(0));
+    return error;
+}
 static bool is_started(void) { return atomic_load_explicit(&started, memory_order_relaxed); }
 static int32_t socket_error(void) {
     return fail(is_started() ? WIN_WSAENOTSOCK : WIN_WSANOTINITIALISED);
@@ -81,8 +90,8 @@ static int32_t PE_MS_ABI ws_get_last_error(void) { return wsa_error; }
 static int32_t PE_MS_ABI WSAStartup(uint16_t requested, struct winsock_data *data)
 {
     unsigned major = requested & 0xffu, minor = requested >> 8;
-    if (!data) return WIN_WSAEFAULT;
-    if (major != 2 || minor > 2) return WIN_WSAVERNOTSUPPORTED;
+    if (!data) PATCH_RETURN_ERROR(WIN_WSAEFAULT);
+    if (major != 2 || minor > 2) PATCH_RETURN_ERROR(WIN_WSAVERNOTSUPPORTED);
     memset(data, 0, sizeof(*data));
     data->version = requested;
     data->high_version = UINT16_C(0x0202);

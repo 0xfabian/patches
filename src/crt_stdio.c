@@ -12,6 +12,7 @@
 #include <log.h>
 
 #include <iat_patch.h>
+#include "patch_diagnostics.h"
 
 struct format_output {
     char *buffer;
@@ -163,7 +164,7 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
     (void)locale;
 
     if (buffer == NULL || format == NULL || arguments == NULL || buffer_count == 0)
-        return -1;
+        PATCH_RETURN_ERROR(-1);
 
     struct format_output output = {
         .buffer = buffer,
@@ -352,7 +353,7 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
     buffer[output.length < buffer_count ? output.length : buffer_count - 1] = '\0';
 
     if (output.length >= buffer_count)
-        return -1;
+        PATCH_RETURN_ERROR(-1);
 
     return output.length > INT32_MAX ? -1 : (int32_t)output.length;
 }
@@ -508,7 +509,7 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsscanf(
     const uint64_t *arguments)
 {
     if (!input || !format)
-        return -1;
+        PATCH_RETURN_ERROR(-1);
 
     log_dbg(
         "vsscanf: caller=%p options=0x%lx "
@@ -528,7 +529,7 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsscanf(
     char native_format[512];
 
     if (strlen(format) >= sizeof(native_format) / 2)
-        return -1;
+        PATCH_RETURN_ERROR(-1);
 
     if (translate_scan_format(native_format, format) < 0) {
         log_err("vsscanf: unsupported format \"%s\"", format);
@@ -542,7 +543,7 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsscanf(
 
         temporary = malloc(length + 1);
         if (!temporary)
-            return -1;
+            PATCH_RETURN_ERROR(-1);
 
         memcpy(temporary, input, length);
         temporary[length] = '\0';
@@ -576,7 +577,7 @@ static int32_t PE_MS_ABI runtime_stdio_common_vswprintf_s(uint64_t options, uint
     if (buffer != NULL && buffer_count != 0)
         buffer[0] = 0;
 
-    return -1;
+    PATCH_RETURN_ERROR(-1);
 }
 
 static const struct iat_patch_export exports[] = {

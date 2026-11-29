@@ -10,6 +10,7 @@
 
 #include <iat_patch.h>
 #include <log.h>
+#include "patch_diagnostics.h"
 
 #define ACP_INVALID_ARGUMENT ((int32_t)UINT32_C(0x80070057))
 #define ACP_OUT_OF_MEMORY ((int32_t)UINT32_C(0x8007000e))
@@ -32,12 +33,12 @@ struct acp_hal {
 static int32_t PE_MS_ABI acp_hal_connect(struct acp_hal *hal, uint32_t commands, uint32_t messages)
 {
     if (commands == 0 || messages == 0)
-        return ACP_INVALID_ARGUMENT;
+        PATCH_RETURN_ERROR(ACP_INVALID_ARGUMENT);
 
     pthread_mutex_lock(&hal->lock);
     if (hal->command_capacity != 0) {
         pthread_mutex_unlock(&hal->lock);
-        return ACP_UNEXPECTED;
+        PATCH_RETURN_ERROR(ACP_UNEXPECTED);
     }
 
     hal->command_capacity = commands;
@@ -62,14 +63,14 @@ static int32_t PE_MS_ABI acp_hal_submit(struct acp_hal *hal, uint32_t command, u
     /* Startup registers mask 0xc0 for immediate processing. Timed commands,
      * completion messages and notification writes need a working DSP queue. */
     if (command != 2 || frame != UINT32_MAX || notification != 0 || data == NULL || *data != 0xc0) {
-        log_warn("IAcpHal::SubmitCommand: unsupported command %#x, id %#llx, frame %#x, notification %#x", command, (unsigned long long)id, frame, notification);
+        log_err("IAcpHal::SubmitCommand: unsupported command %#x, id %#llx, frame %#x, notification %#x", command, (unsigned long long)id, frame, notification);
         return ACP_NOT_IMPLEMENTED;
     }
 
     pthread_mutex_lock(&hal->lock);
     if (hal->command_capacity == 0) {
         pthread_mutex_unlock(&hal->lock);
-        return ACP_UNEXPECTED;
+        PATCH_RETURN_ERROR(ACP_UNEXPECTED);
     }
 
     hal->registered_messages |= *data;
@@ -95,12 +96,12 @@ static int32_t PE_MS_ABI AcpHalCreate(struct acp_hal **out)
     int fd;
 
     if (out == NULL)
-        return (int32_t)UINT32_C(0x80004003);
+        PATCH_RETURN_ERROR((int32_t)UINT32_C(0x80004003));
 
     *out = NULL;
     hal = calloc(1, sizeof(*hal));
     if (hal == NULL)
-        return ACP_OUT_OF_MEMORY;
+        PATCH_RETURN_ERROR(ACP_OUT_OF_MEMORY);
 
     hal->vtable = hal->methods;
     snprintf(name, sizeof(name), "com:IAcpHal:%lx:%lx", (unsigned long)(uintptr_t)hal, (unsigned long)(uintptr_t)hal->methods);
@@ -135,7 +136,7 @@ static int32_t PE_MS_ABI AcpHalCreate(struct acp_hal **out)
 
 fail:
     free(hal);
-    return (int32_t)UINT32_C(0x80004005);
+    PATCH_RETURN_ERROR((int32_t)UINT32_C(0x80004005));
 }
 
 /*
@@ -162,7 +163,7 @@ static int32_t PE_MS_ABI ApuCreateHeap(uint32_t first_size, uint32_t second_size
     int32_t status = 0;
 
     if (size == 0)
-        return ACP_INVALID_ARGUMENT;
+        PATCH_RETURN_ERROR(ACP_INVALID_ARGUMENT);
 
     pthread_mutex_lock(&heap_lock);
     if (heap_base != NULL) {
@@ -180,6 +181,9 @@ static int32_t PE_MS_ABI ApuCreateHeap(uint32_t first_size, uint32_t second_size
 
     if (status == 0)
         log_info("ApuCreateHeap: reserved %#zx bytes (requests %#x and %#x)", size, first_size, second_size);
+    else
+        PATCH_LOG(err, "ApuCreateHeap: caller=%p requests=%#x/%#x status=%#x",
+                  __builtin_return_address(0), first_size, second_size, (unsigned)status);
 
     return status;
 }
@@ -191,7 +195,7 @@ static int32_t allocate_from_heap(void **out, uint32_t size, uint32_t alignment)
     size_t offset = 0;
 
     if (heap_base == NULL)
-        return ACP_UNEXPECTED;
+        PATCH_RETURN_ERROR(ACP_UNEXPECTED);
 
     for (;;) {
         size_t limit = *link != NULL ? (*link)->offset : heap_size;
@@ -202,7 +206,7 @@ static int32_t allocate_from_heap(void **out, uint32_t size, uint32_t alignment)
             struct apu_allocation *entry = malloc(sizeof(*entry));
 
             if (entry == NULL)
-                return ACP_OUT_OF_MEMORY;
+                PATCH_RETURN_ERROR(ACP_OUT_OF_MEMORY);
 
             entry->offset = offset + padding;
             entry->size = size;
@@ -213,7 +217,7 @@ static int32_t allocate_from_heap(void **out, uint32_t size, uint32_t alignment)
         }
 
         if (*link == NULL)
-            return ACP_OUT_OF_MEMORY;
+            PATCH_RETURN_ERROR(ACP_OUT_OF_MEMORY);
 
         offset = (*link)->offset + (*link)->size;
         link = &(*link)->next;
@@ -304,10 +308,13 @@ static void PE_MS_ABI ApuFree(void *address)
         if (heap_base + entry->offset == address) {
             *link = entry->next;
             free(entry);
-            break;
+            pthread_mutex_unlock(&heap_lock);
+            return;
         }
     }
     pthread_mutex_unlock(&heap_lock);
+    if (address != NULL)
+        PATCH_LOG(err, "ApuFree: caller=%p unknown allocation=%p", __builtin_return_address(0), address);
 }
 
 /* Only the startup pool of 64-byte records has been identified. */
@@ -327,14 +334,14 @@ static int32_t PE_MS_ABI AcpHalAllocateShapeContexts(struct shape_contexts *pool
     void *records;
 
     if (pool == NULL || pool->count == 0 || pool->records != NULL)
-        return ACP_INVALID_ARGUMENT;
+        PATCH_RETURN_ERROR(ACP_INVALID_ARGUMENT);
 
     if (pool->other_counts[0] || pool->other_counts[1] || pool->other_counts[2] || pool->other_counts[3] || pool->remaining_count)
-        return ACP_NOT_IMPLEMENTED;
+        PATCH_RETURN_ERROR(ACP_NOT_IMPLEMENTED);
 
     records = calloc(pool->count, 64);
     if (records == NULL)
-        return ACP_OUT_OF_MEMORY;
+        PATCH_RETURN_ERROR(ACP_OUT_OF_MEMORY);
 
     pool->records = records;
     log_info("AcpHalAllocateShapeContexts: %u records of 64 bytes", pool->count);

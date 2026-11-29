@@ -7,6 +7,7 @@
 #include <iat_patch.h>
 #include <host.h>
 #include <log.h>
+#include "patch_diagnostics.h"
 
 #define COM_S_OK              ((int32_t)0)
 #define COM_S_FALSE           ((int32_t)1)
@@ -20,7 +21,6 @@
  * Assumes each guest thread is backed by a dedicated host thread.
  * This models initialization bookkeeping only, not COM activation or RPC. */
 static const uint8_t audio_enumerator_iid[16] = {0xd2,0x64,0x56,0xa9,0x14,0x96,0x35,0x4f,0xa7,0x46,0xde,0x8d,0xb6,0x36,0x17,0xe6};
-static const uint8_t audio_endpoint_iid[16] = {0x3f,0x06,0x66,0xd6,0x87,0x15,0x43,0x4e,0x90,0x0a,0x2d,0x45,0x6f,0x2a,0x5d,0x6c};
 static const uint8_t audio_enumerator_clsid[16] = {0x95,0x03,0xde,0xbc,0x2f,0xe5,0x7c,0x46,0x8e,0x3d,0xc4,0x57,0x92,0x91,0x69,0x2e};
 
 struct audio_com_object { const uintptr_t *vtable; atomic_uint references; };
@@ -41,11 +41,11 @@ static uint32_t PE_MS_ABI audio_release(struct audio_com_object *object)
 static int32_t PE_MS_ABI audio_query_interface(struct audio_com_object *object, const uint8_t *iid, void **out)
 {
     if (out == NULL)
-        return COM_E_INVALIDARG;
+        PATCH_RETURN_ERROR(COM_E_INVALIDARG);
 
     *out = NULL;
     if (iid == NULL || memcmp(iid, audio_enumerator_iid, 16) != 0)
-        return (int32_t)UINT32_C(0x80004002);
+        PATCH_RETURN_WARN((int32_t)UINT32_C(0x80004002));
 
     audio_add_ref(object);
     *out = object;
@@ -75,7 +75,7 @@ static int32_t PE_MS_ABI audio_register_notifications(struct audio_com_object *o
 {
     (void)object;
     (void)callback;
-    log_info("IMMDeviceEnumerator::RegisterEndpointNotificationCallback: audio notifications unavailable");
+    log_warn("IMMDeviceEnumerator::RegisterEndpointNotificationCallback: audio notifications unavailable (partial)");
     return COM_S_OK;
 }
 
@@ -103,21 +103,21 @@ static const uintptr_t audio_enumerator_vtable[8] = {
 static int32_t PE_MS_ABI co_create_instance(const uint8_t *clsid, void *outer, uint32_t context, const uint8_t *iid, void **out)
 {
     if (out == NULL)
-        return COM_E_INVALIDARG;
+        PATCH_RETURN_ERROR(COM_E_INVALIDARG);
 
     *out = NULL;
     if (clsid == NULL || iid == NULL || outer != NULL)
-        return COM_E_INVALIDARG;
+        PATCH_RETURN_ERROR(COM_E_INVALIDARG);
 
     if (memcmp(clsid, audio_enumerator_clsid, 16) != 0)
-        return (int32_t)UINT32_C(0x80040154);
+        PATCH_RETURN_ERROR((int32_t)UINT32_C(0x80040154));
 
     if (memcmp(iid, audio_enumerator_iid, 16) != 0)
-        return (int32_t)UINT32_C(0x80004002);
+        PATCH_RETURN_WARN((int32_t)UINT32_C(0x80004002));
 
     struct audio_com_object *object = calloc(1, sizeof(*object));
     if (object == NULL)
-        return (int32_t)UINT32_C(0x8007000e);
+        PATCH_RETURN_ERROR((int32_t)UINT32_C(0x8007000e));
 
     object->vtable = audio_enumerator_vtable;
     atomic_init(&object->references, 1);
@@ -132,9 +132,9 @@ static _Thread_local uint32_t com_apartment;
 static int32_t PE_MS_ABI com_initialize_ex(void *reserved, uint32_t flags)
 {
     if (reserved != NULL || (flags & ~COM_COINIT_VALID) != 0) {
-        log_info("CoInitializeEx: caller=%p invalid reserved=%p flags=%#x",
+        log_err("CoInitializeEx: caller=%p invalid reserved=%p flags=%#x",
                  __builtin_return_address(0), reserved, (unsigned)flags);
-        return COM_E_INVALIDARG;
+        PATCH_RETURN_ERROR(COM_E_INVALIDARG);
     }
 
     uint32_t apartment = flags & COM_COINIT_STA;
