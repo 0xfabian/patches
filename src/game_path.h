@@ -55,11 +55,12 @@ static int decode_game_path(const uint16_t *path, char guest[PATH_MAX])
     }
 
     if (strncasecmp(guest, "G:/", 3) != 0) {
-        log_dbg("GetFileAttributesW unmapped guest path %s", guest);
+        log_dbg("unmapped guest path: \"%s\"", guest);
         errno = ENOENT;
         return -1;
     }
 
+    log_dbg("successfully decoded guest path: \"%s\"", guest);
 
     return 0;
 }
@@ -104,8 +105,12 @@ static int allow_local_change(const char *relative)
 static int open_game_path(const uint16_t *path, int flags, int create)
 {
     char guest[PATH_MAX];
-    if (decode_game_path(path, guest) < 0)
+    if (decode_game_path(path, guest) < 0) {
+        log_err("failed to decode guest path: %s", strerror(errno));
         return -1;
+    }
+
+    log_dbg("open game path: guest=\"%s\" flags=0x%x create=%d", guest, flags, create);
 
     const char *relative = guest + 3;
     while (*relative == '/')
@@ -138,6 +143,20 @@ static int open_game_path(const uint16_t *path, int flags, int create)
         if (error != ENOENT)
             break;
     }
+
+    int error = errno;
+
+    log_dbg(
+        "guest file open failed: path=\"%s\" flags=0x%x "
+        "create=%d errno=%d (%s)",
+        guest,
+        flags,
+        create,
+        error,
+        strerror(error)
+    );
+
+    errno = error;
     return -1;
 }
 

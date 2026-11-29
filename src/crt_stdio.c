@@ -277,7 +277,7 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
             } else if (strchr("sScC", conversion) != NULL && length_modifier == 'l') {
                 length_modifier = 'l';
             }
-        } else if (strchr("zjt", length_modifier) != NULL) {
+        } else if (length_modifier != '\0' && strchr("zjt", length_modifier) != NULL) {
             specification[spec_length++] = 'l';
             specification[spec_length++] = 'l';
         } else if (length_modifier == 'L') {
@@ -331,10 +331,21 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
             specification[spec_length] = '\0';
         }
 
-        int result = format_conversion(&output, specification, conversion, length_modifier, argument);
+        int result = format_conversion(&output, specification,
+                                    conversion, length_modifier, argument);
 
         if (result < 0) {
-            output_append(&output, token_start, (size_t)(cursor - token_start));
+            log_err(
+                "vsprintf: conversion failed: "
+                "caller=%p original=\"%.*s\" translated=\"%s\"",
+                __builtin_return_address(0),
+                (int)(cursor - token_start),
+                token_start,
+                specification
+            );
+
+            output_append(&output, token_start,
+                        (size_t)(cursor - token_start));
         }
     }
 

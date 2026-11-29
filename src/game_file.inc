@@ -335,6 +335,9 @@ static int local_entry_change(const uint16_t *path, int create, int directory)
     if (decode_game_path(path, guest) < 0)
         return 0;
 
+    log_dbg("local_entry_change: guest=\"%s\" create=%d directory=%d",
+            guest, create, directory);
+
     char *relative = guest + 3;
     if (!allow_local_change(relative))
         return 0;

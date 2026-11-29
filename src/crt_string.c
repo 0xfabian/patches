@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include <iat_patch.h>
+#include <log.h>
 
 static int32_t PE_MS_ABI runtime_stricmp(const char *left, const char *right)
 {
@@ -41,7 +42,17 @@ static char *PE_MS_ABI runtime_strncat(char *destination, const char *source, si
 
 static int32_t PE_MS_ABI runtime_strncmp(const char *left, const char *right, size_t count)
 {
-    return strncmp(left, right, count);
+    int result = strncmp(left, right, count);
+
+    if ((uintptr_t)__builtin_return_address(0) == 0x143dda74c ||
+        (uintptr_t)__builtin_return_address(0) == 0x143dda6bc) {
+        int len = count > 128 ? 128 : (int)count;
+
+        log_info("strncmp: s1=\"%.*s\" s2=\"%.*s\" n=%zu result=%d",
+                 len, left, len, right, count, result);
+    }
+
+    return result;
 }
 
 static char *PE_MS_ABI runtime_strncpy(char *destination, const char *source, size_t count)

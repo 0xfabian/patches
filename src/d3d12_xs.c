@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/uio.h>
+#include <pthread.h>
 
 #include <vkd3d.h>
 #include <vkd3d_utils.h>
@@ -112,6 +113,9 @@ struct xbox_device {
     struct com_object base;
     struct xbox_page_pool page_pool;
     _Atomic uint32_t debug_flags;
+    struct xbox_page_mapping *mappings;
+    size_t mapping_count;
+    size_t mapping_capacity;
 };
 
 _Static_assert(offsetof(struct com_object, methods) == 0, "COM vtable offset");
@@ -598,6 +602,245 @@ static int32_t PE_MS_ABI queue_present_x(
     const struct xbox_present_plane *planes,
     const void *parameters);
 
+/* Queue #31: software GPU page mappings, independent of the registered
+ * page-pool handle. The ABI supplies the pool base and page count directly. */
+#define XBOX_GPU_PAGE_SIZE UINT64_C(0x10000)
+#define XBOX_MAPPING_LIMIT (1u << 20)
+
+struct xbox_page_mapping_range {
+    uint32_t kind;
+    uint32_t start;
+    uint32_t count;
+};
+
+struct xbox_page_mapping_batch {
+    uint64_t destination;
+    uint32_t range_count;
+    uint32_t padding;
+    const struct xbox_page_mapping_range *ranges;
+};
+
+_Static_assert(sizeof(struct xbox_page_mapping_range) == 12, "Mapping range ABI");
+_Static_assert(sizeof(struct xbox_page_mapping_batch) == 24, "Mapping batch ABI");
+_Static_assert(offsetof(struct xbox_page_mapping_batch, ranges) == 16, "Mapping batch ABI");
+
+/* destination == 0 is an empty hash slot; source == 0 is an explicit unmap. */
+struct xbox_page_mapping {
+    uint64_t destination;
+    uint64_t source;
+};
+
+static pthread_mutex_t page_mapping_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static size_t page_mapping_slot(struct xbox_page_mapping *table, size_t capacity,
+                                uint64_t destination)
+{
+    uint64_t hash = destination >> 16;
+    hash ^= hash >> 30;
+    hash *= UINT64_C(0xbf58476d1ce4e5b9);
+    hash ^= hash >> 27;
+    hash *= UINT64_C(0x94d049bb133111eb);
+    hash ^= hash >> 31;
+
+    size_t slot = (size_t)hash & (capacity - 1);
+    while (table[slot].destination && table[slot].destination != destination)
+        slot = (slot + 1) & (capacity - 1);
+    return slot;
+}
+
+static bool page_mapping_reserve(struct xbox_device *device, size_t extra)
+{
+    if (extra > SIZE_MAX - device->mapping_count)
+        return false;
+
+    size_t needed = device->mapping_count + extra;
+    size_t capacity = device->mapping_capacity ? device->mapping_capacity : 256;
+
+    while (needed > capacity / 2) {
+        if (capacity > SIZE_MAX / 2 / sizeof(struct xbox_page_mapping))
+            return false;
+        capacity *= 2;
+    }
+
+    if (capacity == device->mapping_capacity)
+        return true;
+
+    struct xbox_page_mapping *table = calloc(capacity, sizeof(*table));
+    if (!table)
+        return false;
+
+    for (size_t i = 0; i < device->mapping_capacity; ++i) {
+        struct xbox_page_mapping entry = device->mappings[i];
+        if (entry.destination)
+            table[page_mapping_slot(table, capacity, entry.destination)] = entry;
+    }
+
+    free(device->mappings);
+    device->mappings = table;
+    device->mapping_capacity = capacity;
+    return true;
+}
+
+static bool page_mapping_read(void *out, uint64_t address, size_t size)
+{
+    if (!address || size > UINT64_MAX - address)
+        return false;
+
+    struct iovec local = {out, size};
+    struct iovec remote = {(void *)(uintptr_t)address, size};
+    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)size;
+}
+
+static void device_destroy_page_mappings(struct com_object *object)
+{
+    struct xbox_device *device = (struct xbox_device *)object;
+    free(device->mappings);
+}
+
+static void PE_MS_ABI queue_copy_page_mappings_batch_x(
+    struct xbox_command_queue *queue,
+    uint32_t batch_count,
+    const struct xbox_page_mapping_batch *batches,
+    uint64_t pool,
+    uint32_t pool_pages,
+    uint32_t flags)
+{
+    struct xbox_device *device = (struct xbox_device *)queue->base.parent;
+    struct xbox_page_mapping *updates = NULL;
+    size_t used = 0, capacity = 0, pages = 0, ranges = 0;
+    const char *failure = "invalid batch";
+
+    log_info("D3D12CommandQueue::CopyPageMappingsBatchX: "
+             "caller=%p queue=%p batches=%u descriptors=%p "
+             "pool=0x%llx pool_pages=%u flags=0x%x",
+             __builtin_return_address(0), (void *)queue, batch_count,
+             (const void *)batches, (unsigned long long)pool, pool_pages, flags);
+
+    if (!batch_count)
+        return;
+
+    if (!device || !batches || batch_count > XBOX_MAPPING_LIMIT ||
+        (pool & (XBOX_GPU_PAGE_SIZE - 1)) ||
+        (uint64_t)pool_pages * XBOX_GPU_PAGE_SIZE > UINT64_MAX - pool)
+        goto fail;
+
+    /* Snapshot and validate every range before changing the device map.
+     * The guest can release the descriptor arrays as soon as we return. */
+    for (uint32_t i = 0; i < batch_count; ++i) {
+        struct xbox_page_mapping_batch batch;
+        uint64_t address = (uintptr_t)batches;
+        uint64_t offset = (uint64_t)i * sizeof(batch);
+
+        if (offset > UINT64_MAX - address ||
+            !page_mapping_read(&batch, address + offset, sizeof(batch)))
+            goto fail;
+
+        uint64_t dst = batch.destination;
+        if (!dst || (dst & (XBOX_GPU_PAGE_SIZE - 1)) ||
+            batch.range_count > XBOX_MAPPING_LIMIT - ranges)
+            goto fail;
+
+        ranges += batch.range_count;
+
+        for (uint32_t j = 0; j < batch.range_count; ++j) {
+            struct xbox_page_mapping_range range;
+            address = (uintptr_t)batch.ranges;
+            offset = (uint64_t)j * sizeof(range);
+
+            if (!address || offset > UINT64_MAX - address ||
+                !page_mapping_read(&range, address + offset, sizeof(range)))
+                goto fail;
+
+            uint64_t bytes = (uint64_t)range.count * XBOX_GPU_PAGE_SIZE;
+            if (range.kind > 3 || range.count > XBOX_MAPPING_LIMIT - pages ||
+                bytes > UINT64_MAX - dst)
+                goto fail;
+
+            pages += range.count;
+
+            log_dbg("CopyPageMappingsBatchX: batch=%u range=%u "
+                    "dst=0x%llx kind=%u start=%u count=%u",
+                    i, j, (unsigned long long)dst,
+                    range.kind, range.start, range.count);
+
+            if (!range.count || range.kind == 3) {
+                dst += bytes;
+                continue;
+            }
+
+            if (range.kind <= 1 &&
+                (!pool || range.start >= pool_pages ||
+                 (range.kind == 0 && range.count > pool_pages - range.start))) {
+                failure = "pool range out of bounds";
+                goto fail;
+            }
+
+            size_t needed = used + range.count;
+            if (needed > capacity) {
+                size_t next = capacity ? capacity : 256;
+                while (next < needed)
+                    next *= 2;
+
+                void *memory = realloc(updates, next * sizeof(*updates));
+                if (!memory) {
+                    failure = "out of memory";
+                    goto fail;
+                }
+                updates = memory;
+                capacity = next;
+            }
+
+            for (uint32_t k = 0; k < range.count; ++k) {
+                uint64_t source = 0;
+                if (range.kind <= 1)
+                    source = pool + ((uint64_t)range.start +
+                              (range.kind == 0 ? k : 0)) * XBOX_GPU_PAGE_SIZE;
+
+                updates[used++] = (struct xbox_page_mapping){dst, source};
+                dst += XBOX_GPU_PAGE_SIZE;
+            }
+        }
+    }
+
+    pthread_mutex_lock(&page_mapping_lock);
+
+    if (used && !page_mapping_reserve(device, used)) {
+        pthread_mutex_unlock(&page_mapping_lock);
+        failure = "out of memory growing device map";
+        goto fail;
+    }
+
+    size_t mapped = 0, unmapped = 0;
+    for (size_t i = 0; i < used; ++i) {
+        struct xbox_page_mapping entry = updates[i];
+        size_t slot = page_mapping_slot(device->mappings,
+                                       device->mapping_capacity,
+                                       entry.destination);
+        if (!device->mappings[slot].destination)
+            ++device->mapping_count;
+
+        device->mappings[slot] = entry;
+        if (entry.source)
+            ++mapped;
+        else
+            ++unmapped;
+    }
+
+    size_t total = device->mapping_count;
+    pthread_mutex_unlock(&page_mapping_lock);
+    free(updates);
+
+    log_info("CopyPageMappingsBatchX: mapped=%zu unmapped=%zu "
+             "preserved=%zu tracked=%zu (software map only)",
+             mapped, unmapped, pages - used, total);
+    return;
+
+fail:
+    free(updates);
+    log_err("CopyPageMappingsBatchX: %s; no mappings applied", failure);
+    abort();
+}
+
 static int32_t create_queue(struct xbox_device *device,
                             const struct d3d12_command_queue_desc_x *desc,
                             bool is_extended, const uint8_t *iid, void **out)
@@ -616,6 +859,7 @@ static int32_t create_queue(struct xbox_device *device,
 
     COM_METHOD(&queue->base, 16, queue_signal);
     COM_METHOD(&queue->base, 18, queue_get_timestamp_frequency);
+    COM_METHOD(&queue->base, 31, queue_copy_page_mappings_batch_x);
     COM_METHOD(&queue->base, 32, queue_present_x);
     COM_METHOD(&queue->base, 35, queue_execute_command_lists_x);
 
@@ -4464,6 +4708,7 @@ static struct xbox_device *host_create_device(void)
     if (device == NULL)
         return NULL;
 
+    device->base.destroy = device_destroy_page_mappings;
     atomic_init(&device->debug_flags, 0);
     COM_METHOD(&device->base, 7, device_get_node_count);
     COM_METHOD(&device->base, 10, device_create_graphics_pso_pc);

@@ -224,22 +224,71 @@ static int32_t allocate_from_heap(void **out, uint32_t size, uint32_t alignment)
  * The startup wrapper passes an output slot in RCX and an allocation mode
  * in the fifth argument. Its consumer reloads the pointer from that slot.
  */
-static int32_t PE_MS_ABI ApuAlloc(void **out, void *optional_output, uint32_t size, uint32_t alignment, uint32_t mode)
+static int32_t PE_MS_ABI ApuAlloc(
+    void **out,
+    void *optional_output,
+    uint32_t size,
+    uint32_t alignment,
+    uint32_t mode)
 {
     int32_t status;
 
-    if (out == NULL || size == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0)
-        return ACP_INVALID_ARGUMENT;
+    log_dbg(
+        "ApuAlloc: caller=%p out=%p optional_output=%p "
+        "size=%#x alignment=%#x mode=%u",
+        __builtin_return_address(0),
+        (void *)out,
+        optional_output,
+        size,
+        alignment,
+        mode
+    );
 
-    if (optional_output != NULL || mode != 2)
+    if (out == NULL || size == 0 || alignment == 0 ||
+        (alignment & (alignment - 1)) != 0) {
+        log_err("ApuAlloc: invalid arguments");
+        return ACP_INVALID_ARGUMENT;
+    }
+
+    if (optional_output != NULL || (mode != 1 && mode != 2)) {
+        log_err(
+            "ApuAlloc: unsupported mode=%u optional_output=%p",
+            mode,
+            optional_output
+        );
         return ACP_NOT_IMPLEMENTED;
+    }
 
     pthread_mutex_lock(&heap_lock);
+
     status = allocate_from_heap(out, size, alignment);
+
+    if (status != 0) {
+        log_err(
+            "ApuAlloc: allocation failed: status=%#x "
+            "size=%#x alignment=%#x mode=%u "
+            "heap_base=%p heap_size=%#zx",
+            (unsigned)status,
+            size,
+            alignment,
+            mode,
+            (void *)heap_base,
+            heap_size
+        );
+    }
+
     pthread_mutex_unlock(&heap_lock);
 
-    if (status == 0)
-        log_dbg("ApuAlloc: %#x bytes aligned to %#x at %p", size, alignment, *out);
+    if (status == 0) {
+        log_dbg(
+            "ApuAlloc: allocated %#x bytes aligned to %#x "
+            "at %p mode=%u",
+            size,
+            alignment,
+            *out,
+            mode
+        );
+    }
 
     return status;
 }

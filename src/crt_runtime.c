@@ -86,6 +86,16 @@ static void PE_MS_ABI _initterm(pe_void_initializer_fn *first, pe_void_initializ
 
 static void *PE_MS_ABI runtime_memset(void *destination, int value, size_t size)
 {
+    if ((uintptr_t)destination < 0x1000000 && size != 0) {
+        log_err(
+            "INVALID MEMSET: caller=%p dest=%p value=0x%x size=0x%zx",
+            __builtin_return_address(0),
+            destination,
+            value,
+            size
+        );
+    }
+
     return memset(destination, value, size);
 }
 

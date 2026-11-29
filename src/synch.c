@@ -1873,16 +1873,93 @@ static int32_t PE_MS_ABI FreeLibrary(void *module)
     return module == &xgame_runtime_module_token || module == &synch_module_token;
 }
 
-/*
- * This synthetic module is enough for CRT initialization to continue. It does
- * not provide Xbox services: initialization is a no-op and API queries return
- * E_NOINTERFACE so unsupported XGameRuntime functionality remains unavailable.
- */
-static uint32_t PE_MS_ABI xgame_query_api_impl(const void *api_id, const void *version, void **api)
+static const uint8_t xsystem_api_id[16] = {
+    0x1a, 0xbd, 0x49, 0xe3,
+    0x20, 0xfc, 0x40, 0x4e,
+    0xb9, 0x9c, 0x41, 0x78,
+    0xcc, 0x6b, 0x40, 0x9f
+};
+
+static const uint8_t xsystem_interface_id[16] = {
+    0x2e, 0xcf, 0x61, 0x18,
+    0x8b, 0xe1, 0x34, 0x48,
+    0xa9, 0xf5, 0xb4, 0xa4,
+    0xe6, 0xef, 0xb4, 0xcf
+};
+
+static uint32_t PE_MS_ABI xsystem_addref(void *self)
 {
-    (void)api_id;
-    (void)version;
-    (void)api;
+    (void)self;
+    return 2;
+}
+
+static uint32_t PE_MS_ABI xsystem_release(void *self)
+{
+    (void)self;
+    return 1;
+}
+
+static int32_t PE_MS_ABI xsystem_get_sandbox_id(
+    void *self,
+    size_t capacity,
+    char *buffer,
+    size_t *used)
+{
+    (void)self;
+
+    if (used)
+        *used = 0;
+
+    if (!buffer)
+        return (int32_t)0x80070057u;
+
+    if (capacity < 16)
+        return (int32_t)0x8007007au;
+
+    memcpy(buffer, "RETAIL", sizeof("RETAIL"));
+
+    if (used)
+        *used = sizeof("RETAIL");
+
+    log_info("XSystemGetXboxLiveSandboxId: RETAIL");
+
+    return 0;
+}
+
+static void *xsystem_vtable[] = {
+    [0] = NULL,                     // QueryInterface
+    [1] = xsystem_addref,           // AddRef
+    [2] = xsystem_release,          // Release
+    [3] = NULL,                     // GetConsoleId
+    [4] = xsystem_get_sandbox_id,   // GetXboxLiveSandboxId
+};
+
+static struct {
+    void **vtable;
+} xsystem_object = {
+    .vtable = xsystem_vtable,
+};
+
+static uint32_t PE_MS_ABI xgame_query_api_impl(
+    const void *api_id,
+    const void *version,
+    void **api)
+{
+    if (!api)
+        return UINT32_C(0x80070057);
+
+    *api = NULL;
+
+    if (api_id && version &&
+        memcmp(api_id, xsystem_api_id, 16) == 0 &&
+        memcmp(version, xsystem_interface_id, 16) == 0) {
+
+        *api = &xsystem_object;
+
+        log_info("QueryApiImpl: XSystem interface acquired");
+
+        return 0;
+    }
 
     return UINT32_C(0x80004002);
 }
