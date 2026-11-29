@@ -2548,6 +2548,8 @@ static void PE_MS_ABI list_copy_resource(struct xbox_command_list *list,
     list_copy_buffer(list,dst,0,src,0,src->desc.width);
 }
 
+extern void guest_window_present_debug(void);
+
 static int32_t PE_MS_ABI queue_present_x(
     struct xbox_command_queue *queue,
     uint32_t plane_count,
@@ -2614,6 +2616,8 @@ static int32_t PE_MS_ABI queue_present_x(
         }
     }
 
+    guest_window_present_debug();
+
     return S_OK;
 }
 
@@ -2676,6 +2680,8 @@ static int32_t PE_MS_ABI resource_map(
 
     return S_OK;
 }
+
+#include <stdio.h>
 
 static void PE_MS_ABI resource_unmap(
     struct xbox_resource *resource,

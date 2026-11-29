@@ -464,29 +464,81 @@ static void host_show_window(void *userdata)
     else
         window->style |= WIN_WS_VISIBLE;
 
-        /* Temporary diagnostic framebuffer. */
-    if (request->command != 0 && getenv("PE_WINDOW_DEBUG")) {
-        SDL_Surface *surface = SDL_GetWindowSurface(window->native);
+    if (request->command != 0) {
+        SDL_SyncWindow(window->native);
 
-        if (surface != NULL) {
+        SDL_Surface *surface =
+            SDL_GetWindowSurface(window->native);
+
+        if (surface) {
+            log_info("Initial surface: %dx%d", surface->w, surface->h);
+
             SDL_FillSurfaceRect(
                 surface,
                 NULL,
-                SDL_MapSurfaceRGB(surface, 255, 0, 255)
+                SDL_MapSurfaceRGB(surface, 20, 20, 20)
             );
 
-            if (SDL_UpdateWindowSurface(window->native))
-                log_info("window: diagnostic framebuffer presented");
-            else
-                log_err("window: presentation failed: %s", SDL_GetError());
-        } else {
-            log_err("window: cannot get surface: %s", SDL_GetError());
+            SDL_UpdateWindowSurface(window->native);
+            SDL_UpdateWindowSurface(window->native);
+
         }
     }
 
     log_info("ShowWindow: hwnd=%p command=%d visible=%d",
              request->hwnd, request->command,
              (window->style & WIN_WS_VISIBLE) != 0);
+}
+
+static void host_present_debug(void *userdata)
+{
+    (void)userdata;
+
+    struct guest_window *window = windows;
+
+    while (window && !(window->style & WIN_WS_VISIBLE))
+        window = window->next;
+
+    if (!window)
+        return;
+
+    SDL_Surface *surface = SDL_GetWindowSurface(window->native);
+    if (!surface) {
+        log_err("Present: %s", SDL_GetError());
+        return;
+    }
+
+    static const uint8_t palette[][3] = {
+        {255,   0,   0},
+        {  0, 255,   0},
+        {  0,   0, 255},
+        {255, 255,   0},
+        {255,   0, 255},
+        {  0, 255, 255},
+        {255, 255, 255},
+        {255, 128,   0},
+    };
+
+    static uint32_t frame;
+
+    const uint8_t *c = palette[frame++ % (sizeof(palette) / sizeof(palette[0]))];
+    uint8_t r = c[0];
+    uint8_t g = c[1];
+    uint8_t b = c[2];
+
+    SDL_FillSurfaceRect(
+        surface,
+        NULL,
+        SDL_MapSurfaceRGB(surface, r, g, b)
+    );
+
+    if (!SDL_UpdateWindowSurface(window->native))
+        log_err("Present: %s", SDL_GetError());
+}
+
+void guest_window_present_debug(void)
+{
+    host_main_thread_invoke(host_present_debug, NULL, true);
 }
 
 static int32_t PE_MS_ABI ShowWindow(void *hwnd, int32_t command)
@@ -498,11 +550,6 @@ static int32_t PE_MS_ABI ShowWindow(void *hwnd, int32_t command)
 
     if (!host_main_thread_invoke(host_show_window, &request, true))
         return 0;
-
-    if (command != 0 && getenv("PE_WINDOW_DEBUG")) {
-        log_info("window: pausing guest execution for 3 seconds");
-        sleep(3);
-    }
 
     return request.previous_visibility;
 }
