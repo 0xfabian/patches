@@ -9,6 +9,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <wchar.h>
 #include <log.h>
 
 #include <iat_patch.h>
@@ -567,22 +568,286 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsscanf(
     return result;
 }
 
-static int32_t PE_MS_ABI runtime_stdio_common_vswprintf_s(uint64_t options, uint16_t *buffer, size_t buffer_count, const uint16_t *format, void *locale, const uint64_t *arguments)
+static int wide_parse_decimal(const uint16_t **cursor)
 {
-    (void)options;
-    (void)format;
-    (void)locale;
-    (void)arguments;
+    int value = 0;
+    while (**cursor >= '0' && **cursor <= '9') {
+        int digit = **cursor - '0';
+        if (value > (INT32_MAX - digit) / 10)
+            return -1;
+        value = value * 10 + digit;
+        ++*cursor;
+    }
+    return value;
+}
 
-    if (buffer != NULL && buffer_count != 0)
+static int32_t PE_MS_ABI runtime_stdio_common_vswprintf_s(
+    uint64_t options, uint16_t *buffer, size_t buffer_count,
+    const uint16_t *format, void *locale, const uint64_t *arguments)
+{
+    const uint16_t *p = format;
+    size_t used = 0, index = 0;
+    const char *reason = "invalid arguments";
+
+    if (!buffer || !buffer_count || !format)
+        goto fail;
+    if (locale) {
+        reason = "custom locale unsupported";
+        goto fail;
+    }
+
+    size_t limit = buffer_count - 1;
+    if (limit > INT32_MAX)
+        limit = INT32_MAX;
+
+    while (*p) {
+        reason = "output buffer too small";
+        if (*p != '%') {
+            if (used == limit)
+                goto fail;
+            buffer[used++] = *p++;
+            continue;
+        }
+        ++p;
+        if (*p == '%') {
+            if (used == limit)
+                goto fail;
+            buffer[used++] = *p++;
+            continue;
+        }
+
+        char spec[16] = "%";
+        size_t n = 1;
+        int left = 0, width = 0, precision = -1;
+        char length = 0;
+        reason = "invalid format or missing arguments";
+
+        while (*p && *p < 128 && strchr("-+ #0", (int)*p)) {
+            if (*p == '-')
+                left = 1;
+            if (!strchr(spec, (int)*p)) {
+                spec[n++] = (char)*p;
+                spec[n] = 0;
+            }
+            ++p;
+        }
+        if (*p == '*') {
+            if (!arguments)
+                goto fail;
+            width = (int32_t)arguments[index++];
+            ++p;
+            if (width == INT32_MIN)
+                goto fail;
+            if (width < 0) {
+                left = 1;
+                width = -width;
+            }
+        } else if ((width = wide_parse_decimal(&p)) < 0) {
+            goto fail;
+        }
+
+        if (*p == '.') {
+            ++p;
+            if (*p == '*') {
+                if (!arguments)
+                    goto fail;
+                precision = (int32_t)arguments[index++];
+                ++p;
+                if (precision < 0)
+                    precision = -1;
+            } else if ((precision = wide_parse_decimal(&p)) < 0) {
+                goto fail;
+            }
+        }
+
+        if (*p == 'h' && p[1] == 'h') {
+            length = 'H'; p += 2;
+        } else if (*p == 'l' && p[1] == 'l') {
+            length = 'q'; p += 2;
+        } else if (*p == 'I') {
+            ++p;
+            if (*p == '6' && p[1] == '4') {
+                length = 'q'; p += 2;
+            } else if (*p == '3' && p[1] == '2') {
+                p += 2;
+            } else {
+                length = 'q';
+            }
+        } else if (*p && *p < 128 && strchr("hlwzjtL", (int)*p)) {
+            length = (char)*p++;
+        }
+
+        if (!*p || *p > 127 || !arguments)
+            goto fail;
+        char conversion = (char)*p++;
+        uint64_t bits = arguments[index++];
+        size_t start = used;
+        size_t remaining = limit - used;
+        reason = "output buffer too small";
+        if ((size_t)width > remaining)
+            goto fail;
+
+        if (strchr("sScC", conversion)) {
+            reason = "unsupported string length modifier or NULL string";
+            if (length && length != 'h' && length != 'l' && length != 'w')
+                goto fail;
+            int wide = length == 'l' || length == 'w' ||
+                (length == 0 && ((options & 4) != 0) ==
+                 (conversion == 's' || conversion == 'c'));
+            int string = conversion == 's' || conversion == 'S';
+            size_t max = precision < 0 ? SIZE_MAX : (size_t)precision;
+            if (!string) {
+                uint16_t ch = wide ? (uint16_t)bits : (uint8_t)bits;
+                if (!wide && ch > 127) {
+                    reason = "non-ASCII narrow character unsupported";
+                    goto fail;
+                }
+                reason = "output buffer too small";
+                if (!remaining)
+                    goto fail;
+                buffer[used++] = ch;
+            } else if (!bits) {
+                goto fail;
+            } else if (wide) {
+                const uint16_t *s = (const uint16_t *)(uintptr_t)bits;
+                reason = "output buffer too small";
+                while (used - start < max && *s) {
+                    if (used == limit)
+                        goto fail;
+                    buffer[used++] = *s++;
+                }
+            } else {
+                const char *s = (const char *)(uintptr_t)bits;
+                mbstate_t state = {0};
+                while (used - start < max && *s) {
+                    wchar_t wc;
+                    size_t bytes = mbrtowc(&wc, s, MB_CUR_MAX, &state);
+                    if (bytes == (size_t)-1 || bytes == (size_t)-2 || !bytes ||
+                        (uint32_t)wc > 0x10ffff ||
+                        ((uint32_t)wc >= 0xd800 && (uint32_t)wc <= 0xdfff)) {
+                        reason = "invalid narrow string encoding";
+                        goto fail;
+                    }
+                    uint32_t cp = (uint32_t)wc;
+                    size_t units = cp > 0xffff ? 2 : 1;
+                    if (units > max - (used - start))
+                        break;
+                    reason = "output buffer too small";
+                    if (units > limit - used)
+                        goto fail;
+                    if (units == 2) {
+                        cp -= 0x10000;
+                        buffer[used++] = (uint16_t)(0xd800 + (cp >> 10));
+                        buffer[used++] = (uint16_t)(0xdc00 + (cp & 0x3ff));
+                    } else {
+                        buffer[used++] = (uint16_t)cp;
+                    }
+                    s += bytes;
+                }
+            }
+
+            size_t count = used - start;
+            size_t padding = (size_t)width > count ? (size_t)width - count : 0;
+            reason = "output buffer too small";
+            if (padding > limit - used)
+                goto fail;
+            if (!left)
+                memmove(buffer + start + padding, buffer + start,
+                        count * sizeof(*buffer));
+            size_t pos = left ? used : start;
+            for (size_t i = 0; i < padding; ++i)
+                buffer[pos + i] = ' ';
+            used += padding;
+            continue;
+        }
+
+        /* Numeric arguments are passed to libc using host-compatible types. */
+        if (left && !strchr(spec, '-'))
+            spec[n++] = '-';
+        spec[n++] = '*';
+        spec[n++] = '.';
+        spec[n++] = '*';
+        char *text = NULL;
+        int result;
+        reason = "unsupported numeric format";
+        if (strchr("diuoxX", conversion) || conversion == 'p') {
+            if (length == 'L' || length == 'w')
+                goto fail;
+            int is64 = length && strchr("qzjt", length) != NULL;
+            spec[n++] = 'l'; spec[n++] = 'l';
+            if (conversion == 'p') {
+                if (length)
+                    goto fail;
+                conversion = 'X';
+                precision = 16;
+                is64 = 1;
+            }
+            spec[n++] = conversion;
+            spec[n] = 0;
+            if (precision >= 0 && (size_t)precision > remaining) {
+                reason = "output buffer too small";
+                goto fail;
+            }
+            if (conversion == 'd' || conversion == 'i') {
+                int64_t value = is64 ? (int64_t)bits :
+                    length == 'H' ? (int8_t)bits :
+                    length == 'h' ? (int16_t)bits : (int32_t)bits;
+                result = asprintf(&text, spec, width, precision, (long long)value);
+            } else {
+                uint64_t value = is64 ? bits : length == 'H' ? (uint8_t)bits :
+                    length == 'h' ? (uint16_t)bits : (uint32_t)bits;
+                result = asprintf(&text, spec, width, precision, (unsigned long long)value);
+            }
+        } else if (strchr("fFeEgGaA", conversion)) {
+            if (length && length != 'l' && length != 'L')
+                goto fail;
+            if (precision >= 0 && (size_t)precision > remaining) {
+                reason = "numeric precision exceeds output capacity";
+                goto fail;
+            }
+            double value;
+            memcpy(&value, &bits, sizeof(value));
+            spec[n++] = conversion;
+            spec[n] = 0;
+            result = asprintf(&text, spec, width, precision, value);
+        } else {
+            goto fail; /* Includes %n, forbidden in secure printf. */
+        }
+        reason = "numeric formatting failed";
+        if (result < 0)
+            goto fail;
+        if ((size_t)result > remaining) {
+            free(text);
+            reason = "output buffer too small";
+            goto fail;
+        }
+        for (int i = 0; i < result; ++i) {
+            if ((unsigned char)text[i] > 127) {
+                free(text);
+                reason = "non-ASCII numeric output unsupported";
+                goto fail;
+            }
+            buffer[used++] = (uint8_t)text[i];
+        }
+        free(text);
+    }
+
+    buffer[used] = 0;
+    return (int32_t)used;
+
+fail:
+    if (buffer && buffer_count)
         buffer[0] = 0;
-
-    PATCH_RETURN_ERROR(-1);
+    log_err("vswprintf_s: caller=%p options=%#llx count=%zu offset=%zu: %s",
+            __builtin_return_address(0), (unsigned long long)options,
+            buffer_count, format && p ? (size_t)(p - format) : 0, reason);
+    return -1;
 }
 
 static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsprintf", runtime_stdio_common_vsprintf, IAT_PATCH_PARTIAL),
-    IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswprintf_s", runtime_stdio_common_vswprintf_s, IAT_PATCH_ERROR_STUB),
+    IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswprintf", runtime_stdio_common_vswprintf_s, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswprintf_s", runtime_stdio_common_vswprintf_s, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsscanf", runtime_stdio_common_vsscanf, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };

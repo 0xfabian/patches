@@ -1153,9 +1153,9 @@ static void *PE_MS_ABI CreateThread(void *security_attributes, uint64_t stack_si
     if ((uintptr_t)start == PE_BREAKPAD_WORKER_VA) {
         bool color = terminal_color_enabled(stderr);
 
-        log_dbg("skipping guest diagnostics worker at %s0x%016" PRIxPTR "%s",
-                terminal_address_color(color), (uintptr_t)start, terminal_color_reset(color));
-        PATCH_RETURN_ERROR(NULL);
+        log_dbg("skipping guest diagnostics worker at %s0x%016" PRIxPTR "%s caller=%p",
+                terminal_address_color(color), (uintptr_t)start, terminal_color_reset(color), __builtin_return_address(0));
+        return NULL;
     }
 
     pthread_mutex_lock(&threads_lock);
@@ -1353,8 +1353,13 @@ static int32_t PE_MS_ABI GetThreadGroupAffinity(void *handle, struct windows_gro
 
 static int32_t PE_MS_ABI SetThreadGroupAffinity(void *handle, const struct windows_group_affinity *affinity, struct windows_group_affinity *previous_affinity)
 {
-    if (thread_find(handle) == NULL || affinity == NULL || affinity->group != 0 || affinity->mask == 0)
+    if (thread_find(handle) == NULL || affinity == NULL || affinity->group != 0)
         PATCH_RETURN_ERROR(0);
+
+    if (affinity->mask == 0) {
+        log_dbg("SetThreadGroupAffinity: empty affinity mask");
+        return 0;
+    }
 
     if (previous_affinity != NULL && GetThreadGroupAffinity(handle, previous_affinity) == 0)
         PATCH_RETURN_ERROR(0);
@@ -2181,6 +2186,11 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-core-libraryloader-l1-2-0.dll", "GetModuleFileNameA", GetModuleFileNameA, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-libraryloader-l1-2-0.dll", "GetModuleFileNameW", GetModuleFileNameW, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "GetFileAttributesExW", GetFileAttributesExW, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "SetFilePointerEx", SetFilePointerEx, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-filesystem-l1-1-0.dll", "_wstat64", crt_wstat64, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "FindFirstFileW", FindFirstFileW, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "FindNextFileW", FindNextFileW, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "FindClose", FindClose, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };
 

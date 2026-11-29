@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 
 #include <iat_patch.h>
 #include <log.h>
@@ -602,6 +603,26 @@ static int32_t *PE_MS_ABI __p___argc(void)
     return &crt_argc;
 }
 
+static int PE_MS_ABI crt_set_errno(int value)
+{
+    errno = value;
+    return 0;
+}
+
+static int PE_MS_ABI crt_get_errno(int *value)
+{
+    if (!value)
+        return EINVAL;
+
+    *value = errno;
+    return 0;
+}
+
+static int *PE_MS_ABI crt_errno(void)
+{
+    return &errno;
+}
+
 static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm_e", _initterm_e, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm", _initterm, IAT_PATCH_FULL),
@@ -631,6 +652,9 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_initialize_narrow_environment", _initialize_narrow_environment, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "__p___argv", __p___argv, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "__p___argc", __p___argc, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_set_errno", crt_set_errno, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_get_errno", crt_get_errno, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_errno", crt_errno, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };
 

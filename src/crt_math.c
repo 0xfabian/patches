@@ -1,5 +1,6 @@
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <iat_patch.h>
 
@@ -195,6 +196,23 @@ static float PE_MS_ABI runtime_tanf(float value)
     return tanf(value);
 }
 
+static int16_t PE_MS_ABI crt_fdtest(const float *value)
+{
+    uint32_t bits;
+    memcpy(&bits, value, sizeof(bits));
+
+    uint32_t exponent = bits & 0x7f800000u;
+    uint32_t mantissa = bits & 0x007fffffu;
+
+    if (exponent == 0x7f800000u)
+        return mantissa ? 2 : 1;
+
+    if (exponent == 0)
+        return mantissa ? -2 : 0;
+
+    return -1;
+}
+
 static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-crt-math-l1-1-0.dll", "acos", runtime_acos, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-crt-math-l1-1-0.dll", "acosf", runtime_acosf, IAT_PATCH_FULL),
@@ -233,6 +251,7 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-crt-math-l1-1-0.dll", "sinhf", runtime_sinhf, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-crt-math-l1-1-0.dll", "tan", runtime_tan, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-crt-math-l1-1-0.dll", "tanf", runtime_tanf, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-math-l1-1-0.dll", "_fdtest", crt_fdtest, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT_END,
 };
 

@@ -52,12 +52,14 @@ static __attribute__((sysv_abi, noipa)) uint32_t host_get_last_error(void)
     return win32_last_error;
 }
 
-static void PE_MS_ABI SetLastError(uint32_t error_code)
+__attribute__((visibility("default")))
+void PE_MS_ABI SetLastError(uint32_t error_code)
 {
     host_set_last_error(error_code);
 }
 
-static uint32_t PE_MS_ABI GetLastError(void)
+__attribute__((visibility("default")))
+uint32_t PE_MS_ABI GetLastError(void)
 {
     return host_get_last_error();
 }
@@ -344,6 +346,7 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-core-file-l1-1-0.dll", "GetFileAttributesW", GetFileAttributesW, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-string-l1-1-0.dll", "MultiByteToWideChar", MultiByteToWideChar, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-errorhandling-l1-1-0.dll", "GetLastError", GetLastError, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-errorhandling-l1-1-0.dll", "SetLastError", SetLastError, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-sysinfo-l1-1-0.dll", "GetLogicalProcessorInformation", GetLogicalProcessorInformation, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-sysinfo-l1-1-0.dll", "GetSystemTimeAsFileTime", GetSystemTimeAsFileTime, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-core-sysinfo-l1-2-0.dll", "GetSystemTimePreciseAsFileTime", GetSystemTimePreciseAsFileTime, IAT_PATCH_FULL),

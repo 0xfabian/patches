@@ -2769,6 +2769,7 @@ struct xbox_resource {
     uint64_t gpu_address;
     void *owned_mapping;
     size_t owned_length;
+    uint64_t owned_size; /* usable bytes from gpu_address */
     void (PE_MS_ABI *release_display_memory)(void *, uint64_t);
     struct d3d12_resource_desc desc;
     uint32_t initial_state;
@@ -2921,8 +2922,8 @@ static int32_t PE_MS_ABI resource_map(
     if (range && range->end < range->begin)
         PATCH_RETURN_ERROR(E_INVALIDARG);
 
-    if (range && resource->owned_length &&
-        range->end > resource->owned_length)
+    if (range && resource->owned_size &&
+        range->end > resource->owned_size)
         PATCH_RETURN_ERROR(E_INVALIDARG);
 
     *out = (void *)(uintptr_t)resource->gpu_address;
@@ -3237,6 +3238,338 @@ static int32_t PE_MS_ABI device_create_descriptor_heap(
     return S_OK;
 }
 
+/* Discovery-only GFX10 buffer descriptors (V#), using the public AMD
+ * SQ_BUF_RSRC fields and LLVM GFX10 format numbers. The GPU address is
+ * currently a guest/host VA, NOT a Vulkan buffer device address. Do not
+ * submit these directly to a real GPU. Image T# encoding is separate. */
+static bool gfx10_buffer_views_enabled(void)
+{
+    const char *v = getenv("LOADER_GFX10_BUFFER_VIEWS");
+    return v && strcmp(v, "1") == 0;
+}
+
+static bool gfx10_buffer_format(uint32_t dxgi, uint32_t *bytes, uint32_t *code)
+{
+    switch (dxgi) {
+    case 2:  *bytes = 16; *code = 77; return true; /* RGBA32_FLOAT */
+    case 3:  *bytes = 16; *code = 75; return true;
+    case 4:  *bytes = 16; *code = 76; return true;
+    case 10: *bytes = 8;  *code = 71; return true; /* RGBA16_FLOAT */
+    case 12: *bytes = 8;  *code = 69; return true; /* RGBA16_UINT */
+    case 57: *bytes = 2;  *code = 11; return true; /* R16_UINT */
+    case 16: *bytes = 8;  *code = 64; return true;
+    case 17: *bytes = 8;  *code = 62; return true;
+    case 18: *bytes = 8;  *code = 63; return true;
+    case 36: *bytes = 4;  *code = 27; return true; /* RG16_UINT */
+    case 41: *bytes = 4;  *code = 22; return true;
+    case 42: *bytes = 4;  *code = 20; return true;
+    case 43: *bytes = 4;  *code = 21; return true;
+    default: return false;
+    }
+}
+
+static bool gfx10_build_buffer_view(const struct xbox_resource *resource,
+    uint32_t format, uint32_t mapping, uint64_t first, uint32_t count,
+    uint32_t structure_stride, uint32_t flags, uint32_t words[8])
+{
+    if (!resource || resource->desc.dimension != 1 || !resource->gpu_address ||
+        !count || !(mapping & 0x1000) || (mapping & ~0x1fffu))
+        return false;
+
+    uint32_t bytes, code, stride, records, oob;
+    if (flags == 1 && format == 39 && structure_stride == 0) {
+        /* Raw R32_TYPELESS: API elements are DWORDs; V# bounds are bytes. */
+        if (count > UINT32_MAX / 4u) return false;
+        bytes = 4; code = 22; stride = 0; records = count * 4u; oob = 3;
+    } else if (flags == 0 && format == 0 && structure_stride &&
+               structure_stride <= 0x3fff && !(structure_stride & 3u)) {
+        /* Structured views use unformatted buffer operations. */
+        bytes = structure_stride; code = 22; stride = bytes;
+        records = count; oob = 0;
+    } else if (flags == 0 && structure_stride == 0 &&
+               gfx10_buffer_format(format, &bytes, &code)) {
+        stride = bytes; records = count; oob = 0;
+    } else {
+        return false;
+    }
+
+    uint64_t width = resource->desc.width;
+    if (first > width / bytes) return false;
+    uint64_t offset = first * bytes;
+    uint64_t span = (uint64_t)count * bytes;
+    if (span > width - offset || offset > UINT64_MAX - resource->gpu_address)
+        return false;
+    uint64_t va = resource->gpu_address + offset;
+    if (va >= (UINT64_C(1) << 48) || span > (UINT64_C(1) << 48) - va)
+        return false;
+
+    uint32_t selectors = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t component = (mapping >> (3 * i)) & 7u;
+        if (component > 5) return false;
+        uint32_t selector = component < 4 ? component + 4 : component - 4;
+        selectors |= selector << (3 * i);
+    }
+
+    memset(words, 0, 8 * sizeof(*words));
+    words[0] = (uint32_t)va;
+    words[1] = (uint32_t)(va >> 32) | (stride << 16);
+    words[2] = records;
+    words[3] = selectors | (code << 12) | (1u << 24) | (oob << 28);
+    return true;
+}
+
+
+/* Experimental GFX10.3 T# descriptors for explicit, non-XOR
+ * color surfaces (including 256-byte microtiled mip chains). References: Mesa gfx10-rsrc.json (SQ_IMG_RSRC)
+ * and ac_descriptors.c (GFX10 texture descriptors and linear pitch).
+ * Guest VA is not a Vulkan device address. Never submit these to a GPU.
+ * Layout 0, depth/stencil, MSAA and macrotiled mip chains require additional
+ * surface metadata; do not guess their addressing or compression. */
+static bool gfx10_image_views_enabled(void)
+{
+    const char *v = getenv("LOADER_GFX10_IMAGE_VIEWS");
+    return v && strcmp(v, "1") == 0;
+}
+
+static bool gfx10_image_format(uint32_t dxgi, uint32_t *bytes,
+                              uint32_t *code, uint32_t *channels)
+{
+    switch (dxgi) {
+    case 2:  *bytes=16; *code=77; *channels=4; return true;
+    case 10: *bytes=8;  *code=71; *channels=4; return true;
+    case 16: *bytes=8;  *code=64; *channels=2; return true;
+    case 26: *bytes=4;  *code=43; *channels=3; return true;
+    case 28: *bytes=4;  *code=56; *channels=4; return true;
+    case 29: *bytes=4;  *code=130; *channels=4; return true;
+    case 34: *bytes=4;  *code=29; *channels=2; return true;
+    case 41: *bytes=4;  *code=22; *channels=1; return true;
+    case 42: *bytes=4;  *code=20; *channels=1; return true;
+    case 57: *bytes=2;  *code=11; *channels=1; return true;
+    case 61: case 65:
+        *bytes=1; *code=1; *channels=1; return true;
+    case 62: *bytes=1;  *code=5; *channels=1; return true;
+    default: return false;
+    }
+}
+
+/* GFX10 AddrLib ComputeSurfaceInfoMicroTiled: no packed mip tail;
+ * each level is padded to a 256-byte microtile, smallest level first.
+ * ShiftCeil dimensions are used for storage, not logical view dimensions.
+ * Restricted here to uncompressed 2D color surfaces. */
+static bool gfx10_micro_mip_size(uint64_t width, uint32_t height,
+    uint32_t bytes, uint32_t levels, uint64_t *out)
+{
+    static const uint8_t tw[] = {16,16,8,8,4};
+    static const uint8_t th[] = {16,8,8,4,4};
+    if (!width || width > 16384 || !height || height > 16384 ||
+        !bytes || bytes > 16 || (bytes & (bytes - 1)) || !levels)
+        return false;
+    uint32_t extent = width > height ? (uint32_t)width : height;
+    uint32_t max_levels = 1;
+    while (extent > 1) { extent >>= 1; ++max_levels; }
+    if (levels > max_levels) return false;
+    unsigned b = (unsigned)__builtin_ctz(bytes);
+    uint64_t total = 0, w = width, h = height;
+    for (uint32_t i = 0; i < levels; ++i) {
+        total += ((w + tw[b] - 1) / tw[b]) *
+                 ((h + th[b] - 1) / th[b]) * 256u;
+        w = (w + 1) / 2;
+        h = (h + 1) / 2;
+    }
+    *out = total;
+    return true;
+}
+
+/* AddrLib Gfx10Lib::Block4K_Log2_3d: thick non-XOR 4 KiB blocks.
+ * Single mip, uncompressed storage, bounded to D3D12 3D extents.
+ * This describes allocation geometry, not a CPU swizzle implementation. */
+static bool gfx10_volume_4k_size(uint64_t width, uint32_t height,
+    uint32_t depth, uint32_t bytes, uint64_t *out)
+{
+    static const uint8_t log2_block[5][3] = {
+        {4,4,4}, {3,4,4}, {3,4,3}, {3,3,3}, {2,3,3}
+    };
+    if (!width || width > 2048 || !height || height > 2048 ||
+        !depth || depth > 2048 || !bytes || bytes > 16 ||
+        (bytes & (bytes - 1)))
+        return false;
+    unsigned b = (unsigned)__builtin_ctz(bytes);
+    uint32_t x = 1u << log2_block[b][0];
+    uint32_t y = 1u << log2_block[b][1];
+    uint32_t z = 1u << log2_block[b][2];
+    *out = ((width + x - 1) / x) * ((height + y - 1) / y) *
+           ((depth + z - 1) / z) * UINT64_C(4096);
+    return true;
+}
+
+static uint32_t gfx10_view_dword(const void *data, unsigned index)
+{
+    uint32_t value;
+    memcpy(&value, (const uint8_t *)data + 4u * index, sizeof(value));
+    return value;
+}
+
+/* Return a reason on failure, NULL on success. The union is decoded by
+ * view dimension: in particular, unused UAV union words are not inputs. */
+static const char *gfx10_build_image_view(const struct xbox_resource *r,
+    uint32_t format, uint32_t dim, uint32_t mapping, const void *data,
+    bool uav, uint32_t words[8])
+{
+    if (!gfx10_image_views_enabled()) return "image encoder disabled";
+    if (!r || !data) return "missing image resource or view";
+    const struct d3d12_resource_desc *d = &r->desc;
+    if (d->layout == 0) return "opaque image layout";
+    if (d->flags & 2u) return "depth stencil image";
+    if (d->sample_count != 1 || dim == 6 || dim == 7)
+        return "multisample image";
+    bool volume = d->dimension == 4;
+    if (volume && (dim != 8 || d->layout != 0x105 || d->mip_levels != 1 ||
+                   (d->flags & 3u)))
+        return "volume image layout";
+    if (!d->mip_levels || d->mip_levels > 15 ||
+        (d->mip_levels != 1 && (d->layout != 0x102 || (d->flags & 3u))))
+        return "image mip chain layout";
+    if (!volume && (d->depth_or_array_size != 1 ||
+        !((dim == 2 && d->dimension == 2 && d->height == 1) ||
+          (dim == 4 && d->dimension == 3))))
+        return "image view dimension";
+
+    uint32_t mode;
+    if (d->layout == 0x100 || d->layout == 1) mode = 0;
+    else if (d->layout == 0x102 && dim == 4) mode = 2;
+    else if (d->layout == 0x105 && (dim == 4 || volume)) mode = 5;
+    else return "unsupported image swizzle";
+
+    uint32_t bytes, code, channels;
+    if (format != d->format ||
+        !gfx10_image_format(format, &bytes, &code, &channels))
+        return "unsupported image format";
+    if (uav && (!(d->flags & 4u) || format == 29))
+        return "unsupported image UAV format or flags";
+
+    uint32_t mip = gfx10_view_dword(data, 0);
+    if (mip >= d->mip_levels) return "image mip out of range";
+    uint32_t last_mip = mip;
+    uint32_t first_slice = 0, last_slice = 0;
+    if (volume) {
+        uint32_t depth = d->depth_or_array_size;
+        if (!depth || depth > 2048) return "volume depth unsupported";
+        last_slice = depth - 1;
+        if (uav) {
+            first_slice = gfx10_view_dword(data, 1);
+            uint32_t count = gfx10_view_dword(data, 2);
+            if (first_slice >= depth) return "volume first slice out of range";
+            if (count == UINT32_MAX) count = depth - first_slice;
+            if (!count || count > depth - first_slice)
+                return "volume slice count out of range";
+            last_slice = first_slice + count - 1;
+        }
+    }
+    if (uav) {
+        if (dim == 4 && gfx10_view_dword(data, 1))
+            return "image plane unsupported";
+    } else {
+        uint32_t levels = gfx10_view_dword(data, 1);
+        if (levels == UINT32_MAX) levels = d->mip_levels - mip;
+        if (!levels || levels > d->mip_levels - mip)
+            return "image mip range unsupported";
+        last_mip = mip + levels - 1;
+        if (dim == 4 && gfx10_view_dword(data, 2))
+            return "image plane unsupported";
+        uint32_t lod = gfx10_view_dword(data, dim == 4 ? 3 : 2);
+        if (lod & 0x7fffffffu)
+            return "image minimum LOD unsupported";
+    }
+    if (!(mapping & 0x1000u) || (mapping & ~0x1fffu))
+        return "invalid image component mapping";
+
+    uint32_t selectors = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t c = (mapping >> (3 * i)) & 7u, sel;
+        if (c > 5) return "invalid image component selector";
+        if (c >= 4) sel = c - 4; /* constant 0 / 1 */
+        else if (format == 65) sel = c == 3 ? 4 : 0; /* A8 stored in R */
+        else if (c < channels) sel = c + 4;
+        else sel = c == 3 ? 1 : 0;
+        selectors |= sel << (3 * i);
+    }
+
+    uint64_t va = r->gpu_address;
+    uint64_t alignment = mode == 5 ? 4096 : 256;
+    if (!va || (va & (alignment - 1)) || va >= (UINT64_C(1) << 48))
+        return "image address unsupported";
+    if (!d->width || d->width > 16384 || !d->height || d->height > 16384)
+        return "image extent unsupported";
+
+    uint32_t width = (uint32_t)d->width;
+    uint32_t height = d->height;
+    uint32_t pitch = 0;
+    uint64_t footprint;
+    if (volume) {
+        if (!gfx10_volume_4k_size(width, height, d->depth_or_array_size,
+                                  bytes, &footprint))
+            return "volume footprint unsupported";
+    } else if (!mode) {
+        pitch = ((width * bytes + 255u) & ~255u) / bytes;
+        /* Restrict to low pitch bits; no GFX10.3 PITCH_MSB needed. */
+        if (pitch > 8192) return "linear image pitch unsupported";
+        footprint = (uint64_t)pitch * bytes * height;
+    } else if (mode == 2) {
+        if (!gfx10_micro_mip_size(width, height, bytes, d->mip_levels, &footprint))
+            return "image mip footprint unsupported";
+    } else {
+        static const uint8_t tw[2][5] = {{16,16,8,8,4},{64,64,32,32,16}};
+        static const uint8_t th[2][5] = {{16,8,8,4,4},{64,32,32,16,16}};
+        unsigned m = mode == 5, b = (unsigned)__builtin_ctz(bytes);
+        footprint = (uint64_t)((width + tw[m][b]-1)/tw[m][b]) *
+                    ((height + th[m][b]-1)/th[m][b]) * alignment;
+    }
+    if (footprint > (UINT64_C(1) << 48) - va ||
+        (r->owned_size && footprint > r->owned_size))
+        return "image footprint out of bounds";
+
+    uint32_t w = width - 1, h = height - 1;
+    memset(words, 0, 8 * sizeof(*words));
+    words[0] = (uint32_t)(va >> 8);
+    words[1] = (uint32_t)(va >> 40) | (code << 20) | ((w & 3u) << 30);
+    words[2] = (w >> 2) | (h << 14) | (1u << 31);
+    /* Base VA and dimensions describe the entire surface, not the selected mip. */
+    words[3] = selectors | (mip << 12) | (last_mip << 16) |
+               (mode << 20) | ((volume ? 10u : dim == 2 ? 8u : 9u) << 28);
+    words[4] = volume ? (last_slice | (first_slice << 16)) :
+                         (mode ? 0 : pitch - 1);
+    /* GFX10 ARRAY_PITCH bit 0 selects UAV slice semantics for 3D. */
+    words[5] = (4u << 20) | ((d->mip_levels - 1u) << 4) |
+               (volume && uav ? 1u : 0u);
+    return NULL;
+}
+
+static void gfx10_store_image_view(const char *kind, uint64_t destination,
+    const uint32_t words[8])
+{
+    memcpy((void *)(uintptr_t)destination, words, 32);
+    log_dbg("GFX10 image %s: dst=%#llx words=%08x %08x %08x %08x "
+            "%08x %08x %08x %08x (experimental)",
+            kind, (unsigned long long)destination,
+            words[0], words[1], words[2], words[3],
+            words[4], words[5], words[6], words[7]);
+}
+
+static void gfx10_log_view(const char *kind, const struct xbox_resource *r,
+    uint32_t format, uint32_t dimension, uint64_t destination, const char *reason)
+{
+    log_err("Non-null %s encoding not implemented: reason=%s format=%u view_dim=%u "
+            "resource_dim=%u resource_format=%u width=%llu height=%u depth=%u "
+            "mips=%u layout=%#x resource_flags=%#x va=%#llx destination=%#llx",
+            kind, reason, format, dimension, r ? r->desc.dimension : 0,
+            r ? r->desc.format : 0, (unsigned long long)(r ? r->desc.width : 0),
+            r ? r->desc.height : 0, r ? r->desc.depth_or_array_size : 0,
+            r ? r->desc.mip_levels : 0, r ? r->desc.layout : 0,
+            r ? r->desc.flags : 0, (unsigned long long)(r ? r->gpu_address : 0),
+            (unsigned long long)destination);
+}
+
 struct d3d12_srv_desc {
     uint32_t format;
     uint32_t dimension;
@@ -3265,16 +3598,21 @@ static void PE_MS_ABI device_create_shader_resource_view(
     );
 
     if (desc != NULL) {
-        log_info(
-            "SRVDesc: format=%u dimension=%u "
-            "mapping=0x%x data=[0x%llx, 0x%llx, 0x%llx]",
-            desc->format,
-            desc->dimension,
-            desc->component_mapping,
-            (unsigned long long)desc->data[0],
-            (unsigned long long)desc->data[1],
-            (unsigned long long)desc->data[2]
-        );
+        if (desc->dimension == 1) {
+            log_info("SRVDesc: format=%u dimension=1 mapping=%#x first=%#llx count=%u stride=%u flags=%#x",
+                desc->format, desc->component_mapping, (unsigned long long)desc->data[0],
+                gfx10_view_dword(desc->data, 2), gfx10_view_dword(desc->data, 3),
+                gfx10_view_dword(desc->data, 4));
+        } else if (desc->dimension == 2 || desc->dimension == 4 || desc->dimension == 8) {
+            log_info("SRVDesc: format=%u dimension=%u mapping=%#x first_mip=%u mip_count=%u plane=%u min_lod_bits=%#x",
+                desc->format, desc->dimension, desc->component_mapping,
+                gfx10_view_dword(desc->data, 0), gfx10_view_dword(desc->data, 1),
+                desc->dimension == 4 ? gfx10_view_dword(desc->data, 2) : 0,
+                gfx10_view_dword(desc->data, desc->dimension == 4 ? 3 : 2));
+        } else {
+            log_info("SRVDesc: format=%u dimension=%u mapping=%#x",
+                desc->format, desc->dimension, desc->component_mapping);
+        }
     }
 
     if (!destination)
@@ -3286,7 +3624,30 @@ static void PE_MS_ABI device_create_shader_resource_view(
         return;
     }
 
-    log_err("Non-null SRV encoding not implemented");
+    uint32_t words[8];
+    if (gfx10_buffer_views_enabled() && resource && desc && desc->dimension == 1 &&
+        gfx10_build_buffer_view(resource, desc->format, desc->component_mapping,
+            desc->data[0], (uint32_t)desc->data[1], (uint32_t)(desc->data[1] >> 32),
+            gfx10_view_dword(desc->data, 4), words)) {
+        memcpy((void *)(uintptr_t)destination, words, sizeof(words));
+        log_dbg("GFX10 buffer SRV: dst=%#llx words=%08x %08x %08x %08x (experimental)",
+                (unsigned long long)destination, words[0], words[1], words[2], words[3]);
+        return;
+    }
+    if (resource && desc && desc->dimension != 1) {
+        const char *reason = gfx10_build_image_view(resource, desc->format,
+            desc->dimension, desc->component_mapping, desc->data, false, words);
+        if (!reason)
+            gfx10_store_image_view("SRV", destination, words);
+        else
+            gfx10_log_view("SRV", resource, desc->format, desc->dimension,
+                           destination, reason);
+        return;
+    }
+    gfx10_log_view("SRV", resource, desc ? desc->format : 0,
+                   desc ? desc->dimension : 0, destination,
+                   !desc ? "default view unimplemented" : desc->dimension != 1 ? "image view" :
+                   !gfx10_buffer_views_enabled() ? "buffer encoder disabled" : "unsupported buffer profile");
 }
 
 /*
@@ -3305,11 +3666,22 @@ struct software_rtv {
 
 _Static_assert(sizeof(struct software_rtv) == 32, "RTV must fit the type-2 descriptor increment");
 
-static void PE_MS_ABI device_create_render_target_view(struct xbox_device *device, struct xbox_resource *resource, const uint32_t *desc, uintptr_t destination)
+static void PE_MS_ABI device_create_render_target_view(
+    struct xbox_device *device,
+    struct xbox_resource *resource,
+    const uint32_t *desc,
+    uintptr_t destination)
 {
     (void)device;
-    if (destination == 0 || desc == NULL || resource == NULL || desc[1] != 4) {
-        log_err("CreateRenderTargetView: unsupported view, destination=%p", (void *)destination);
+
+    if (!destination || !desc || !resource) {
+        log_err(
+            "CreateRenderTargetView: invalid arguments "
+            "resource=%p desc=%p destination=%p",
+            (void *)resource,
+            (const void *)desc,
+            (void *)destination
+        );
         return;
     }
 
@@ -3317,12 +3689,41 @@ static void PE_MS_ABI device_create_render_target_view(struct xbox_device *devic
         .resource_address = resource->gpu_address,
         .format = desc[0],
         .dimension = desc[1],
-        .mip = desc[2],
-        .plane = desc[3],
     };
 
+    switch (view.dimension) {
+    case 4: /* Texture2D */
+        view.mip = desc[2];
+        view.plane = desc[3];
+        break;
+
+    case 6: /* Texture2DMS */
+        view.mip = 0;
+        view.plane = 0;
+        break;
+
+    default:
+        log_err(
+            "CreateRenderTargetView: unsupported dimension=%u "
+            "format=%u destination=%p",
+            view.dimension,
+            view.format,
+            (void *)destination
+        );
+        return;
+    }
+
     memcpy((void *)destination, &view, sizeof(view));
-    log_dbg("CreateRenderTargetView: format=%u mip=%u plane=%u destination=%p (software)", view.format, view.mip, view.plane, (void *)destination);
+
+    log_dbg(
+        "CreateRenderTargetView: format=%u dimension=%u "
+        "mip=%u plane=%u destination=%p (software)",
+        view.format,
+        view.dimension,
+        view.mip,
+        view.plane,
+        (void *)destination
+    );
 }
 
 struct d3d12_dsv_desc {
@@ -3441,11 +3842,22 @@ static void PE_MS_ABI device_create_unordered_access_view(
     );
 
     if (desc != NULL) {
-        log_info(
-            "UAVDesc: format=%u dimension=%u",
-            desc->format,
-            desc->dimension
-        );
+        if (desc->dimension == 1) {
+            log_info("UAVDesc: format=%u dimension=1 first=%#llx count=%u stride=%u counter_offset=%#llx flags=%#x",
+                desc->format, (unsigned long long)desc->data[0],
+                gfx10_view_dword(desc->data, 2), gfx10_view_dword(desc->data, 3),
+                (unsigned long long)desc->data[2], gfx10_view_dword(desc->data, 6));
+        } else if (desc->dimension == 2 || desc->dimension == 4) {
+            log_info("UAVDesc: format=%u dimension=%u mip=%u plane=%u",
+                desc->format, desc->dimension, gfx10_view_dword(desc->data, 0),
+                desc->dimension == 4 ? gfx10_view_dword(desc->data, 1) : 0);
+        } else if (desc->dimension == 8) {
+            log_info("UAVDesc: format=%u dimension=8 mip=%u first_w_slice=%u w_size=%u",
+                desc->format, gfx10_view_dword(desc->data, 0),
+                gfx10_view_dword(desc->data, 1), gfx10_view_dword(desc->data, 2));
+        } else {
+            log_info("UAVDesc: format=%u dimension=%u", desc->format, desc->dimension);
+        }
     }
 
     if (!destination)
@@ -3459,7 +3871,32 @@ static void PE_MS_ABI device_create_unordered_access_view(
         return;
     }
 
-    log_err("Non-null UAV encoding not implemented");
+    uint32_t words[8];
+    if (gfx10_buffer_views_enabled() && resource && desc && desc->dimension == 1 &&
+        !counter_resource && desc->data[2] == 0 &&
+        gfx10_build_buffer_view(resource, desc->format, 0x1688,
+            desc->data[0], (uint32_t)desc->data[1], (uint32_t)(desc->data[1] >> 32),
+            gfx10_view_dword(desc->data, 6), words)) {
+        memcpy((void *)(uintptr_t)destination, words, sizeof(words));
+        log_dbg("GFX10 buffer UAV: dst=%#llx words=%08x %08x %08x %08x (experimental)",
+                (unsigned long long)destination, words[0], words[1], words[2], words[3]);
+        return;
+    }
+    if (resource && desc && desc->dimension != 1 && !counter_resource) {
+        const char *reason = gfx10_build_image_view(resource, desc->format,
+            desc->dimension, 0x1688u, desc->data, true, words);
+        if (!reason)
+            gfx10_store_image_view("UAV", destination, words);
+        else
+            gfx10_log_view("UAV", resource, desc->format, desc->dimension,
+                           destination, reason);
+        return;
+    }
+    gfx10_log_view("UAV", resource, desc ? desc->format : 0,
+                   desc ? desc->dimension : 0, destination,
+                   counter_resource ? "counter resource" : !desc ? "default view unimplemented" :
+                   desc->dimension != 1 ? "image view" : !gfx10_buffer_views_enabled() ?
+                   "buffer encoder disabled" : "unsupported buffer profile");
 }
 
 static void PE_MS_ABI device_create_raw_srv_x(
@@ -3511,6 +3948,9 @@ struct d3d12_resource_allocation_info {
     uint64_t size;
     uint64_t alignment;
 };
+
+_Static_assert(sizeof(struct d3d12_resource_allocation_info) == 16,
+               "Invalid allocation info ABI");
 
 struct d3d12_format_block {
     uint32_t width;
@@ -3588,6 +4028,77 @@ static bool align_up_u64(uint64_t value, uint64_t alignment,
     return true;
 }
 
+/* Xbox-specific DXGI formats. These are guest formats, not host Vulkan
+ * formats; do not substitute the desktop resource format here. */
+static bool resource_xbox_depth_format(uint32_t format)
+{
+    return format >= 118 && format <= 120;
+}
+
+/* Discovery allocation model for the D16S8 family. The two texel planes
+ * have different element sizes. Use a conservative 64 KiB tile per mip
+ * region and per array slice, with no mip-tail packing. HTILE is estimated
+ * separately. This is NOT a verified Scarlett swizzle/metadata layout.
+ * Keep it separate from the linear copy-footprint format table. */
+static bool resource_xbox_depth_size(const struct d3d12_resource_desc *desc,
+                                     uint64_t *size)
+{
+    if (desc->dimension != 3 || !desc->width || !desc->height ||
+        !desc->depth_or_array_size || !desc->sample_count ||
+        desc->width > 16384 || desc->height > 16384)
+        return false;
+
+    uint64_t w = desc->width, h = desc->height;
+    uint32_t full_mips = 1;
+    for (uint64_t n = w > h ? w : h; n > 1; n >>= 1)
+        ++full_mips;
+    uint32_t mips = desc->mip_levels ? desc->mip_levels : full_mips;
+    if (mips > full_mips)
+        return false;
+
+    const bool depth_target = (desc->flags & 2u) != 0 && mips == 1;
+    const bool depth_plane = desc->format != 120 || depth_target;
+    const bool stencil_plane = desc->format != 119 ||
+        (depth_target && !(desc->flags & 1u));
+    uint64_t total = 0;
+
+    if (depth_target) {
+        uint64_t metadata_w, metadata_h;
+        if (!align_up_u64(w, 1024, &metadata_w) ||
+            !align_up_u64(h, 1024, &metadata_h) ||
+            !multiply_u64(&metadata_w, metadata_h))
+            return false;
+        uint64_t metadata = metadata_w / 16;
+        if (!multiply_u64(&metadata, desc->depth_or_array_size) ||
+            !multiply_u64(&metadata, desc->sample_count) ||
+            !align_up_u64(metadata, 0x10000, &total))
+            return false;
+    }
+
+    for (uint32_t mip = 0; mip < mips; ++mip) {
+        /* 64 KiB 2D tiles: 256x128 (16-bit) or 256x256 (8-bit).
+         * Scaling by the sample count is an estimate for MSAA. */
+        for (unsigned plane = 0; plane < 2; ++plane) {
+            if ((plane == 0 && !depth_plane) ||
+                (plane == 1 && !stencil_plane))
+                continue;
+            uint64_t tile_height = plane == 0 ? 128 : 256;
+            uint64_t bytes = 1 + (w - 1) / 256;
+            if (!multiply_u64(&bytes, 1 + (h - 1) / tile_height) ||
+                !multiply_u64(&bytes, 0x10000) ||
+                !multiply_u64(&bytes, desc->depth_or_array_size) ||
+                !multiply_u64(&bytes, desc->sample_count) ||
+                !add_u64(&total, bytes))
+                return false;
+        }
+        if (w > 1) w >>= 1;
+        if (h > 1) h >>= 1;
+    }
+
+    *size = total;
+    return total != 0;
+}
+
 static bool resource_allocation_alignment(
     const struct d3d12_resource_desc *desc,
     uint64_t *alignment)
@@ -3602,7 +4113,56 @@ static bool resource_allocation_alignment(
         return false;
 
     *alignment = desc->alignment;
+    /* The special depth-plane estimator uses 64 KiB tiles. A 4 KiB
+     * request must not advertise an alignment smaller than this model. */
+    if (desc->dimension == 3 && resource_xbox_depth_format(desc->format) &&
+        *alignment < 0x10000)
+        *alignment = 0x10000;
     return true;
+}
+
+/* Keep the software allocation footprint at least as large as the XG
+ * copy layout for explicit linear / supported non-XOR surfaces. This is
+ * the same block geometry and padding as xg_xs.c, not a copyable footprint. */
+static bool resource_xg_copy_size(const struct d3d12_resource_desc *desc,
+                                 const struct d3d12_format_block *block,
+                                 uint64_t *size)
+{
+    uint64_t w = 1 + (desc->width - 1) / block->width;
+    uint64_t h = 1 + ((uint64_t)desc->height - 1) / block->height;
+    uint64_t total = 0;
+    if (desc->layout == 0x100 || desc->layout == 1) {
+        for (uint32_t mip = 0; mip < desc->mip_levels; ++mip) {
+            uint64_t pitch = w;
+            if (!multiply_u64(&pitch, block->bytes) ||
+                !align_up_u64(pitch, 256, &pitch) ||
+                !multiply_u64(&pitch, h) || !add_u64(&total, pitch))
+                return false;
+            w = w / 2 + w % 2;
+            h = h / 2 + h % 2;
+        }
+    } else if (desc->layout == 0x102 && desc->mip_levels > 1) {
+        if (block->width != 1 || block->height != 1 ||
+            !gfx10_micro_mip_size(desc->width, desc->height, block->bytes,
+                                  desc->mip_levels, &total))
+            return false;
+    } else {
+        /* GFX10.3 SW_4KB_S / SW_256B_D, in storage elements (BC blocks). */
+        static const uint8_t tile_w[2][5] = {{64,64,32,32,16},{16,16,8,8,4}};
+        static const uint8_t tile_h[2][5] = {{64,32,32,16,16},{16,8,8,4,4}};
+        if (!block->bytes || block->bytes > 16 || (block->bytes & (block->bytes - 1)))
+            return false;
+        unsigned mode = desc->layout == 0x102;
+        unsigned b = (unsigned)__builtin_ctz(block->bytes);
+        total = 1 + (w - 1) / tile_w[mode][b];
+        if (!multiply_u64(&total, 1 + (h - 1) / tile_h[mode][b]) ||
+            !multiply_u64(&total, mode ? 256u : 4096u))
+            return false;
+    }
+    if (!multiply_u64(&total, desc->depth_or_array_size))
+        return false;
+    *size = total;
+    return total != 0;
 }
 
 static bool resource_estimated_size(const struct d3d12_resource_desc *desc,
@@ -3618,9 +4178,16 @@ static bool resource_estimated_size(const struct d3d12_resource_desc *desc,
         desc->sample_count == 0)
         return false;
 
+    if (resource_xbox_depth_format(desc->format))
+        return resource_xbox_depth_size(desc, size);
+
     struct d3d12_format_block block;
 
-    if (!format_block_info(desc->format, &block))
+    /* Xbox R10G10B10_7E3_A2_FLOAT and R10G10B10_6E4_A2_FLOAT
+     * occupy four bytes per guest texel, regardless of host remapping. */
+    if (desc->format == 116 || desc->format == 117)
+        block = (struct d3d12_format_block){1, 1, 4};
+    else if (!format_block_info(desc->format, &block))
         return false;
 
     uint64_t width = desc->width;
@@ -3671,15 +4238,62 @@ static bool resource_estimated_size(const struct d3d12_resource_desc *desc,
             depth >>= 1;
     }
 
+    /* XG accepts a subset of these profiles. Never shrink the existing
+     * estimate and do not alter depth/stencil or MSAA sizing here. */
+    bool linear = desc->layout == 0x100 || desc->layout == 1;
+    bool small_tile = desc->layout == 0x105 || desc->layout == 0x102;
+    if (desc->sample_count == 1 && !(desc->flags & 3u) &&
+        desc->mip_levels && desc->mip_levels <= 15 &&
+        ((linear && (desc->dimension == 3 ||
+                     (desc->dimension == 2 && desc->height == 1) ||
+                     (desc->dimension == 4 && desc->depth_or_array_size == 1 && desc->mip_levels == 1))) ||
+         (small_tile && desc->dimension == 3 &&
+          (desc->mip_levels == 1 || (desc->layout == 0x102 &&
+           block.width == 1 && block.height == 1)) &&
+          block.bytes <= 16 && !(block.bytes & (block.bytes - 1))))) {
+        uint64_t footprint;
+        if (!resource_xg_copy_size(desc, &block, &footprint))
+            return false;
+        if (footprint > total)
+            total = footprint;
+    }
+    /* Thick 3D tiles must pad depth as well as width and height.
+     * Keep the previous estimate for unsupported profiles. This is the
+     * same footprint used by the explicit 3D image descriptor encoder. */
+    if (desc->dimension == 4 && desc->layout == 0x105 &&
+        desc->sample_count == 1 && desc->mip_levels == 1 &&
+        !(desc->flags & 2u) && block.width == 1 && block.height == 1 &&
+        block.bytes <= 16 && !(block.bytes & (block.bytes - 1))) {
+        uint64_t footprint;
+        if (!gfx10_volume_4k_size(desc->width, desc->height,
+                                 desc->depth_or_array_size, block.bytes,
+                                 &footprint))
+            return false;
+        if (footprint > total) total = footprint;
+    }
     *size = total;
     return total != 0;
 }
 
-/*
- * This supplies deterministic allocation estimates for the discovery
- * runtime. Real GetResourceAllocationInfo results depend on the Xbox GPU's
- * tiling and compression rules, so this does not claim hardware accuracy.
- */
+/* Keep UINT64_MAX for truly unsupported/invalid descriptors, but log
+ * enough information to diagnose the reason without another debugger run. */
+static void allocation_log_failure(void *caller, uint32_t index,
+                                   const struct d3d12_resource_desc *desc,
+                                   const char *reason)
+{
+    PATCH_LOG(err, "GetResourceAllocationInfo: caller=%p index=%u reason=%s "
+              "dimension=%u width=%llu height=%u array/depth=%u mips=%u "
+              "format=%u samples=%u quality=%u alignment=%#llx "
+              "layout=%#x flags=%#x reserved=%#x",
+              caller, index, reason, desc->dimension,
+              (unsigned long long)desc->width, desc->height,
+              (unsigned)desc->depth_or_array_size, (unsigned)desc->mip_levels,
+              desc->format, desc->sample_count, desc->sample_quality,
+              (unsigned long long)desc->alignment, desc->layout,
+              desc->flags, desc->reserved);
+}
+
+/* Discovery-only estimates; this does not implement real GPU addressing. */
 static struct d3d12_resource_allocation_info *PE_MS_ABI
 device_get_resource_allocation_info(
     struct d3d12_resource_allocation_info *out,
@@ -3689,50 +4303,80 @@ device_get_resource_allocation_info(
     const struct d3d12_resource_desc *descs)
 {
     (void)device;
-    (void)visible_mask;
+    void *caller = __builtin_return_address(0);
 
-    if (out == NULL)
+    if (out == NULL) {
+        PATCH_LOG(err, "GetResourceAllocationInfo: caller=%p NULL output", caller);
         return NULL;
+    }
 
     out->size = UINT64_MAX;
     out->alignment = 0;
 
-    if (count == 0 || descs == NULL)
+    if (count == 0 || descs == NULL) {
+        PATCH_LOG(err, "GetResourceAllocationInfo: caller=%p count=%u descs=%p mask=%#x",
+                  caller, count, (const void *)descs, visible_mask);
         return out;
+    }
 
     uint64_t total_size = 0;
     uint64_t max_alignment = 0;
 
     for (uint32_t index = 0; index < count; ++index) {
-        uint64_t allocation_size;
-        uint64_t alignment;
-        uint64_t aligned_total;
+        const struct d3d12_resource_desc *desc = &descs[index];
+        uint64_t allocation_size, alignment, aligned_total;
+        const char *failure = NULL;
 
-        if (!resource_allocation_alignment(&descs[index], &alignment) ||
-            !resource_estimated_size(&descs[index], &allocation_size) ||
-            !align_up_u64(total_size, alignment, &aligned_total) ||
-            !align_up_u64(allocation_size, alignment, &allocation_size) ||
-            !add_u64(&aligned_total, allocation_size))
+        if (!resource_allocation_alignment(desc, &alignment))
+            failure = "unsupported alignment";
+        else if (!resource_estimated_size(desc, &allocation_size))
+            failure = "unsupported format/geometry or size overflow";
+        else if (!align_up_u64(total_size, alignment, &aligned_total) ||
+                 !align_up_u64(allocation_size, alignment, &allocation_size) ||
+                 !add_u64(&aligned_total, allocation_size))
+            failure = "allocation alignment/size overflow";
+
+        if (failure) {
+            allocation_log_failure(caller, index, desc, failure);
             return out;
+        }
+
+        if (desc->dimension != 1 && (desc->layout == 0x100 || desc->layout == 0x105 ||
+                                     desc->layout == 0x102 || desc->layout == 1))
+            log_dbg("XG allocation: caller=%p dimension=%u format=%u layout=%#x "
+                    "width=%llu height=%u array/depth=%u mips=%u flags=%#x size=%#llx alignment=%#llx",
+                    caller, desc->dimension, desc->format, desc->layout,
+                    (unsigned long long)desc->width, desc->height,
+                    (unsigned)desc->depth_or_array_size, (unsigned)desc->mip_levels, desc->flags,
+                    (unsigned long long)allocation_size, (unsigned long long)alignment);
+
+        if (desc->dimension != 1 && desc->format >= 116 && desc->format <= 120)
+            log_dbg("GetResourceAllocationInfo: caller=%p Xbox format=%u "
+                    "width=%llu height=%u array=%u mips=%u samples=%u "
+                    "layout=%#x flags=%#x size=%#llx alignment=%#llx estimated",
+                    caller, desc->format, (unsigned long long)desc->width,
+                    desc->height, (unsigned)desc->depth_or_array_size,
+                    (unsigned)desc->mip_levels, desc->sample_count,
+                    desc->layout, desc->flags, (unsigned long long)allocation_size,
+                    (unsigned long long)alignment);
 
         total_size = aligned_total;
-
         if (alignment > max_alignment)
             max_alignment = alignment;
     }
 
-    if (!align_up_u64(total_size, max_alignment, &out->size))
+    uint64_t final_size;
+    if (!align_up_u64(total_size, max_alignment, &final_size)) {
+        PATCH_LOG(err, "GetResourceAllocationInfo: caller=%p final size overflow count=%u", caller, count);
         return out;
-
+    }
+    out->size = final_size;
     out->alignment = max_alignment;
 
-    log_dbg(
-        "D3D12Device::GetResourceAllocationInfo: "
-        "count=%u size=0x%llx alignment=0x%llx estimated",
-        count,
-        (unsigned long long)out->size,
-        (unsigned long long)out->alignment
-    );
+    log_dbg("D3D12Device::GetResourceAllocationInfo: caller=%p "
+            "count=%u size=0x%llx alignment=0x%llx estimated",
+            caller, count, (unsigned long long)out->size,
+            (unsigned long long)out->alignment);
 
     return out;
 }
@@ -3768,11 +4412,8 @@ device_get_resource_allocation_info_2(
         out->size = UINT64_MAX;
         out->alignment = 0;
 
-        log_warn(
-            "GetResourceAllocationInfo2: "
-            "unsupported count=%u",
-            count
-        );
+        PATCH_LOG(warn, "GetResourceAllocationInfo2: caller=%p unsupported count=%u descs=%p",
+                  __builtin_return_address(0), count, (const void *)descs);
 
         return out;
     }
@@ -3858,6 +4499,7 @@ static int32_t create_committed_storage(struct xbox_device *device, const struct
 
     resource->owned_mapping = mapping;
     resource->owned_length = length;
+    resource->owned_size = info.size;
     resource->release_display_memory = hooks != NULL ? hooks->release : NULL;
     resource->base.destroy = committed_resource_destroy;
     log_info("D3D12 committed resource %p, format %u, %llu estimated bytes, backing %p (%s)", *out, desc->format, (unsigned long long)info.size, (void *)address, hooks != NULL ? "title hook" : "host mapping");
@@ -3904,12 +4546,41 @@ static int32_t PE_MS_ABI device_create_committed_resource_x(struct xbox_device *
     if (!iid_equal(iid, resource_iid))
         PATCH_RETURN_WARN(E_NOINTERFACE);
 
-    if (heap->type != 1 || heap_flags != 8 || ext1 != 0 || ext2 != 0 || ext3 != 0) {
-        log_err("Device slot 127: unsupported heap type %u flags %#x or extension arguments", heap->type, heap_flags);
+    /* Existing display path: preserve the title allocation hooks. */
+    bool display = heap->type == 1 && heap_flags == 8;
+    /* CPU-visible host storage for observed staging buffers and textures.
+     * The Xbox state 0xffffffff is preserved, not interpreted as a PC state. */
+    bool staging_buffer = desc->dimension == 1 && desc->layout == 1 &&
+        desc->format == 0 && desc->height == 1 && desc->flags == 0;
+    bool staging_texture = desc->dimension == 3 && desc->layout == 0x100 &&
+        !(desc->flags & 7u);
+    bool staging = (heap->type == 2 || heap->type == 3) && heap_flags == 0 &&
+        (staging_buffer || staging_texture) &&
+        desc->width != 0 && desc->height != 0 &&
+        desc->depth_or_array_size == 1 && desc->mip_levels == 1 &&
+        desc->sample_count == 1 && desc->sample_quality == 0 &&
+        !(desc->flags & 7u) && clear_value == NULL;
+
+    if ((!display && !staging) || ext1 != 0 || ext2 != 0 || ext3 != 0) {
+        PATCH_LOG(err, "Device slot 127: caller=%p heap=%u heap_flags=%#x "
+                  "dimension=%u width=%llu height=%u format=%u layout=%#x "
+                  "resource_flags=%#x state=%#x clear=%p ext=[%#llx,%#x,%#llx] "
+                  "unsupported profile",
+                  __builtin_return_address(0), heap->type, heap_flags,
+                  desc->dimension, (unsigned long long)desc->width, desc->height,
+                  desc->format, desc->layout, desc->flags, state, clear_value,
+                  (unsigned long long)ext1, ext2, (unsigned long long)ext3);
         return E_NOTIMPL;
     }
 
-    return create_committed_storage(device, desc, state, iid, out, true);
+    if (staging)
+        log_info("D3D12 slot 127: CPU-visible %s %s format=%u width=%llu "
+                 "height=%u state=%#x (software backing only)",
+                 heap->type == 2 ? "UPLOAD" : "READBACK",
+                 staging_buffer ? "buffer" : "texture", desc->format,
+                 (unsigned long long)desc->width, desc->height, state);
+
+    return create_committed_storage(device, desc, state, iid, out, display);
 }
 
 static void PE_MS_ABI device_create_sampler_x(
