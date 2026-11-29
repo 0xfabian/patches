@@ -220,10 +220,164 @@ static int32_t PE_MS_ABI texture_computer_get_resource_layout(
     return 0;
 }
 
+struct xg_packed_mip_info {
+    uint8_t num_standard_mips;
+    uint8_t num_packed_mips;
+    uint16_t padding;
+    uint32_t num_tiles_for_packed_mips;
+    uint32_t start_tile_index;
+};
+
+struct xg_tile_shape {
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+};
+
+struct xg_subresource_tiling {
+    uint32_t width_in_tiles;
+    uint16_t height_in_tiles;
+    uint16_t depth_in_tiles;
+    uint32_t start_tile_index;
+};
+
+_Static_assert(sizeof(struct xg_packed_mip_info) == 12,
+               "Invalid packed mip info layout");
+
+_Static_assert(sizeof(struct xg_tile_shape) == 12,
+               "Invalid tile shape layout");
+
+_Static_assert(sizeof(struct xg_subresource_tiling) == 12,
+               "Invalid subresource tiling layout");
+
+static int32_t PE_MS_ABI texture_computer_get_resource_tiling(
+    struct xg_texture_computer *self,
+    uint32_t *num_tiles,
+    struct xg_packed_mip_info *packed_mips,
+    struct xg_tile_shape *tile_shape,
+    uint32_t *num_subresource_tilings,
+    uint32_t first_subresource,
+    struct xg_subresource_tiling *tilings)
+{
+    if (!self)
+        return E_POINTER;
+
+    const struct xg_resource_desc *desc = &self->desc;
+
+    uint32_t capacity = num_subresource_tilings
+        ? *num_subresource_tilings : 0;
+
+    log_info(
+        "XGTextureComputer::GetResourceTiling: "
+        "caller=%p object=%p width=%llu height=%u "
+        "format=%u mips=%u array=%u layout=%#x "
+        "flags=%#x first=%u capacity=%u",
+        __builtin_return_address(0),
+        (void *)self,
+        (unsigned long long)desc->width,
+        desc->height,
+        desc->format,
+        (unsigned)desc->mip_levels,
+        (unsigned)desc->depth_or_array_size,
+        desc->layout,
+        desc->flags,
+        first_subresource,
+        capacity
+    );
+
+    /*
+     * Initially support standard, single-mip BC1 textures
+     * with the observed 64KB_D swizzle mode.
+     *
+     * Packed mip tails require a complete GFX10 layout model.
+     */
+    if (desc->dimension != 3 ||
+        desc->sample_count != 1 ||
+        desc->mip_levels != 1 ||
+        desc->depth_or_array_size != 1 ||
+        desc->layout != 0x10a ||
+        desc->format != 71 ||
+        !desc->width ||
+        !desc->height ||
+        desc->width > 16384 ||
+        desc->height > 16384 ||
+        desc->width % 512 != 0 ||
+        desc->height % 256 != 0) {
+        log_err(
+            "XG GetResourceTiling: unsupported texture profile"
+        );
+        abort();
+    }
+
+    if (tilings && !num_subresource_tilings)
+        return E_INVALIDARG;
+
+    const uint32_t tile_width = 512;
+    const uint32_t tile_height = 256;
+
+    uint32_t tiles_x =
+        (uint32_t)desc->width / tile_width;
+
+    uint32_t tiles_y =
+        desc->height / tile_height;
+
+    uint32_t total_tiles = tiles_x * tiles_y;
+    uint32_t written = 0;
+
+    if (num_tiles)
+        *num_tiles = total_tiles;
+
+    if (packed_mips) {
+        *packed_mips = (struct xg_packed_mip_info) {
+            .num_standard_mips = 1,
+            .num_packed_mips = 0,
+            .num_tiles_for_packed_mips = 0,
+            .start_tile_index = 0,
+        };
+    }
+
+    if (tile_shape) {
+        *tile_shape = (struct xg_tile_shape) {
+            .width = tile_width,
+            .height = tile_height,
+            .depth = 1,
+        };
+    }
+
+    if (tilings && capacity && first_subresource == 0) {
+        tilings[0] = (struct xg_subresource_tiling) {
+            .width_in_tiles = tiles_x,
+            .height_in_tiles = (uint16_t)tiles_y,
+            .depth_in_tiles = 1,
+            .start_tile_index = 0,
+        };
+
+        written = 1;
+    }
+
+    if (num_subresource_tilings)
+        *num_subresource_tilings = written;
+
+    log_info(
+        "XG GetResourceTiling: tiles=%u "
+        "shape=%ux%ux1 grid=%ux%ux1 "
+        "standard_mips=1 packed_mips=0 written=%u",
+        total_tiles,
+        tile_width,
+        tile_height,
+        tiles_x,
+        tiles_y,
+        written
+    );
+
+    return S_OK;
+}
+
 static const uintptr_t texture_computer_vtable[32] = {
     [1] = (uintptr_t)texture_computer_release,
     [2] = (uintptr_t)texture_computer_get_resource_layout,
     [8] = (uintptr_t)texture_computer_copy_into,
+    [10] = (uintptr_t)texture_computer_get_resource_tiling,
 };
 
 static int32_t PE_MS_ABI XGCreateTextureComputer(
