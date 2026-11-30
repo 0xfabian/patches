@@ -22,6 +22,10 @@
 #include "patch_diagnostics.h"
 #include "game_file.h"
 #include "win32_error.h"
+#include "guest_thread.h"
+#include "xgame.h"
+#include "xuser.h"
+#include "xgamesave.h"
 
 struct windows_critical_section {
     void *debug_info;
@@ -63,12 +67,7 @@ struct condition_variable_record {
 #define GUEST_TEB_MAPPING_SIZE 0x2000u
 #define GUEST_TLS_EXPANSION_SLOT_COUNT 1024u
 
-struct guest_thread_environment {
-    void *teb;
-    void **tls_vector;
-    void *tls_data;
-    void **tls_expansion_slots;
-};
+
 
 typedef uint32_t(PE_MS_ABI *windows_thread_start_fn)(void *parameter);
 
@@ -1005,7 +1004,7 @@ static bool guest_pe_tls_layout_read(void *source_teb, struct guest_pe_tls_layou
     return true;
 }
 
-static void guest_thread_environment_destroy(struct guest_thread_environment *environment)
+void guest_thread_environment_destroy(struct guest_thread_environment *environment)
 {
     if (environment == NULL)
         return;
@@ -1020,7 +1019,7 @@ static void guest_thread_environment_destroy(struct guest_thread_environment *en
     *environment = (struct guest_thread_environment){0};
 }
 
-static int guest_thread_environment_initialize(struct guest_thread_environment *environment)
+int guest_thread_environment_initialize(struct guest_thread_environment *environment)
 {
     unsigned long source_teb_address = 0;
 
@@ -1091,7 +1090,7 @@ fail:
     return -1;
 }
 
-static int guest_thread_environment_enter(struct guest_thread_environment *environment, unsigned long *previous_gs)
+int guest_thread_environment_enter(struct guest_thread_environment *environment, unsigned long *previous_gs)
 {
     pthread_attr_t attributes;
     int status = pthread_getattr_np(pthread_self(), &attributes);
@@ -1119,6 +1118,11 @@ static int guest_thread_environment_enter(struct guest_thread_environment *envir
         return -1;
 
     return 0;
+}
+
+void guest_thread_environment_leave(unsigned long previous_gs)
+{
+    (void)syscall(SYS_arch_prctl, ARCH_SET_GS, previous_gs);
 }
 
 static void *windows_thread_entry(void *argument)
@@ -1981,6 +1985,395 @@ static struct {
     .vtable = xsystem_vtable,
 };
 
+/*
+ * Discovery implementation of the local XUser-like interface requested by
+ * the guest at 0x145f41110. No online sign-in or real Xbox identity is provided.
+ * Slot signatures are taken from the observed guest call sites.
+ */
+static const uint8_t xuser_api_id[16] = {
+    0x77, 0xd1, 0xac, 0x01, 0xf9, 0x91, 0x63, 0x47,
+    0xa3, 0x8e, 0xcc, 0xbb, 0x55, 0xce, 0x32, 0xe0
+};
+/* XUserGetGamertag uses a distinct interface of the same XUser API. */
+static const uint8_t xuser_gamertag_interface_id[16] = {
+    0xc0, 0xfa, 0xf4, 0xce, 0x76, 0x76, 0x94, 0x4a,
+    0xa1, 0x19, 0x4c, 0x43, 0xf9, 0xeb, 0x5b, 0x74
+};
+static const uint8_t xuser_iunknown_id[16] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46
+};
+
+
+struct xuser_interface {
+    const uintptr_t *vtable;
+};
+static struct xuser_interface xuser_object;
+static struct xuser_interface xuser_gamertag_object;
+
+/* A single synthetic local identity. Handle duplication retains the same token. */
+static int xuser_local_token;
+static size_t xuser_handle_refs;
+static _Atomic uint32_t xuser_interface_refs = 1; /* permanent singleton reference */
+static pthread_mutex_t xuser_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t xuser_condition = PTHREAD_COND_INITIALIZER;
+
+struct xuser_request {
+    struct xuser_request *next;
+    struct xgame_async_block *async;
+    xgame_completion_fn callback;
+    struct guest_thread_environment environment;
+    const uint8_t *guest_pending;
+    bool worker_started;
+    bool worker_ok;
+    bool published;
+    bool ready;
+    bool consumed;
+};
+static struct xuser_request *xuser_requests;
+
+static struct xuser_request *xuser_find_request_locked(const struct xgame_async_block *async)
+{
+    for (struct xuser_request *r = xuser_requests; r; r = r->next)
+        if (r->async == async && !r->consumed)
+            return r;
+    return NULL;
+}
+
+static void xuser_remove_request_locked(struct xuser_request *request)
+{
+    struct xuser_request **p = &xuser_requests;
+    while (*p && *p != request)
+        p = &(*p)->next;
+    if (*p)
+        *p = request->next;
+}
+
+static uint32_t PE_MS_ABI xuser_addref(void *self)
+{
+    (void)self;
+    return atomic_fetch_add(&xuser_interface_refs, 1) + 1;
+}
+
+static uint32_t PE_MS_ABI xuser_release(void *self)
+{
+    (void)self;
+    uint32_t count = atomic_load(&xuser_interface_refs);
+    while (count > 1 && !atomic_compare_exchange_weak(&xuser_interface_refs, &count, count - 1)) {}
+    return count > 1 ? count - 1 : 1;
+}
+
+static uint32_t PE_MS_ABI xuser_query_interface(void *self, const void *iid, void **out)
+{
+    (void)self;
+    if (!out)
+        return XGAME_E_INVALIDARG;
+    *out = NULL;
+    if (!iid)
+        return XGAME_E_NOINTERFACE;
+
+    if (!memcmp(iid, xuser_api_id, 16) || !memcmp(iid, xuser_iunknown_id, 16))
+        *out = &xuser_object;
+    else if (!memcmp(iid, xuser_gamertag_interface_id, 16))
+        *out = &xuser_gamertag_object;
+    else
+        return XGAME_E_NOINTERFACE;
+
+    xuser_addref(*out);
+    return 0;
+}
+
+static uint32_t PE_MS_ABI xuser_duplicate_handle(void *self, void *handle, void **out)
+{
+    (void)self;
+    if (!out)
+        return XGAME_E_INVALIDARG;
+    *out = NULL;
+    pthread_mutex_lock(&xuser_lock);
+    uint32_t hr = XGAME_E_HANDLE;
+    if (handle == &xuser_local_token && xuser_handle_refs != 0) {
+        if (xuser_handle_refs == SIZE_MAX) {
+            hr = XGAME_E_OUTOFMEMORY;
+        } else {
+            ++xuser_handle_refs;
+            *out = handle;
+            hr = 0;
+        }
+    }
+    pthread_mutex_unlock(&xuser_lock);
+    log_info("XUser slot 3 DuplicateHandle: handle=%p hr=%#x", handle, hr);
+    return hr;
+}
+
+static void PE_MS_ABI xuser_close_handle(void *self, void *handle)
+{
+    (void)self;
+    pthread_mutex_lock(&xuser_lock);
+    bool valid = handle == &xuser_local_token && xuser_handle_refs != 0;
+    if (valid)
+        --xuser_handle_refs;
+    pthread_mutex_unlock(&xuser_lock);
+    if (!valid && handle)
+        PATCH_LOG(warn, "XUser slot 4 CloseHandle: invalid handle=%p", handle);
+}
+
+static void xuser_sleep_ms(unsigned ms)
+{
+    struct timespec delay = { .tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L };
+    while (nanosleep(&delay, &delay) == -1 && errno == EINTR) {}
+}
+
+static void *xuser_completion_worker(void *argument)
+{
+    struct xuser_request *r = argument;
+    unsigned long previous_gs = 0;
+    bool entered = guest_thread_environment_enter(&r->environment, &previous_gs) == 0;
+
+    pthread_mutex_lock(&xuser_lock);
+    r->worker_ok = entered;
+    r->worker_started = true;
+    pthread_cond_broadcast(&xuser_condition);
+    if (!entered) {
+        pthread_mutex_unlock(&xuser_lock);
+        /* Submitter joins us and destroys the request on this path. */
+        return NULL;
+    }
+    while (!r->published)
+        pthread_cond_wait(&xuser_condition, &xuser_lock);
+    pthread_mutex_unlock(&xuser_lock);
+
+    /*
+     * The observed caller sets its pending byte AFTER AddAsync returns.
+     * For this exact PE callback, wait for that publication (read only).
+     * Otherwise asynchronous dispatch is best-effort and not tied to PE globals.
+     */
+    if (r->guest_pending) {
+        unsigned waits = 0;
+        while (!__atomic_load_n(r->guest_pending, __ATOMIC_ACQUIRE)) {
+            if (++waits == 5000)
+                PATCH_LOG(warn, "XUser completion waiting for guest pending publication: async=%p", (void *)r->async);
+            xuser_sleep_ms(1);
+        }
+    } else {
+        xuser_sleep_ms(10);
+    }
+
+    pthread_mutex_lock(&xuser_lock);
+    r->ready = true;
+    pthread_mutex_unlock(&xuser_lock);
+    log_info("XUser completion: async=%p callback=%p tid=%ld", (void *)r->async,
+             (void *)(uintptr_t)r->callback, (long)syscall(SYS_gettid));
+    r->callback(r->async);
+    /* Guest completion owns and may have freed the XAsyncBlock. Do not read it again. */
+    (void)syscall(SYS_arch_prctl, ARCH_SET_GS, previous_gs);
+    guest_thread_environment_destroy(&r->environment);
+    pthread_mutex_lock(&xuser_lock);
+    xuser_remove_request_locked(r);
+    pthread_mutex_unlock(&xuser_lock);
+    free(r);
+    return NULL;
+}
+
+static uint32_t PE_MS_ABI xuser_add_async(void *self, uint32_t options, struct xgame_async_block *async)
+{
+    (void)self;
+    if (!async || !async->callback)
+        return XGAME_E_INVALIDARG;
+    /* Only the observed default-queue, zero-option request is modeled. */
+    if (async->queue || options != 0) {
+        PATCH_LOG(warn, "XUser slot 7 unsupported options=%#x queue=%p", options, async->queue);
+        return XGAME_E_NOTIMPL;
+    }
+    struct xuser_request *r = calloc(1, sizeof(*r));
+    if (!r)
+        return XGAME_E_OUTOFMEMORY;
+    r->async = async;
+    r->callback = async->callback;
+
+    /* Exact observed build, original mapping only. No guest writes or patches. */
+    uintptr_t image = (uintptr_t)guest_process_image_base();
+    if (image == UINT64_C(0x140000000) &&
+        (uintptr_t)r->callback == image + UINT64_C(0x2219490))
+        r->guest_pending = (const uint8_t *)(image + UINT64_C(0x71b9550));
+
+    if (guest_thread_environment_initialize(&r->environment) != 0) {
+        free(r);
+        return XGAME_E_FAIL;
+    }
+    pthread_mutex_lock(&xuser_lock);
+    if (xuser_find_request_locked(async)) {
+        pthread_mutex_unlock(&xuser_lock);
+        guest_thread_environment_destroy(&r->environment);
+        free(r);
+        return XGAME_E_INVALIDARG;
+    }
+    r->next = xuser_requests;
+    xuser_requests = r;
+    pthread_t worker;
+    int status = pthread_create(&worker, NULL, xuser_completion_worker, r);
+    if (status != 0) {
+        xuser_remove_request_locked(r);
+        pthread_mutex_unlock(&xuser_lock);
+        guest_thread_environment_destroy(&r->environment);
+        free(r);
+        return XGAME_E_FAIL;
+    }
+    while (!r->worker_started)
+        pthread_cond_wait(&xuser_condition, &xuser_lock);
+    if (!r->worker_ok) {
+        xuser_remove_request_locked(r);
+        pthread_mutex_unlock(&xuser_lock);
+        pthread_join(worker, NULL);
+        guest_thread_environment_destroy(&r->environment);
+        free(r);
+        return XGAME_E_FAIL;
+    }
+    (void)pthread_detach(worker);
+    log_info("XUser slot 7 AddAsync: options=%#x async=%p callback=%p pending_gate=%p",
+             options, (void *)async, (void *)(uintptr_t)r->callback, (const void *)r->guest_pending);
+    r->published = true;
+    pthread_cond_broadcast(&xuser_condition);
+    pthread_mutex_unlock(&xuser_lock);
+    return 0;
+}
+
+static uint32_t PE_MS_ABI xuser_add_result(void *self, struct xgame_async_block *async, void **out)
+{
+    (void)self;
+    if (!out || !async)
+        return XGAME_E_INVALIDARG;
+    *out = NULL;
+    pthread_mutex_lock(&xuser_lock);
+    struct xuser_request *r = xuser_find_request_locked(async);
+    uint32_t hr = XGAME_E_INVALIDARG;
+    if (r) {
+        if (!r->ready) {
+            hr = XGAME_E_PENDING;
+        } else if (xuser_handle_refs == SIZE_MAX) {
+            hr = XGAME_E_OUTOFMEMORY;
+        } else {
+            ++xuser_handle_refs;
+            r->consumed = true;
+            *out = &xuser_local_token;
+            hr = 0;
+        }
+    }
+    pthread_mutex_unlock(&xuser_lock);
+    log_info("XUser slot 8 AddResult: async=%p handle=%p hr=%#x", (void *)async, *out, hr);
+    return hr;
+}
+
+static uint32_t xuser_get_identifier(void *handle, uint64_t *out, uint64_t id)
+{
+    if (!out)
+        return XGAME_E_INVALIDARG;
+    *out = 0;
+    pthread_mutex_lock(&xuser_lock);
+    bool valid = handle == &xuser_local_token && xuser_handle_refs != 0;
+    if (valid)
+        *out = id;
+    pthread_mutex_unlock(&xuser_lock);
+    return valid ? 0 : XGAME_E_HANDLE;
+}
+
+uint32_t xuser_get_local_id(void *handle, uint64_t *out)
+{
+    return xuser_get_identifier(handle, out, UINT64_C(1));
+}
+
+/* Provisional mapping: slot 9 = service-style ID; slot 11 = local ID. */
+static uint32_t PE_MS_ABI xuser_get_id9(void *self, void *handle, uint64_t *out)
+{
+    (void)self;
+    uint32_t hr = xuser_get_identifier(handle, out, UINT64_C(0x1000000000000001));
+    log_info("XUser slot 9 GetIdentifier: handle=%p hr=%#x id=%#" PRIx64, handle, hr, out ? *out : 0);
+    return hr;
+}
+static uint32_t PE_MS_ABI xuser_get_id11(void *self, void *handle, uint64_t *out)
+{
+    (void)self;
+    uint32_t hr = xuser_get_local_id(handle, out);
+    log_info("XUser slot 11 GetIdentifier: handle=%p hr=%#x id=%#" PRIx64, handle, hr, out ? *out : 0);
+    return hr;
+}
+
+/* Alternate XUser interface, slot 3 (guest wrapper 0x1455de420).
+ * The public XUserGetGamertag arguments follow the implicit COM self pointer.
+ * This is a local profile only; no Xbox network identity is claimed. */
+static uint32_t PE_MS_ABI xuser_get_gamertag(void *self, void *handle,
+                                           uint32_t component, size_t capacity,
+                                           char *buffer, size_t *used)
+{
+    (void)self;
+    if (used)
+        *used = 0;
+
+    if (component > 3 || !buffer)
+        return XGAME_E_INVALIDARG;
+
+    uint64_t local_id;
+    uint32_t hr = xuser_get_local_id(handle, &local_id);
+    if (hr != 0)
+        return hr;
+
+    /* Classic, Modern and UniqueModern share the same local name.
+     * ModernSuffix is empty because the local profile has no suffix. */
+    const char *name = component == 2 ? "" : "LoaderPlayer";
+    size_t required = strlen(name) + 1;
+    if (capacity < required)
+        return UINT32_C(0x8007007a); /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
+
+    memcpy(buffer, name, required);
+    if (used)
+        *used = required;
+
+    log_info("XUser GetGamertag: handle=%p component=%u name=%s used=%zu",
+             handle, component, name, required);
+    return 0;
+}
+
+/* Unknown methods are discovery stubs, not successful implementations.
+ * Their signatures/return types have NOT been established. */
+#define XUSER_UNKNOWN_SLOTS(X) \
+    X(5) X(6) X(10) X(12) X(13) X(14) X(15) X(16) X(17) X(18) X(19) \
+    X(20) X(21) X(22) X(23) X(24) X(25) X(26) X(27) X(28) X(29) \
+    X(30) X(31) X(32) X(33) X(34) X(35) X(36) X(37) X(38) X(39) \
+    X(40) X(41) X(42) X(43) X(44) X(45) X(46) X(47) X(48) X(49) \
+    X(50) X(51) X(52) X(53) X(54) X(55) X(56) X(57) X(58) X(59) \
+    X(60) X(61) X(62) X(63)
+#define XUSER_DECLARE_UNKNOWN(n) \
+    static uint32_t PE_MS_ABI xuser_unknown_##n(void *self, uintptr_t a, uintptr_t b, uintptr_t c) \
+    { \
+        PATCH_LOG(warn, "XUser unimplemented slot=%d caller=%p self=%p args=%#" PRIxPTR \
+                  ",%#" PRIxPTR ",%#" PRIxPTR, n, __builtin_return_address(0), self, a, b, c); \
+        return XGAME_E_NOTIMPL; \
+    }
+XUSER_UNKNOWN_SLOTS(XUSER_DECLARE_UNKNOWN)
+#undef XUSER_DECLARE_UNKNOWN
+#define XUSER_VTABLE_UNKNOWN(n) [n] = (uintptr_t)xuser_unknown_##n,
+static const uintptr_t xuser_vtable[64] = {
+    [0] = (uintptr_t)xuser_query_interface,
+    [1] = (uintptr_t)xuser_addref,
+    [2] = (uintptr_t)xuser_release,
+    [3] = (uintptr_t)xuser_duplicate_handle,
+    [4] = (uintptr_t)xuser_close_handle,
+    [7] = (uintptr_t)xuser_add_async,
+    [8] = (uintptr_t)xuser_add_result,
+    [9] = (uintptr_t)xuser_get_id9,
+    [11] = (uintptr_t)xuser_get_id11,
+    XUSER_UNKNOWN_SLOTS(XUSER_VTABLE_UNKNOWN)
+};
+#undef XUSER_VTABLE_UNKNOWN
+#undef XUSER_UNKNOWN_SLOTS
+static struct xuser_interface xuser_object = { .vtable = xuser_vtable };
+
+static const uintptr_t xuser_gamertag_vtable[] = {
+    [0] = (uintptr_t)xuser_query_interface,
+    [1] = (uintptr_t)xuser_addref,
+    [2] = (uintptr_t)xuser_release,
+    [3] = (uintptr_t)xuser_get_gamertag,
+};
+static struct xuser_interface xuser_gamertag_object = { .vtable = xuser_gamertag_vtable };
+
 static uint32_t PE_MS_ABI xgame_query_api_impl(
     const void *api_id,
     const void *version,
@@ -1999,6 +2392,29 @@ static uint32_t PE_MS_ABI xgame_query_api_impl(
 
         log_info("QueryApiImpl: XSystem interface acquired");
 
+        return 0;
+    }
+
+    if (api_id && version &&
+        memcmp(api_id, xuser_api_id, 16) == 0 &&
+        memcmp(version, xuser_api_id, 16) == 0) {
+        *api = &xuser_object;
+        xuser_addref(*api);
+        log_info("QueryApiImpl: local XUser discovery interface acquired");
+        return 0;
+    }
+
+    if (api_id && version &&
+        memcmp(api_id, xuser_api_id, 16) == 0 &&
+        memcmp(version, xuser_gamertag_interface_id, 16) == 0) {
+        *api = &xuser_gamertag_object;
+        xuser_addref(*api);
+        log_info("QueryApiImpl: local XUser gamertag interface acquired");
+        return 0;
+    }
+
+    if (xgamesave_query_api(api_id, version, api)) {
+        log_info("QueryApiImpl: local XGameSave interface acquired");
         return 0;
     }
 

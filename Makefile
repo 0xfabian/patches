@@ -8,7 +8,7 @@ CPPFLAGS += -isystem ../loader/include
 LDFLAGS += -shared -pthread
 LDLIBS += -lm
 
-SOURCES := $(filter-out src/game_file.c,$(wildcard src/*.c))
+SOURCES := $(filter-out src/game_file.c src/xgamesave.c,$(wildcard src/*.c))
 MODULES := $(patsubst src/%.c,%.so,$(SOURCES))
 
 .PHONY: all clean
@@ -26,8 +26,17 @@ clean:
 synch.so xcrdapi.so: src/game_path.h
 sysinfo.so processthreads.so: src/win32_error.h
 # Preserve the original synch.so export/handle registry, without textual .inc inclusion.
-synch.so: src/synch.c src/game_file.c src/game_file.h src/win32_error.h sysinfo.so ../loader/include/iat_patch.h ../loader/include/pe_abi.h ../loader/include/host.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ src/synch.c src/game_file.c -L. -Wl,-rpath,'$$ORIGIN' -l:sysinfo.so $(LDLIBS)
+synch.so: src/synch.c src/game_file.c src/xgamesave.c \
+          src/game_file.h src/win32_error.h \
+          src/xgamesave.h src/xgame.h src/xuser.h \
+          src/guest_thread.h \
+          sysinfo.so \
+          ../loader/include/iat_patch.h \
+          ../loader/include/pe_abi.h \
+          ../loader/include/host.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ \
+		src/synch.c src/game_file.c src/xgamesave.c \
+		-L. -Wl,-rpath,'$$ORIGIN' -l:sysinfo.so $(LDLIBS)
 
 # Modules using the shared Win32 last-error state.
 processthreads.so: sysinfo.so

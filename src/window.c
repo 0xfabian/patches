@@ -14,6 +14,7 @@
 #include <host.h>
 #include <log.h>
 #include "ui_debug_frame.h"
+#include "gameinput_host.h"
 
 typedef intptr_t (PE_MS_ABI *win_wndproc_fn)(
     void *hwnd,
@@ -59,11 +60,76 @@ static struct window_class *window_classes;
 static uint32_t next_class_atom = 0xc000;
 static bool sdl_initialized;
 
+/* SDL owner thread only. Keep keyboard events separate from guest COM calls. */
+static bool pad_keys[SDL_SCANCODE_COUNT];
+static SDL_WindowID pad_focus;
+
+static void publish_keyboard_pad(void)
+{
+    const bool *k = pad_keys;
+    struct gi_pad_state p = {
+        .buttons = (k[SDL_SCANCODE_RETURN] || k[SDL_SCANCODE_SPACE] ? GI_A : 0)
+                 | (k[SDL_SCANCODE_ESCAPE] || k[SDL_SCANCODE_B] ? GI_B : 0)
+                 | (k[SDL_SCANCODE_X] ? GI_X : 0)
+                 | (k[SDL_SCANCODE_Y] ? GI_Y : 0)
+                 | (k[SDL_SCANCODE_UP] ? GI_UP : 0)
+                 | (k[SDL_SCANCODE_DOWN] ? GI_DOWN : 0)
+                 | (k[SDL_SCANCODE_LEFT] ? GI_LEFT : 0)
+                 | (k[SDL_SCANCODE_RIGHT] ? GI_RIGHT : 0)
+                 | (k[SDL_SCANCODE_Q] ? GI_LB : 0)
+                 | (k[SDL_SCANCODE_E] ? GI_RB : 0)
+                 | (k[SDL_SCANCODE_TAB] ? GI_VIEW : 0)
+                 | (k[SDL_SCANCODE_F1] ? GI_MENU : 0)
+                 | (k[SDL_SCANCODE_F2] ? GI_LS : 0)
+                 | (k[SDL_SCANCODE_F3] ? GI_RS : 0),
+        .lt = k[SDL_SCANCODE_Z] ? 1.0f : 0.0f,
+        .rt = k[SDL_SCANCODE_C] ? 1.0f : 0.0f,
+        .lx = (float)k[SDL_SCANCODE_D] - (float)k[SDL_SCANCODE_A],
+        .ly = (float)k[SDL_SCANCODE_W] - (float)k[SDL_SCANCODE_S],
+        .rx = (float)k[SDL_SCANCODE_L] - (float)k[SDL_SCANCODE_J],
+        .ry = (float)k[SDL_SCANCODE_I] - (float)k[SDL_SCANCODE_K],
+    };
+    /* Normalize diagonal digital sticks to the unit circle. */
+    if (p.lx && p.ly) { p.lx *= 0.70710678f; p.ly *= 0.70710678f; }
+    if (p.rx && p.ry) { p.rx *= 0.70710678f; p.ry *= 0.70710678f; }
+    gameinput_host_publish(&p);
+}
+
 static void window_pump(void *userdata)
 {
     (void)userdata;
-
     SDL_PumpEvents();
+    SDL_Window *focus = SDL_GetKeyboardFocus();
+    SDL_WindowID id = focus ? SDL_GetWindowID(focus) : 0;
+    if (id != pad_focus) {
+        memset(pad_keys, 0, sizeof(pad_keys));
+        pad_focus = id;
+        publish_keyboard_pad();
+    }
+    /* Consume only keyboard events, preserving existing non-key event behavior.
+     * Process each edge rather than sampling once so short taps enter history. */
+    SDL_Event events[32];
+    int n;
+    do {
+        n = SDL_PeepEvents(events, 32, SDL_GETEVENT, SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP);
+        for (int i = 0; i < n; ++i) {
+            const SDL_KeyboardEvent *e = &events[i].key;
+            if (!id || e->windowID != id || e->repeat ||
+                (unsigned)e->scancode >= SDL_SCANCODE_COUNT) continue;
+            pad_keys[e->scancode] = events[i].type == SDL_EVENT_KEY_DOWN;
+            publish_keyboard_pad();
+        }
+    } while (n == 32);
+    /* Reconcile missed releases (e.g. focus changes inside one pump). */
+    if (id) {
+        int count = 0;
+        const bool *keys = SDL_GetKeyboardState(&count);
+        if (keys && count > 0) {
+            size_t limit = (size_t)count < SDL_SCANCODE_COUNT ? (size_t)count : SDL_SCANCODE_COUNT;
+            for (size_t i = 0; i < limit; ++i) pad_keys[i] = keys[i];
+            publish_keyboard_pad();
+        }
+    }
 }
 
 static bool window_initialize(void)
