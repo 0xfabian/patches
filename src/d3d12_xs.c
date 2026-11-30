@@ -12,6 +12,8 @@
 #include <time.h>
 #include <sys/uio.h>
 #include <pthread.h>
+#include <math.h>
+#include "ui_debug_frame.h"
 
 #include <vkd3d.h>
 #include <vkd3d_utils.h>
@@ -521,11 +523,59 @@ struct d3d12_command_queue_desc_x {
 _Static_assert(sizeof(struct d3d12_command_queue_desc) == 16, "Queue descriptor layout");
 _Static_assert(sizeof(struct d3d12_command_queue_desc_x) == 32, "Xbox queue descriptor layout");
 
+/* Host-side preview data; never exposed as a guest resource. */
+#define UI_DEBUG_MAX_VERTICES (1u << 20)
+struct ui_debug_buffer {
+    struct ui_debug_vertex *vertices;
+    size_t count, capacity;
+};
+
+static pthread_mutex_t ui_debug_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct ui_debug_buffer ui_debug_ready;
+static bool ui_debug_ready_valid;
+
+static bool ui_debug_reserve(struct ui_debug_buffer *b, size_t extra)
+{
+    if (extra > UI_DEBUG_MAX_VERTICES - b->count) return false;
+    size_t needed = b->count + extra;
+    if (needed <= b->capacity) return true;
+    size_t cap = b->capacity ? b->capacity : 1024;
+    while (cap < needed) cap *= 2;
+    void *p = realloc(b->vertices, cap * sizeof(*b->vertices));
+    if (!p) return false;
+    b->vertices = p;
+    b->capacity = cap;
+    return true;
+}
+
+/* Called on the host SDL thread; transfers ownership to the caller. */
+bool guest_window_take_ui_frame(struct ui_debug_vertex **vertices, size_t *count)
+{
+    if (!vertices || !count) return false;
+    pthread_mutex_lock(&ui_debug_lock);
+    bool ready = ui_debug_ready_valid;
+    *vertices = ui_debug_ready.vertices;
+    *count = ui_debug_ready.count;
+    ui_debug_ready = (struct ui_debug_buffer){0};
+    ui_debug_ready_valid = false;
+    pthread_mutex_unlock(&ui_debug_lock);
+    return ready;
+}
+
 struct xbox_command_queue {
     struct com_object base;
     struct d3d12_command_queue_desc_x desc;
     bool is_extended;
+    struct ui_debug_buffer ui_pending;
+    uint64_t ui_token;
+    bool ui_has_token;
 };
+
+static void ui_debug_queue_destroy(struct com_object *object)
+{
+    struct xbox_command_queue *queue = (struct xbox_command_queue *)object;
+    free(queue->ui_pending.vertices);
+}
 
 struct xbox_fence {
     struct com_object base;
@@ -888,6 +938,7 @@ static int32_t create_queue(struct xbox_device *device,
 
     queue->desc = *desc;
     queue->is_extended = is_extended;
+    queue->base.destroy = ui_debug_queue_destroy;
 
     COM_METHOD(&queue->base, 16, queue_signal);
     COM_METHOD(&queue->base, 18, queue_get_timestamp_frequency);
@@ -1400,6 +1451,7 @@ struct xbox_command_list {
     bool slot_75_enabled;
 
     uint64_t compute_unit_mask;
+    struct ui_debug_buffer ui_recorded;
 };
 
 static void command_list_reset_discovery_state(struct xbox_command_list *list)
@@ -1417,6 +1469,7 @@ static void command_list_destroy(struct com_object *object)
 
     if (list->writes)
         free(list->writes);
+    free(list->ui_recorded.vertices);
 
     if (list->allocator != NULL)
         com_release(&list->allocator->base);
@@ -1456,6 +1509,7 @@ static int32_t PE_MS_ABI command_list_reset_x(
     list->descriptor_heap_count = 0;
     memset(list->descriptor_heaps, 0, sizeof(list->descriptor_heaps));
     list->write_count = 0;
+    list->ui_recorded.count = 0;
     list->primitive_topology = 0;
     list->shading_rate = 0;
     list->shading_rate_combiners[0] = 0;
@@ -1866,6 +1920,29 @@ static void PE_MS_ABI queue_execute_command_lists_x(
         }
     }
 
+    /* Preserve submitted list order and keep recording independent of SDL. */
+    {
+        pthread_mutex_lock(&ui_debug_lock);
+        if (!queue->ui_has_token || queue->ui_token != frame_token) {
+            queue->ui_pending.count = 0;
+            queue->ui_token = frame_token;
+            queue->ui_has_token = true;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const struct ui_debug_buffer *b = &lists[i]->ui_recorded;
+            if (b->count && ui_debug_reserve(&queue->ui_pending, b->count)) {
+                memcpy(queue->ui_pending.vertices + queue->ui_pending.count,
+                       b->vertices, b->count * sizeof(*b->vertices));
+                queue->ui_pending.count += b->count;
+            }
+        }
+        static atomic_uint ui_submits;
+        unsigned hit = atomic_fetch_add_explicit(&ui_submits, 1, memory_order_relaxed) + 1;
+        if (hit <= 16 || (hit && !(hit & (hit - 1))))
+            log_info("UI preview submit: token=%llu vertices=%zu", (unsigned long long)frame_token, queue->ui_pending.count);
+        pthread_mutex_unlock(&ui_debug_lock);
+    }
+
     log_info(
         "D3D12CommandQueue::ExecuteCommandListsX: "
         "submission complete (software)"
@@ -1958,6 +2035,11 @@ static void PE_MS_ABI command_list_set_graphics_root_signature(
 /* Console slot mapping: 0-27 match PC; 32-55 correspond to PC 28-51.
  * See XCL HANDOFF.md (real::console_remap). These discovery handlers retain
  * state or log arguments only; they do not execute graphics/compute work. */
+static void ui_snapshot_draw(const struct xbox_command_list *list,
+    uint32_t kind, uint32_t count, uint32_t first,
+    const void *indices, size_t index_bytes,
+    const void *vertices, size_t vertex_bytes);
+
 static void PE_MS_ABI command_list_draw_instanced(
     struct xbox_command_list *list, uint32_t vertices, uint32_t instances,
     uint32_t first_vertex, uint32_t first_instance)
@@ -1966,6 +2048,169 @@ static void PE_MS_ABI command_list_draw_instanced(
     log_info("D3D12CommandList::DrawInstanced: caller=%p list=%p vertices=%u instances=%u first_vertex=%u first_instance=%u topology=%u pipeline=%p (discovery only)",
              __builtin_return_address(0), (void *)list, vertices, instances,
              first_vertex, first_instance, list->primitive_topology, list->pipeline_state);
+    if (vertices == 3 && instances == 1 && first_instance == 0 &&
+        (uintptr_t)__builtin_return_address(0) == UINT64_C(0x1400bff06))
+        ui_snapshot_draw(list, 0, vertices, first_vertex, NULL, 0, NULL, 0);
+}
+
+/* Prototype: signature of the confirmed vector UI pipeline, not a general
+ * shader interpreter. The observed descriptor holds up to 24 64-byte rows. */
+static bool ui_debug_pipeline_supported(const void *pipeline);
+
+struct ui_debug_guest_vertex {
+    uint32_t color, attributes;
+    float x, y;
+};
+_Static_assert(sizeof(struct ui_debug_guest_vertex) == 16, "UI vertex ABI");
+
+/* Log early and then at powers of two to avoid flooding the render loop. */
+static void ui_debug_rejected(const char *reason, uint32_t count)
+{
+    static atomic_uint failures;
+    unsigned n = atomic_fetch_add_explicit(&failures, 1, memory_order_relaxed) + 1;
+    if (n <= 16 || (n && !(n & (n - 1))))
+        log_warn("UI preview rejected: %s indices=%u hits=%u", reason, count, n);
+}
+
+/* Decoded from the captured native GFX10 VS/PS pair (parts 4 and 2).
+ * VS: COLOR0 = RGBA8_UNORM at +0; coverage = UNORM8 at +7;
+ * +6 selects a 64-byte record. Its first two float4s are additive
+ * and multiplicative RGBA transforms, followed by two position rows.
+ * PS: rgb = saturate(C.rgb * mul.rgb + add.rgb);
+ *     a   = saturate(C.a * mul.a + add.a) * coverage.
+ * There is no image_sample in this indexed shader. For triangles with
+ * constant color and transform, this can be evaluated per vertex and
+ * SDL will interpolate the coverage (modulo GPU precision/rounding).
+ * The SDL preview retains its existing straight-alpha blend assumption.
+ */
+static float ui_shader_saturate(float v)
+{
+    return fminf(1.0f, fmaxf(0.0f, v));
+}
+
+static bool ui_shader_vertex(const struct ui_debug_guest_vertex *v,
+                             const float m[16], struct ui_debug_vertex *out)
+{
+    for (unsigned i = 0; i < 16; ++i)
+        if (!isfinite(m[i])) return false;
+    if (!isfinite(v->x) || !isfinite(v->y)) return false;
+    float x = fmaf(v->y, m[9], v->x * m[8]) + m[11];
+    float y = fmaf(v->y, m[13], v->x * m[12]) + m[15];
+    if (!isfinite(x) || !isfinite(y) || x < -16 || x > 16 || y < -16 || y > 16)
+        return false;
+    float c[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        float component = ((v->color >> (i * 8)) & 255u) / 255.0f;
+        c[i] = ui_shader_saturate(fmaf(component, m[4+i], m[i]));
+    }
+    float coverage = (v->attributes >> 24) / 255.0f;
+    *out = (struct ui_debug_vertex){
+        .x = (x + 1.0f) * 0.5f, .y = (1.0f - y) * 0.5f,
+        .r = c[0], .g = c[1], .b = c[2], .a = c[3] * coverage,
+    };
+    return true;
+}
+
+static void ui_debug_capture(struct xbox_command_list *list, uint32_t count,
+                             uint32_t instances, uint32_t first,
+                             int32_t base, uint32_t first_instance)
+{
+    const struct discovery_graphics_state *g = &list->graphics;
+    const struct discovery_buffer_view *ib = &g->index_buffer;
+    const struct discovery_buffer_view *vb = &g->vertex_buffers[0];
+    const struct discovery_root_binding *root = &g->graphics[0];
+    if (list->closed || !count || count % 3 ||
+        instances != 1 || first_instance != 0 || base != 0 ||
+        list->primitive_topology != 4 || !g->has_index_buffer ||
+        ib->stride_or_format != 57 || vb->stride_or_format != 16 ||
+        root->kind != DISCOVERY_ROOT_TABLE || !root->address ||
+        !g->viewport_count || !ui_debug_pipeline_supported(list->pipeline_state)) {
+        ui_debug_rejected("pipeline or binding state", count);
+        return;
+    }
+    if ((uint64_t)first + count > ib->size / 2u || count > UI_DEBUG_MAX_VERTICES ||
+        ib->address > UINT64_MAX - (uint64_t)first * 2u ||
+        root->address > UINT64_MAX - 32u - 24u * 64u) {
+        ui_debug_rejected("buffer bounds", count);
+        return;
+    }
+
+    /* In the observed descriptor the low 48 bits point immediately past
+     * its 32-byte header. Require this layout before interpreting data. */
+    uint64_t header;
+    if (!page_mapping_read(&header, root->address, sizeof(header)) ||
+        (header & UINT64_C(0xffffffffffff)) != root->address + 32u) {
+        ui_debug_rejected("descriptor header", count);
+        return;
+    }
+
+    const char *failure = "index read/allocation";
+    uint16_t *ids = malloc((size_t)count * sizeof(*ids));
+    struct ui_debug_guest_vertex *raw = NULL;
+    struct ui_debug_vertex *decoded = NULL;
+    if (!ids || !page_mapping_read(ids, ib->address + (uint64_t)first * 2u,
+                                  (size_t)count * sizeof(*ids))) goto out;
+    uint32_t max_id = 0;
+    for (uint32_t j = 0; j < count; ++j)
+        if (ids[j] > max_id) max_id = ids[j];
+    size_t n = (size_t)max_id + 1;
+    failure = "vertex bounds";
+    if (n > vb->size / sizeof(*raw)) goto out;
+    failure = "vertex read/allocation";
+    raw = malloc(n * sizeof(*raw));
+    decoded = calloc(n, sizeof(*decoded));
+    if (!raw || !decoded || !page_mapping_read(raw, vb->address, n * sizeof(*raw))) goto out;
+
+    float transforms[24][16];
+    uint32_t loaded = 0;
+    for (uint32_t j = 0; j < count; ++j) {
+        uint16_t id = ids[j];
+        const struct ui_debug_guest_vertex *v = &raw[id];
+        unsigned k = (v->attributes >> 16) & 255u;
+        failure = "transform index >= 24";
+        if (k >= 24) goto out;
+        failure = "transform read";
+        if (!(loaded & (1u << k))) {
+            if (!page_mapping_read(transforms[k], root->address + 32u + k * 64u, 64)) goto out;
+            loaded |= 1u << k;
+        }
+        failure = "invalid UI shader inputs";
+        if (!ui_shader_vertex(v, transforms[k], &decoded[id])) goto out;
+    }
+    /* Mixed tint/transform makes per-vertex shader evaluation approximate.
+     * Keep rendering, but identify any such future geometry in diagnostics. */
+    for (uint32_t j = 0; j < count; j += 3) {
+        const struct ui_debug_guest_vertex *a = &raw[ids[j]];
+        const struct ui_debug_guest_vertex *b = &raw[ids[j+1]];
+        const struct ui_debug_guest_vertex *c = &raw[ids[j+2]];
+        if (a->color != b->color || a->color != c->color ||
+            ((a->attributes ^ b->attributes) & 0x00ff0000u) ||
+            ((a->attributes ^ c->attributes) & 0x00ff0000u)) {
+            static atomic_uint mixed_hits;
+            unsigned hit = atomic_fetch_add_explicit(&mixed_hits, 1, memory_order_relaxed) + 1;
+            if (hit <= 4 || (hit && !(hit & (hit-1))))
+                log_warn("UI preview shader: mixed tint/transform in triangle; per-vertex approximation (hits=%u)", hit);
+            break;
+        }
+    }
+    /* Save the actual captured bytes, not a guessed UV interpretation. */
+    ui_snapshot_draw(list, count >= 100 ? 2u : 1u, count, first,
+                     ids, (size_t)count * sizeof(*ids), raw, n * sizeof(*raw));
+    failure = "recording capacity";
+    if (!ui_debug_reserve(&list->ui_recorded, count)) goto out;
+    failure = NULL;
+    for (uint32_t j = 0; j < count; ++j)
+        list->ui_recorded.vertices[list->ui_recorded.count++] = decoded[ids[j]];
+    static atomic_uint successful_captures;
+    unsigned hit = atomic_fetch_add_explicit(&successful_captures, 1, memory_order_relaxed) + 1;
+    if (hit <= 8 || (hit && !(hit & (hit - 1))))
+        log_info("UI preview capture: indices=%u total_vertices=%zu hits=%u",
+                 count, list->ui_recorded.count, hit);
+out:
+    if (failure) ui_debug_rejected(failure, count);
+    free(decoded);
+    free(raw);
+    free(ids);
 }
 
 static void PE_MS_ABI command_list_draw_indexed_instanced(
@@ -1976,6 +2221,9 @@ static void PE_MS_ABI command_list_draw_indexed_instanced(
     log_info("D3D12CommandList::DrawIndexedInstanced: caller=%p list=%p indices=%u instances=%u first_index=%u base_vertex=%d first_instance=%u topology=%u pipeline=%p (discovery only)",
              __builtin_return_address(0), (void *)list, indices, instances,
              first_index, base_vertex, first_instance, list->primitive_topology, list->pipeline_state);
+    /* Guest return address identifies the observed UI draw wrapper for this build. */
+    if ((uintptr_t)__builtin_return_address(0) == UINT64_C(0x1402748db))
+        ui_debug_capture(list, indices, instances, first_index, base_vertex, first_instance);
 }
 
 static void PE_MS_ABI command_list_dispatch(
@@ -2897,6 +3145,25 @@ static int32_t PE_MS_ABI queue_present_x(
         }
     }
 
+    {
+        pthread_mutex_lock(&ui_debug_lock);
+        free(ui_debug_ready.vertices);
+        ui_debug_ready = (struct ui_debug_buffer){0};
+        if (plane_count && queue->ui_has_token && queue->ui_token == planes[0].token) {
+            ui_debug_ready = queue->ui_pending;
+            queue->ui_pending = (struct ui_debug_buffer){0};
+        }
+        ui_debug_ready_valid = true;
+        static atomic_uint ui_presents;
+        unsigned hit = atomic_fetch_add_explicit(&ui_presents, 1, memory_order_relaxed) + 1;
+        if (hit <= 16 || (hit && !(hit & (hit - 1))))
+            log_info("UI preview publish: token=%llu pending_token=%llu vertices=%zu",
+                     (unsigned long long)(plane_count ? planes[0].token : 0),
+                     (unsigned long long)queue->ui_token, ui_debug_ready.count);
+        queue->ui_pending.count = 0;
+        queue->ui_has_token = false;
+        pthread_mutex_unlock(&ui_debug_lock);
+    }
     guest_window_present_debug();
 
     return S_OK;
@@ -5125,6 +5392,120 @@ struct xbox_graphics_pipeline_state {
     struct compute_pipeline_part parts[6];
     uint8_t bytes[];
 };
+
+/* A bounded, one-shot data capture for each observed startup UI PSO.
+ * No environment flag and no change to guest resources or normal rendering.
+ * Text hex records preserve exact bytes for offline shader/descriptor decoding. */
+static pthread_mutex_t ui_snapshot_lock = PTHREAD_MUTEX_INITIALIZER;
+static FILE *ui_snapshot_file;
+static bool ui_snapshot_open_attempted;
+static struct { const void *pipeline; uint32_t kind; } ui_snapshot_seen[16];
+static size_t ui_snapshot_count;
+
+static void ui_snapshot_bytes(FILE *f, const char *name, const void *data, size_t n)
+{
+    if (!data || n > 2u * 1024u * 1024u) return;
+    const uint8_t *p = data;
+    fprintf(f, "%s bytes=%zu\n", name, n);
+    for (size_t i = 0; i < n; ++i) {
+        fprintf(f, "%02x", (unsigned)p[i]);
+        if ((i & 31u) == 31u || i + 1 == n) fputc('\n', f);
+    }
+}
+
+static void ui_snapshot_memory(FILE *f, const char *name, uint64_t addr, size_t n)
+{
+    if (!addr || !n || n > 65536u) return;
+    uint8_t *p = malloc(n);
+    if (!p) return;
+    if (page_mapping_read(p, addr, n)) ui_snapshot_bytes(f, name, p, n);
+    else fprintf(f, "%s unreadable address=%#llx bytes=%zu\n", name,
+                 (unsigned long long)addr, n);
+    free(p);
+}
+
+static void ui_snapshot_draw(const struct xbox_command_list *list,
+    uint32_t kind, uint32_t count, uint32_t first,
+    const void *indices, size_t index_bytes,
+    const void *vertices, size_t vertex_bytes)
+{
+    if (!list->pipeline_state) return;
+    const struct com_object *object = list->pipeline_state;
+    if (!object->name || strcmp(object->name, "GraphicsPipelineStateX")) return;
+    pthread_mutex_lock(&ui_snapshot_lock);
+    for (size_t i = 0; i < ui_snapshot_count; ++i)
+        if (ui_snapshot_seen[i].pipeline == list->pipeline_state &&
+            ui_snapshot_seen[i].kind == kind) goto out;
+    if (ui_snapshot_count == sizeof(ui_snapshot_seen)/sizeof(ui_snapshot_seen[0])) goto out;
+    if (!ui_snapshot_open_attempted) {
+        ui_snapshot_open_attempted = true;
+        char path[] = "/tmp/loader-ui-data-XXXXXX";
+        int fd = mkstemp(path);
+        if (fd >= 0) {
+            ui_snapshot_file = fdopen(fd, "w");
+            if (!ui_snapshot_file) { close(fd); unlink(path); }
+            else log_info("UI data snapshot: %s", path);
+        }
+    }
+    FILE *f = ui_snapshot_file;
+    if (!f) goto out;
+    ui_snapshot_seen[ui_snapshot_count].pipeline = list->pipeline_state;
+    ui_snapshot_seen[ui_snapshot_count++].kind = kind;
+    const struct xbox_graphics_pipeline_state *p = list->pipeline_state;
+    const struct discovery_graphics_state *g = &list->graphics;
+    fprintf(f, "\nDRAW kind=%u count=%u first=%u topology=%u pso=%p\n", kind,
+            count, first, list->primitive_topology, list->pipeline_state);
+    for (unsigned i = 0; i < 6; ++i) {
+        char label[32]; snprintf(label, sizeof(label), "pso_part_%u", i);
+        ui_snapshot_bytes(f, label, p->parts[i].data, p->parts[i].size);
+    }
+    if (list->graphics_root_signature)
+        ui_snapshot_bytes(f, "root_signature", list->graphics_root_signature->bytes,
+                          list->graphics_root_signature->size);
+    for (unsigned i = 0; i < DISCOVERY_ROOT_SLOTS; ++i) {
+        const struct discovery_root_binding *b = &g->graphics[i];
+        if (b->kind == DISCOVERY_ROOT_NONE) continue;
+        fprintf(f, "binding=%u kind=%u address=%#llx mask=%#llx\n", i,
+                (unsigned)b->kind, (unsigned long long)b->address,
+                (unsigned long long)b->constant_mask);
+        char label[32]; snprintf(label, sizeof(label), "binding_%u", i);
+        if (b->kind == DISCOVERY_ROOT_CONSTANTS)
+            ui_snapshot_bytes(f, label, b->constants, sizeof(b->constants));
+        else if (b->kind == DISCOVERY_ROOT_TABLE || b->kind == DISCOVERY_ROOT_SRV ||
+                 b->kind == DISCOVERY_ROOT_CBV)
+            ui_snapshot_memory(f, label, b->address,
+                kind && i == 0 && b->kind == DISCOVERY_ROOT_TABLE ? 32u+24u*64u : 128u);
+    }
+    const struct discovery_buffer_view *vb = &g->vertex_buffers[0];
+    fprintf(f, "vb_address=%#llx vb_size=%u stride=%u\n",
+            (unsigned long long)vb->address, vb->size, vb->stride_or_format);
+    if (kind) {
+        ui_snapshot_bytes(f, "indices_u16", indices, index_bytes);
+        ui_snapshot_bytes(f, "vertices", vertices, vertex_bytes);
+    } else if (vb->stride_or_format && vb->stride_or_format <= 256u &&
+               first <= vb->size/vb->stride_or_format &&
+               count <= vb->size/vb->stride_or_format-first &&
+               vb->address <= UINT64_MAX-(uint64_t)first*vb->stride_or_format) {
+        ui_snapshot_memory(f, "vertices", vb->address+(uint64_t)first*vb->stride_or_format,
+                           (size_t)count*vb->stride_or_format);
+    }
+    fputs("END_DRAW\n", f);
+    fflush(f);
+out:
+    pthread_mutex_unlock(&ui_snapshot_lock);
+}
+
+static bool ui_debug_pipeline_supported(const void *p)
+{
+    if (!p) return false;
+    const struct com_object *object = p;
+    if (!object->name || strcmp(object->name, "GraphicsPipelineStateX")) return false;
+    const struct xbox_graphics_pipeline_state *pipeline = p;
+    const size_t expected[6] = {396, 188, 448, 80, 576, 112};
+    for (unsigned i = 0; i < 6; ++i)
+        if (pipeline->parts[i].size != expected[i]) return false;
+    return true;
+}
 
 static void graphics_pipeline_destroy(struct com_object *object)
 {

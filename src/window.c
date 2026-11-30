@@ -13,6 +13,7 @@
 #include <iat_patch.h>
 #include <host.h>
 #include <log.h>
+#include "ui_debug_frame.h"
 
 typedef intptr_t (PE_MS_ABI *win_wndproc_fn)(
     void *hwnd,
@@ -191,6 +192,7 @@ static uint16_t PE_MS_ABI RegisterClassExA(
 struct guest_window {
     SDL_Window *native;
     SDL_WindowID id;
+    SDL_Renderer *renderer;
 
     struct window_class *window_class;
     pthread_t owner;
@@ -464,76 +466,143 @@ static void host_show_window(void *userdata)
     else
         window->style |= WIN_WS_VISIBLE;
 
-    if (request->command != 0) {
+    if (request->command != 0)
         SDL_SyncWindow(window->native);
-
-        SDL_Surface *surface =
-            SDL_GetWindowSurface(window->native);
-
-        if (surface) {
-            log_info("Initial surface: %dx%d", surface->w, surface->h);
-
-            SDL_FillSurfaceRect(
-                surface,
-                NULL,
-                SDL_MapSurfaceRGB(surface, 20, 20, 20)
-            );
-
-            SDL_UpdateWindowSurface(window->native);
-            SDL_UpdateWindowSurface(window->native);
-
-        }
-    }
+    /* Do not acquire a window surface: presentation owns an SDL_Renderer. */
 
     log_info("ShowWindow: hwnd=%p command=%d visible=%d",
              request->hwnd, request->command,
              (window->style & WIN_WS_VISIBLE) != 0);
 }
 
+static struct guest_window *find_present_window(void)
+{
+    struct guest_window *window = windows;
+
+    while (window != NULL) {
+        if (window->native != NULL && (window->style & WIN_WS_VISIBLE))
+            return window;
+        window = window->next;
+    }
+
+    return NULL;
+}
+
+static bool ensure_window_renderer(struct guest_window *window)
+{
+    if (window->renderer != NULL)
+        return true;
+
+    window->renderer = SDL_CreateRenderer(window->native, NULL);
+    if (window->renderer == NULL) {
+        log_err("Present: SDL_CreateRenderer failed: %s", SDL_GetError());
+        return false;
+    }
+
+    if (!SDL_SetRenderDrawBlendMode(window->renderer, SDL_BLENDMODE_BLEND))
+        log_err("Present: SDL_SetRenderDrawBlendMode failed: %s", SDL_GetError());
+
+    log_info("Present: created SDL renderer=%p for hwnd=%p native=%p",
+             (void *)window->renderer,
+             (void *)window,
+             (void *)window->native);
+
+    return true;
+}
+
 static void host_present_debug(void *userdata)
 {
     (void)userdata;
 
-    struct guest_window *window = windows;
-
-    while (window && !(window->style & WIN_WS_VISIBLE))
-        window = window->next;
-
-    if (!window)
+    struct guest_window *window = find_present_window();
+    if (window == NULL)
         return;
 
-    SDL_Surface *surface = SDL_GetWindowSurface(window->native);
-    if (!surface) {
-        log_err("Present: %s", SDL_GetError());
+    struct ui_debug_vertex *vertices = NULL;
+    size_t count = 0;
+    bool ready = guest_window_take_ui_frame(&vertices, &count);
+
+    static unsigned frames;
+    unsigned hit = ++frames;
+    bool report = hit <= 8 || !(hit & (hit - 1));
+    if (report)
+        log_info("UI preview SDL: ready=%d vertices=%zu", ready, count);
+    if (!ready) {
+        free(vertices);
         return;
     }
 
-    static const uint8_t palette[][3] = {
-        {255,   0,   0},
-        {  0, 255,   0},
-        {  0,   0, 255},
-        {255, 255,   0},
-        {255,   0, 255},
-        {  0, 255, 255},
-        {255, 255, 255},
-        {255, 128,   0},
-    };
+    if (!ensure_window_renderer(window)) {
+        free(vertices);
+        return;
+    }
 
-    static uint32_t frame;
+    if (!SDL_SetRenderDrawColor(window->renderer, 0, 0, 0, 255) ||
+        !SDL_RenderClear(window->renderer)) {
+        log_err("Present: SDL clear failed: %s", SDL_GetError());
+        free(vertices);
+        return;
+    }
 
-    const uint8_t *c = palette[frame++ % (sizeof(palette) / sizeof(palette[0]))];
-    uint8_t r = c[0];
-    uint8_t g = c[1];
-    uint8_t b = c[2];
+    if (count != 0) {
+        int width = 0;
+        int height = 0;
 
-    SDL_FillSurfaceRect(
-        surface,
-        NULL,
-        SDL_MapSurfaceRGB(surface, r, g, b)
-    );
+        if (!SDL_GetWindowSizeInPixels(window->native, &width, &height)) {
+            log_err("Present: SDL_GetWindowSizeInPixels failed: %s",
+                    SDL_GetError());
+            free(vertices);
+            return;
+        }
 
-    if (!SDL_UpdateWindowSurface(window->native))
-        log_err("Present: %s", SDL_GetError());
+        if (width <= 0 || height <= 0) {
+            free(vertices);
+            return;
+        }
+        /* Fit the original 16:9 viewport into the host window. */
+        float w = (float)width, h = (float)height;
+        if (w * 9.0f > h * 16.0f) w = h * 16.0f / 9.0f;
+        else h = w * 9.0f / 16.0f;
+        float ox = ((float)width - w) * 0.5f;
+        float oy = ((float)height - h) * 0.5f;
+        SDL_Vertex *render_vertices =
+            malloc(count * sizeof(*render_vertices));
+
+        if (render_vertices == NULL) {
+            log_err("Present: out of memory for %zu UI vertices", count);
+            free(vertices);
+            return;
+        }
+
+        for (size_t i = 0; i < count; ++i) {
+            render_vertices[i].position.x = ox + vertices[i].x * w;
+            render_vertices[i].position.y = oy + vertices[i].y * h;
+            render_vertices[i].color.r = vertices[i].r;
+            render_vertices[i].color.g = vertices[i].g;
+            render_vertices[i].color.b = vertices[i].b;
+            render_vertices[i].color.a = vertices[i].a;
+            render_vertices[i].tex_coord.x = 0.0f;
+            render_vertices[i].tex_coord.y = 0.0f;
+        }
+
+        if (!SDL_RenderGeometry(window->renderer,
+                                NULL,
+                                render_vertices,
+                                (int)count,
+                                NULL,
+                                0)) {
+            log_err("Present: SDL_RenderGeometry failed: %s",
+                    SDL_GetError());
+        }
+
+        free(render_vertices);
+    }
+
+    if (!SDL_RenderPresent(window->renderer))
+        log_err("Present: SDL_RenderPresent failed: %s", SDL_GetError());
+    else if (report)
+        log_info("UI preview SDL: presented %zu vertices", count);
+    free(vertices);
 }
 
 void guest_window_present_debug(void)

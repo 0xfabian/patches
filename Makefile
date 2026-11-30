@@ -46,3 +46,16 @@ d3d12_xs.so: LDLIBS += $(shell pkg-config --libs libvkd3d libvkd3d-utils)
 crt_stdio.so crt_time.so: CFLAGS += -Wno-format-nonliteral
 
 xcrdapi.so: LDLIBS += -lz
+
+LIBREMPEG_DIR ?= $(HOME)/librempeg
+
+bink2scarlett.so: CPPFLAGS += -I$(LIBREMPEG_DIR)
+bink2scarlett.so: LDFLAGS += -Wl,-Bsymbolic
+
+bink2scarlett.so: LDLIBS += \
+    -Wl,--start-group \
+    $(LIBREMPEG_DIR)/libavformat/libavformat.a \
+    $(LIBREMPEG_DIR)/libavcodec/libavcodec.a \
+    $(LIBREMPEG_DIR)/libavutil/libavutil.a \
+    -Wl,--end-group \
+    -lm -lz -pthread -ldl
