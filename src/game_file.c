@@ -510,6 +510,8 @@ static int local_entry_change(const uint16_t *path, int create, int directory)
     char guest[PATH_MAX];
     if (decode_game_path(path, guest) < 0) { SetLastError(win32_from_errno(errno)); PATCH_RETURN_ERROR(0); }
 
+    if (!strncasecmp(guest, "D:/", 3)) { SetLastError(5); return 0; }
+
     log_dbg("local_entry_change: guest=\"%s\" create=%d directory=%d",
             guest, create, directory);
 
@@ -853,15 +855,16 @@ void *PE_MS_ABI FindFirstFileW(const uint16_t *path, struct guest_find_data *out
     while (*relative == '/') ++relative;
     if (strpbrk(relative, "*?")) goto fail;
     int temporary = !strncasecmp(guest, "T:/", 3);
+    int decoration = !strncasecmp(guest, "D:/", 3);
     stage = "open primary directory";
-    int rc = find_open_dir(temporary ? GAME_TEMP_ROOT : game_install_root(), relative, &search->dirs[0]);
+    int rc = find_open_dir(temporary ? GAME_TEMP_ROOT : decoration ? game_decoration_root() : game_install_root(), relative, &search->dirs[0]);
     if (rc < 0) {
         error = errno;
-        if (temporary || rc == -2 || error != ENOENT) {
+        if (temporary || decoration || rc == -2 || error != ENOENT) {
             win_error = find_error(error); goto fail;
         }
     }
-    if (!temporary) {
+    if (!temporary && !decoration) {
         stage = "open workspace directory";
         rc = find_open_dir(GAME_WRITE_ROOT, relative, &search->dirs[1]);
         if (rc < 0 && errno != ENOENT) {

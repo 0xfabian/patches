@@ -100,6 +100,8 @@ struct com_object {
     bool pageable;
     void (*destroy)(struct com_object *object);
     atomic_uint fallback_hits[COM_SLOT_COUNT];
+    size_t debug_object_mapping_size; /* nonzero only for isolated diagnostic objects */
+    uintptr_t *debug_expected_methods;
 };
 
 _Static_assert(offsetof(struct com_object, refs) == 0x600,
@@ -289,7 +291,10 @@ static uint32_t PE_MS_ABI com_release(struct com_object *object)
             object->destroy(object);
         munmap(object->sentinels, object->mapping_size);
         free(object->methods);
-        free(object);
+        if (object->debug_object_mapping_size)
+            munmap(object, object->debug_object_mapping_size);
+        else
+            free(object);
         if (parent != NULL)
             com_release(parent);
     }
@@ -362,17 +367,33 @@ static void *com_map_sentinels(struct com_object *object)
                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 }
 
-static struct com_object *com_create(size_t size, const char *name,
+static struct com_object *com_create_internal(size_t size, const char *name,
                                      const uint8_t iid[16],
-                                     struct com_object *parent, bool pageable)
+                                     struct com_object *parent, bool pageable,
+                                     bool isolate)
 {
-    struct com_object *object = calloc(1, size);
-    if (object == NULL)
-        return NULL;
+    struct com_object *object;
+    if (isolate) {
+        long page_size = sysconf(_SC_PAGESIZE);
+        if (page_size <= 0 || size > SIZE_MAX - (size_t)page_size + 1)
+            return NULL;
+        size_t length = ((size + (size_t)page_size - 1) / (size_t)page_size) * (size_t)page_size;
+        object = mmap(NULL, length, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (object == MAP_FAILED)
+            return NULL;
+        object->debug_object_mapping_size = length;
+    } else {
+        object = calloc(1, size);
+        if (object == NULL)
+            return NULL;
+    }
 
     object->methods = calloc(COM_SLOT_COUNT, sizeof(*object->methods));
     if (object->methods == NULL)
         goto fail_object;
+    if (isolate)
+        object->debug_expected_methods = object->methods;
 
     long page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0)
@@ -408,8 +429,18 @@ static struct com_object *com_create(size_t size, const char *name,
 fail_methods:
     free(object->methods);
 fail_object:
-    free(object);
+    if (object->debug_object_mapping_size)
+        munmap(object, object->debug_object_mapping_size);
+    else
+        free(object);
     return NULL;
+}
+
+static struct com_object *com_create(size_t size, const char *name,
+                                     const uint8_t iid[16],
+                                     struct com_object *parent, bool pageable)
+{
+    return com_create_internal(size, name, iid, parent, pageable, false);
 }
 
 static void com_log_created(const struct com_object *object)
@@ -2881,6 +2912,23 @@ static uint64_t PE_MS_ABI resource_get_gpu_virtual_address(
         (unsigned long long)resource->gpu_address
     );
 
+    if (resource->base.debug_object_mapping_size) {
+        long page_size = sysconf(_SC_PAGESIZE);
+        log_info("Resource vtable watch: object=%p actual=%p expected=%p caller=%p",
+                 (void *)resource, (void *)resource->base.methods,
+                 (void *)resource->base.debug_expected_methods,
+                 __builtin_return_address(0));
+        if (resource->base.methods != resource->base.debug_expected_methods) {
+            log_err("Resource vtable watch: already corrupted before GetGPUVirtualAddress returned");
+            PATCH_ABORT();
+        }
+        if (page_size <= 0 || mprotect(resource, (size_t)page_size, PROT_READ) != 0) {
+            log_err("Resource vtable watch: mprotect failed");
+            PATCH_ABORT();
+        }
+        log_info("Resource vtable watch: armed read-only page object=%p bytes=%ld (first write traps)",
+                 (void *)resource, page_size);
+    }
     return resource->gpu_address;
 }
 
@@ -2951,13 +2999,34 @@ static void PE_MS_ABI resource_unmap(
     );
 }
 
+/* Microsoft C++ instance-method ABI: RCX=this, RDX=hidden result
+ * storage. Return the caller's result pointer in RAX. This is not the
+ * free-function aggregate-return ABI. The reverse argument order wrote
+ * a 56-byte descriptor over the COM object, including its vtable. */
 static struct d3d12_resource_desc *PE_MS_ABI resource_get_desc(
-    struct d3d12_resource_desc *out,
-    struct xbox_resource *resource)
+    struct xbox_resource *resource,
+    struct d3d12_resource_desc *out)
 {
+    log_dbg("D3D12Resource::GetDesc: caller=%p object=%p out=%p",
+            __builtin_return_address(0), (void *)resource, (void *)out);
+
     *out = resource->desc;
 
     return out;
+}
+
+/* Narrow diagnostic for the exact resource profile implicated in the log.
+ * Protect only a dedicated mmap allocation, never a malloc arena page.
+ * This is a first-write trap, not a fix: legitimate writes to other fields
+ * on the same page can also stop execution. */
+static bool resource_watch_profile(const struct d3d12_resource_desc *desc)
+{
+    const char *enabled = getenv("LOADER_D3D12_WATCH_RESOURCE");
+    return enabled && strcmp(enabled, "1") == 0 &&
+           desc->dimension == 3 && desc->width == 2048 &&
+           desc->height == 456 && desc->depth_or_array_size == 1 &&
+           desc->mip_levels == 4 && desc->format == 42 &&
+           desc->layout == 0x102;
 }
 
 static int32_t create_resource(struct xbox_device *device, uint64_t address, const struct d3d12_resource_desc *desc, uint32_t initial_state, const uint8_t *iid, void **out)
@@ -2967,12 +3036,13 @@ static int32_t create_resource(struct xbox_device *device, uint64_t address, con
 
     struct xbox_resource *resource =
         (struct xbox_resource *)
-        com_create(
+        com_create_internal(
             sizeof(*resource),
             "Resource",
             resource_iid,
             &device->base,
-            true
+            true,
+            resource_watch_profile(desc)
         );
 
     if (resource == NULL)
@@ -3244,8 +3314,9 @@ static int32_t PE_MS_ABI device_create_descriptor_heap(
  * submit these directly to a real GPU. Image T# encoding is separate. */
 static bool gfx10_buffer_views_enabled(void)
 {
+    /* Enabled by default; explicit 0 retains the discovery-only path. */
     const char *v = getenv("LOADER_GFX10_BUFFER_VIEWS");
-    return v && strcmp(v, "1") == 0;
+    return !v || strcmp(v, "0") != 0;
 }
 
 static bool gfx10_buffer_format(uint32_t dxgi, uint32_t *bytes, uint32_t *code)
@@ -3328,8 +3399,9 @@ static bool gfx10_build_buffer_view(const struct xbox_resource *resource,
  * surface metadata; do not guess their addressing or compression. */
 static bool gfx10_image_views_enabled(void)
 {
+    /* Enabled by default; explicit 0 retains the discovery-only path. */
     const char *v = getenv("LOADER_GFX10_IMAGE_VIEWS");
-    return v && strcmp(v, "1") == 0;
+    return !v || strcmp(v, "0") != 0;
 }
 
 static bool gfx10_image_format(uint32_t dxgi, uint32_t *bytes,
@@ -3661,7 +3733,8 @@ struct software_rtv {
     uint32_t dimension;
     uint32_t mip;
     uint32_t plane;
-    uint64_t reserved;
+    uint32_t first_w_slice;
+    uint32_t w_size;
 };
 
 _Static_assert(sizeof(struct software_rtv) == 32, "RTV must fit the type-2 descriptor increment");
@@ -3702,6 +3775,31 @@ static void PE_MS_ABI device_create_render_target_view(
         view.plane = 0;
         break;
 
+    case 8: { /* Texture3D: MipSlice, FirstWSlice, WSize */
+        view.mip = desc[2];
+        view.first_w_slice = desc[3];
+        if (resource->desc.dimension != 4 || view.mip >= resource->desc.mip_levels ||
+            view.mip >= 16) {
+            log_err("CreateRenderTargetView: invalid 3D resource/mip=%u", view.mip);
+            return;
+        }
+        uint32_t depth = resource->desc.depth_or_array_size >> view.mip;
+        if (!depth) depth = 1;
+        if (view.first_w_slice >= depth) {
+            log_err("CreateRenderTargetView: invalid first W slice=%u depth=%u",
+                view.first_w_slice, depth);
+            return;
+        }
+        uint32_t remaining = depth - view.first_w_slice;
+        view.w_size = desc[4] == UINT32_MAX ? remaining : desc[4];
+        if (!view.w_size || view.w_size > remaining) {
+            log_err("CreateRenderTargetView: invalid WSize=%u remaining=%u",
+                view.w_size, remaining);
+            return;
+        }
+        break;
+    }
+
     default:
         log_err(
             "CreateRenderTargetView: unsupported dimension=%u "
@@ -3717,11 +3815,13 @@ static void PE_MS_ABI device_create_render_target_view(
 
     log_dbg(
         "CreateRenderTargetView: format=%u dimension=%u "
-        "mip=%u plane=%u destination=%p (software)",
+        "mip=%u plane=%u first_w_slice=%u w_size=%u destination=%p (software)",
         view.format,
         view.dimension,
         view.mip,
         view.plane,
+        view.first_w_slice,
+        view.w_size,
         (void *)destination
     );
 }
@@ -4115,7 +4215,7 @@ static bool resource_allocation_alignment(
     *alignment = desc->alignment;
     /* The special depth-plane estimator uses 64 KiB tiles. A 4 KiB
      * request must not advertise an alignment smaller than this model. */
-    if (desc->dimension == 3 && resource_xbox_depth_format(desc->format) &&
+    if (desc->dimension == 3 && (resource_xbox_depth_format(desc->format) || desc->layout == 0x109) &&
         *alignment < 0x10000)
         *alignment = 0x10000;
     return true;
@@ -4147,16 +4247,17 @@ static bool resource_xg_copy_size(const struct d3d12_resource_desc *desc,
                                   desc->mip_levels, &total))
             return false;
     } else {
-        /* GFX10.3 SW_4KB_S / SW_256B_D, in storage elements (BC blocks). */
-        static const uint8_t tile_w[2][5] = {{64,64,32,32,16},{16,16,8,8,4}};
-        static const uint8_t tile_h[2][5] = {{64,32,32,16,16},{16,8,8,4,4}};
+        /* GFX10.3 SW_4KB_S / SW_256B_D / SW_64KB_S, in storage elements. */
+        static const uint16_t tile_w[3][5] = {{64,64,32,32,16},{16,16,8,8,4},{256,256,128,128,64}};
+        static const uint16_t tile_h[3][5] = {{64,32,32,16,16},{16,8,8,4,4},{256,128,128,64,64}};
+        static const uint32_t tile_bytes[3] = {4096,256,65536};
         if (!block->bytes || block->bytes > 16 || (block->bytes & (block->bytes - 1)))
             return false;
-        unsigned mode = desc->layout == 0x102;
+        unsigned mode = desc->layout == 0x109 ? 2 : desc->layout == 0x102;
         unsigned b = (unsigned)__builtin_ctz(block->bytes);
         total = 1 + (w - 1) / tile_w[mode][b];
         if (!multiply_u64(&total, 1 + (h - 1) / tile_h[mode][b]) ||
-            !multiply_u64(&total, mode ? 256u : 4096u))
+            !multiply_u64(&total, tile_bytes[mode]))
             return false;
     }
     if (!multiply_u64(&total, desc->depth_or_array_size))
@@ -4241,7 +4342,7 @@ static bool resource_estimated_size(const struct d3d12_resource_desc *desc,
     /* XG accepts a subset of these profiles. Never shrink the existing
      * estimate and do not alter depth/stencil or MSAA sizing here. */
     bool linear = desc->layout == 0x100 || desc->layout == 1;
-    bool small_tile = desc->layout == 0x105 || desc->layout == 0x102;
+    bool small_tile = desc->layout == 0x109 || desc->layout == 0x105 || desc->layout == 0x102;
     if (desc->sample_count == 1 && !(desc->flags & 3u) &&
         desc->mip_levels && desc->mip_levels <= 15 &&
         ((linear && (desc->dimension == 3 ||
@@ -4342,7 +4443,7 @@ device_get_resource_allocation_info(
         }
 
         if (desc->dimension != 1 && (desc->layout == 0x100 || desc->layout == 0x105 ||
-                                     desc->layout == 0x102 || desc->layout == 1))
+                                     desc->layout == 0x102 || desc->layout == 0x109 || desc->layout == 1))
             log_dbg("XG allocation: caller=%p dimension=%u format=%u layout=%#x "
                     "width=%llu height=%u array/depth=%u mips=%u flags=%#x size=%#llx alignment=%#llx",
                     caller, desc->dimension, desc->format, desc->layout,

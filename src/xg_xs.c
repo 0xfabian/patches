@@ -363,7 +363,7 @@ static int xg_standard_tile_shape_2d(uint32_t format,
 
 /* Discovery-only backing model. Neither layout 0x10a's physical addressing
  * nor the multi-mip XG layout ABI has been validated on Scarlett hardware.
- * Linear layout and single-mip 0x102/0x105 use GFX10-style geometry.
+ * Linear layout and supported 0x102/0x105/0x109 use GFX10-style geometry.
  * Preserve the D3D12-style synthetic 64 KiB tile metadata for 0x10a.
  * Unknown modes are deliberately not guessed.
  */
@@ -450,6 +450,15 @@ static const int8_t xg_swizzle_4k_s[5][12] = {
     { 0, 0, 0, 1,-1,-2, 2, 3,-3, 4,-4, 5},
     { 0, 0, 0, 0,-1,-2, 1, 2,-3, 3,-4, 4},
 };
+/* SW_64KB_S: same first 12 bits as SW_4KB_S, followed by the
+ * four high bits from AddrLib GFX10_SW_PATTERN_NIBBLE3 entries 1..5. */
+static const int8_t xg_swizzle_64k_s[5][16] = {
+    { 1, 2, 3, 4,-1,-2,-3,-4,-5, 5,-6, 6,-7, 7,-8, 8},
+    { 0, 1, 2, 3,-1,-2,-3, 4,-4, 5,-5, 6,-6, 7,-7, 8},
+    { 0, 0, 1, 2,-1,-2,-3, 3,-4, 4,-5, 5,-6, 6,-7, 7},
+    { 0, 0, 0, 1,-1,-2, 2, 3,-3, 4,-4, 5,-5, 6,-6, 7},
+    { 0, 0, 0, 0,-1,-2, 1, 2,-3, 3,-4, 4,-5, 5,-6, 6},
+};
 static const int8_t xg_swizzle_256_d[5][8] = {
     { 1, 2, 3,-2,-1,-3, 4,-4},
     { 0, 1, 2, 3,-1,-2,-3, 4},
@@ -464,6 +473,10 @@ static const int8_t *xg_swizzle_pattern(uint32_t layout, uint32_t bytes,
     if (!bytes || bytes > 16 || (bytes & (bytes - 1)))
         return NULL;
     unsigned i = (unsigned)__builtin_ctz(bytes);
+    if (layout == 0x109) {
+        *bits = 16;
+        return xg_swizzle_64k_s[i];
+    }
     if (layout == 0x105) {
         *bits = 12;
         return xg_swizzle_4k_s[i];
@@ -508,8 +521,8 @@ static int xg_compute_texture_layout(const struct xg_resource_desc *d,
     if (d->mip_levels > max_mips)
         return 0;
 
-    l->tiled = d->layout == 0x10a || d->layout == 0x105 || d->layout == 0x102;
-    l->tile_bytes = d->layout == 0x10a ? 65536u :
+    l->tiled = d->layout == 0x109 || d->layout == 0x10a || d->layout == 0x105 || d->layout == 0x102;
+    l->tile_bytes = (d->layout == 0x109 || d->layout == 0x10a) ? 65536u :
                     d->layout == 0x105 ? 4096u :
                     d->layout == 0x102 ? 256u : 0u;
     if (!l->tiled && d->layout != 0x100 && d->layout != 1)
@@ -521,7 +534,7 @@ static int xg_compute_texture_layout(const struct xg_resource_desc *d,
         return 0;
     /* 256-byte microtiles have no packed tail. Limit new multi-mip
      * support to uncompressed surfaces; macro-tile tails are separate. */
-    if (d->mip_levels != 1 && (d->layout == 0x105 ||
+    if (d->mip_levels != 1 && (d->layout == 0x109 || d->layout == 0x105 ||
         (d->layout == 0x102 && xg_bc_block_bytes(d->format))))
         return 0;
     /* Allow the observed singleton linear RGBA32_FLOAT render target.
@@ -834,6 +847,81 @@ static int xg_copy_span(void *dst, const void *src, size_t n)
     return got == (ssize_t)n;
 }
 
+/* GFX10 SW_4K_S3 (thick 4 KiB non-XOR tiles), derived from AMD
+ * AddrLib SW_4K_S3_PATINFO and NIBBLE01[29..33], NIBBLE2[131..135].
+ * Positive 1..4 = X0..X3, 5..8 = Y0..Y3, 9..12 = Z0..Z3.
+ * Zero denotes an intra-element byte bit. See the AddrLib notice above.
+ * Only the observed RGBA16_FLOAT profile is enabled for writes. */
+static const uint8_t xg_volume_4k_pattern[12] = {
+    0, 0, 0, 1, 9, 5, 2, 10, 6, 3, 11, 7
+};
+
+static uint32_t xg_volume_4k_offset(uint32_t x, uint32_t y, uint32_t z)
+{
+    uint32_t off = 0;
+    for (unsigned b = 3; b < 12; ++b) {
+        unsigned c = xg_volume_4k_pattern[b] - 1;
+        uint32_t v = c < 4 ? x : c < 8 ? y : z;
+        off |= ((v >> (c % 4)) & 1u) << b;
+    }
+    return off;
+}
+
+static int32_t xg_copy_volume_rgba16(const struct xg_resource_desc *d,
+    void *destination, uint32_t plane, uint32_t subresource,
+    const void *source, uint32_t row_pitch, uint32_t slice_pitch)
+{
+    if (d->format != 10 || d->layout != 0x105 || d->mip_levels != 1 ||
+        d->sample_count != 1 || d->sample_quality != 0 || (d->flags & 3u) ||
+        !d->width || d->width > 2048 || !d->height || d->height > 2048 ||
+        !d->depth_or_array_size || d->depth_or_array_size > 2048)
+        return E_NOTIMPL;
+    if (plane || subresource) return E_INVALIDARG;
+    uint32_t w = (uint32_t)d->width, h = d->height, depth = d->depth_or_array_size;
+    uint64_t row_bytes = (uint64_t)w * 8;
+    uint64_t slice_span = (uint64_t)(h - 1) * row_pitch + row_bytes;
+    uint64_t source_span = (uint64_t)(depth - 1) * slice_pitch + slice_span;
+    uint32_t nx = (w + 7) / 8, ny = (h + 7) / 8, nz = (depth + 7) / 8;
+    uint64_t total = (uint64_t)nx * ny * nz * 4096;
+    uintptr_t src = (uintptr_t)source, dst = (uintptr_t)destination;
+    if (row_pitch < row_bytes || slice_span > slice_pitch ||
+        source_span > UINTPTR_MAX - src || total > UINTPTR_MAX - dst ||
+        (src < dst + total && dst < src + source_span))
+        return E_INVALIDARG;
+    const char *disabled = getenv("LOADER_XG_DISABLE_COPY");
+    if (disabled && !strcmp(disabled, "1")) return E_NOTIMPL;
+
+    uint8_t tile[4096], row[64];
+    for (uint32_t tz = 0; tz < nz; ++tz)
+        for (uint32_t ty = 0; ty < ny; ++ty)
+            for (uint32_t tx = 0; tx < nx; ++tx) {
+                memset(tile, 0, sizeof(tile));
+                uint32_t cols = w - tx * 8;
+                if (cols > 8) cols = 8;
+                for (uint32_t z = 0; z < 8 && tz * 8 + z < depth; ++z)
+                    for (uint32_t y = 0; y < 8 && ty * 8 + y < h; ++y) {
+                        size_t n = (size_t)cols * 8;
+                        struct iovec local = {row, n};
+                        struct iovec remote = {(void *)(src + (uint64_t)(tz * 8 + z) * slice_pitch +
+                            (uint64_t)(ty * 8 + y) * row_pitch + (uint64_t)tx * 64), n};
+                        ssize_t got;
+                        do {
+                            got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+                        } while (got < 0 && errno == EINTR);
+                        if (got != (ssize_t)n) return E_INVALIDARG;
+                        for (uint32_t x = 0; x < cols; ++x)
+                            memcpy(tile + xg_volume_4k_offset(x, y, z), row + x * 8, 8);
+                    }
+                uint64_t off = (((uint64_t)tz * ny + ty) * nx + tx) * 4096;
+                if (!xg_copy_span((void *)(dst + off), tile, sizeof(tile)))
+                    return E_INVALIDARG;
+            }
+    log_info("XG volume copy: %ux%ux%u format=%u layout=%#x bytes=%#llx total=%#llx (GFX10 thick non-XOR)",
+        w, h, depth, d->format, d->layout,
+        (unsigned long long)((uint64_t)w * h * depth * 8), (unsigned long long)total);
+    return S_OK;
+}
+
 static int32_t PE_MS_ABI texture_computer_copy_into(
     struct xg_texture_computer *self, void *destination, uint32_t plane,
     uint32_t subresource, const void *source, uint32_t row_pitch,
@@ -850,6 +938,15 @@ static int32_t PE_MS_ABI texture_computer_copy_into(
     xg_dump_texture_source(self, source, plane, subresource, row_pitch, slice_pitch);
     errno = saved_errno;
 
+    if (self->desc.dimension == 4 && self->desc.layout == 0x105) {
+        int32_t hr = xg_copy_volume_rgba16(&self->desc, destination, plane,
+            subresource, source, row_pitch, slice_pitch);
+        if (hr != S_OK) {
+            log_err("XG volume copy: failed HRESULT=%#x (destination may be partially modified)", (unsigned)hr);
+            PATCH_RETURN_ERROR(hr);
+        }
+        return S_OK;
+    }
     struct xg_texture_layout l;
     if (!xg_compute_texture_layout(&self->desc, &l)) {
         xg_log_unsupported("CopyIntoSubresource", &self->desc);
@@ -884,12 +981,16 @@ static int32_t PE_MS_ABI texture_computer_copy_into(
     if (src_base < dst_base + l.total_size && dst_base < src_base + source_span)
         PATCH_RETURN_ERROR(E_INVALIDARG);
 
+    uint8_t *tile_data = NULL;
     if (l.tiled && self->desc.layout != 0x10a) {
         unsigned bits;
         const int8_t *pattern = xg_swizzle_pattern(self->desc.layout, l.block_bytes, &bits);
         if (!pattern)
             PATCH_RETURN_ERROR(E_NOTIMPL);
-        uint8_t tile_data[4096], row_data[4096];
+        uint8_t row_data[4096];
+        tile_data = malloc(l.tile_bytes);
+        if (!tile_data)
+            PATCH_RETURN_ERROR((int32_t)0x8007000eu);
         for (uint32_t ty = 0; ty < m->height_in_tiles; ++ty) {
             for (uint32_t tx = 0; tx < m->width_in_tiles; ++tx) {
                 uint32_t x0 = tx * l.tile_blocks_x, y0 = ty * l.tile_blocks_y;
@@ -959,6 +1060,7 @@ static int32_t PE_MS_ABI texture_computer_copy_into(
         }
     }
 copied:
+    free(tile_data);
     log_info("XG copy: slice=%u mip=%u offset=0x%llx bytes=0x%llx "
              "layout=%#x backing=%s total=0x%llx", slice, subresource % l.mip_levels,
              (unsigned long long)base_offset,
@@ -969,6 +1071,11 @@ copied:
     return S_OK;
 
 copy_failed:
+    {
+        int failure = errno;
+        free(tile_data);
+        errno = failure;
+    }
     log_err("XG copy: destination/source write failed subresource=%u errno=%d "
             "(destination may be partially modified)", subresource, errno);
     PATCH_RETURN_ERROR(E_INVALIDARG);

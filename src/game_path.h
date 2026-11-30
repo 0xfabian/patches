@@ -29,7 +29,7 @@ static inline const char *game_temp_root(void)
 #define GAME_WRITE_ROOT game_write_root()
 #define GAME_TEMP_ROOT game_temp_root()
 
-static int decode_game_path(const uint16_t *path, char guest[PATH_MAX])
+static int decode_guest_utf16_path(const uint16_t *path, char guest[PATH_MAX])
 {
     size_t length = 0;
 
@@ -69,6 +69,24 @@ static int decode_game_path(const uint16_t *path, char guest[PATH_MAX])
             *c = '/';
     }
 
+    return 0;
+}
+
+/* Only a configured D: mount is exposed. It is read-only. */
+static inline const char *game_decoration_root(void)
+{
+    const char *root = getenv("LOADER_GAME_DECORATION_ROOT");
+    return root && *root ? root : NULL;
+}
+
+static int validate_game_mount(const char *guest)
+{
+    if (!strncasecmp(guest, "D:/", 3)) {
+        if (game_decoration_root()) return 0;
+        log_dbg("guest D: mount not configured: \"%s\"", guest);
+        errno = ENOENT;
+        return -1;
+    }
     /* Supported Xbox mount points:
      * G:/ - Game installation and writable overlay.
      * T:/ - Local temporary storage.
@@ -83,6 +101,59 @@ static int decode_game_path(const uint16_t *path, char guest[PATH_MAX])
     log_dbg("successfully decoded guest path: \"%s\"", guest);
 
     return 0;
+}
+
+static inline int decode_game_path(const uint16_t *path, char guest[PATH_MAX])
+{
+    if (decode_guest_utf16_path(path, guest) < 0) return -1;
+    return validate_game_mount(guest);
+}
+
+/* Trust only the executable path supplied by the loader. Do not resolve an
+ * arbitrary guest path through realpath() or open it outside the mounts. */
+static inline int guest_executable_alias(const char *guest, int flags, int create,
+                                         int *matched)
+{
+    *matched = 0;
+    const char *configured = getenv("PE_LOADER_ARGV0");
+    if (!configured || !*configured) return -1;
+    int literal = strcmp(guest, configured) == 0;
+    /* Match the PE at the root of G:, as reported by GetModuleFileName.
+     * No arbitrary relative/absolute guest path is resolved on the host. */
+    const char *base = strrchr(configured, '/');
+    base = base ? base + 1 : configured;
+    if (!strncasecmp(guest, "G:/", 3)) {
+        const char *relative = guest + 3;
+        while (*relative == '/' || (relative[0] == '.' && relative[1] == '/'))
+            relative += *relative == '/' ? 1 : 2;
+        if (*base && !strcasecmp(relative, base)) literal = 1;
+    }
+    if (!literal && guest[0] != '/') return -1;
+    char *absolute = realpath(configured, NULL);
+    if (!literal && (!absolute || strcmp(guest, absolute))) {
+        free(absolute);
+        return -1;
+    }
+    *matched = 1;
+    if (create || (flags & (O_ACCMODE | O_TRUNC | O_CREAT | O_APPEND))) {
+        free(absolute);
+        errno = EACCES;
+        return -1;
+    }
+    int fd = open(absolute ? absolute : configured, flags | O_CLOEXEC | O_NOFOLLOW);
+    int failure = errno;
+    free(absolute);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+            close(fd);
+            errno = EACCES;
+            return -1;
+        }
+        log_dbg("guest executable alias: %s (read-only)", guest);
+    }
+    errno = failure;
+    return fd;
 }
 
 static const char *game_install_root(void)
@@ -166,7 +237,7 @@ static int open_game_path(const uint16_t *path, int flags, int create)
 {
     char guest[PATH_MAX];
 
-    if (decode_game_path(path, guest) < 0) {
+    if (decode_guest_utf16_path(path, guest) < 0) {
         int error = errno;
 
         log_err(
@@ -185,6 +256,11 @@ static int open_game_path(const uint16_t *path, int flags, int create)
         create
     );
 
+    int executable_matched;
+    int executable_fd = guest_executable_alias(guest, flags, create, &executable_matched);
+    if (executable_matched) return executable_fd;
+    if (validate_game_mount(guest) < 0) return -1;
+
     const char *relative = guest + 3;
 
     while (*relative == '/')
@@ -199,7 +275,12 @@ static int open_game_path(const uint16_t *path, int flags, int create)
     const char *roots[2];
     int root_count = 0;
 
-    if (temporary) {
+    if (!strncasecmp(guest, "D:/", 3)) {
+        if (writing) { errno = EACCES; return -1; }
+        const char *root = game_decoration_root();
+        if (!root) { errno = ENOENT; return -1; }
+        roots[root_count++] = root;
+    } else if (temporary) {
         /*
          * Temporary storage is independent of the game
          * installation. Both reads and writes are allowed.

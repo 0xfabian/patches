@@ -359,12 +359,22 @@ static char *guest_executable_path(void)
     if (input_path == NULL || *input_path == '\0')
         return NULL;
 
-    char *absolute_path = realpath(input_path, NULL);
+    /* The physical PE path is host configuration, not a guest filename. */
+    const char *base = strrchr(input_path, '/');
+    base = base ? base + 1 : input_path;
+    if (!*base || !strcmp(base, ".") || !strcmp(base, "..") ||
+        strchr(base, '\\') || strchr(base, ':'))
+        return NULL;
 
-    if (absolute_path != NULL)
-        return absolute_path;
-
-    return strdup(input_path);
+    size_t length = strlen(base);
+    if (length > SIZE_MAX - 4)
+        return NULL;
+    char *path = malloc(length + 4);
+    if (!path)
+        return NULL;
+    memcpy(path, "G:\\", 3);
+    memcpy(path + 3, base, length + 1);
+    return path;
 }
 
 static uint32_t PE_MS_ABI GetModuleFileNameA(void *module, char *filename, uint32_t capacity)
@@ -385,7 +395,11 @@ static uint32_t PE_MS_ABI GetModuleFileNameA(void *module, char *filename, uint3
     filename[copied] = '\0';
     free(path);
 
-    return path_length >= capacity ? capacity : (uint32_t)path_length;
+    if (path_length >= capacity) {
+        SetLastError(122); /* ERROR_INSUFFICIENT_BUFFER */
+        return capacity;
+    }
+    return (uint32_t)path_length;
 }
 
 static uint32_t PE_MS_ABI GetModuleFileNameW(void *module, uint16_t *filename, uint32_t capacity)
@@ -446,8 +460,10 @@ static uint32_t PE_MS_ABI GetModuleFileNameW(void *module, uint16_t *filename, u
     filename[written] = 0;
     free(path);
 
-    if (truncated)
+    if (truncated) {
+        SetLastError(122); /* ERROR_INSUFFICIENT_BUFFER */
         return capacity;
+    }
 
     return (uint32_t)written;
 }
