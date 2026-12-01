@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <stdbool.h>
+#include <stdio.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -15,6 +16,7 @@
 #include <host.h>
 #include <log.h>
 #include "ui_debug_frame.h"
+#include "ui_sw_raster.h"
 #include "gameinput_host.h"
 
 typedef intptr_t (PE_MS_ABI *win_wndproc_fn)(
@@ -594,22 +596,258 @@ static bool ensure_window_renderer(struct guest_window *window)
     return true;
 }
 
-/* Keep ordinary UI geometry and video presentation on SDL. */
-static void render_debug_ui(SDL_Renderer *renderer,const struct ui_debug_vertex *vertices,
-    size_t count, const SDL_FRect *viewport)
+static SDL_BlendMode debug_blend_mode(unsigned blend)
 {
-    if (!count) return;
-    SDL_Vertex *v=malloc(count*sizeof(*v));
-    if (!v) return;
-    for (size_t i=0;i<count;++i) {
-        v[i].position.x=viewport->x+vertices[i].x*viewport->w;
-        v[i].position.y=viewport->y+vertices[i].y*viewport->h;
+    if(blend==2)return SDL_BLENDMODE_NONE;
+    if(blend==1)return SDL_ComposeCustomBlendMode(SDL_BLENDFACTOR_ONE,SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,SDL_BLENDOPERATION_ADD,SDL_BLENDFACTOR_ONE,SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,SDL_BLENDOPERATION_ADD);
+    if(blend==3)return SDL_ComposeCustomBlendMode(SDL_BLENDFACTOR_SRC_ALPHA,SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,SDL_BLENDOPERATION_ADD,SDL_BLENDFACTOR_SRC_ALPHA,SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,SDL_BLENDOPERATION_ADD);
+    return SDL_BLENDMODE_BLEND;
+}
+static void debug_set_blend(SDL_Renderer *r,SDL_Texture *t,unsigned blend)
+{
+    SDL_BlendMode mode=debug_blend_mode(blend);
+    if(t){if(!SDL_SetTextureBlendMode(t,mode))SDL_SetTextureBlendMode(t,SDL_BLENDMODE_BLEND);}
+    else if(!SDL_SetRenderDrawBlendMode(r,mode))SDL_SetRenderDrawBlendMode(r,SDL_BLENDMODE_BLEND);
+}
+
+/* Keep ordinary UI geometry and video presentation on SDL. */
+static bool render_debug_geometry(SDL_Renderer *renderer,const struct ui_debug_vertex *vertices,
+    size_t count,const SDL_FRect *viewport,SDL_Texture *texture)
+{
+    if(!count)return true;
+    /* SDL copies geometry into its command queue; reuse CPU staging memory. */
+    static SDL_Vertex *scratch;static size_t capacity;
+    if(count>capacity){size_t cap=capacity?capacity:1024;while(cap<count)cap*=2;void *q=realloc(scratch,cap*sizeof(*scratch));if(!q)return false;scratch=q;capacity=cap;}
+    SDL_Vertex *v=scratch;
+    for(size_t i=0;i<count;++i) {
+        v[i].position=(SDL_FPoint){viewport->x+vertices[i].x*viewport->w,viewport->y+vertices[i].y*viewport->h};
         v[i].color=(SDL_FColor){vertices[i].r,vertices[i].g,vertices[i].b,vertices[i].a};
-        v[i].tex_coord=(SDL_FPoint){0,0};
+        v[i].tex_coord=(SDL_FPoint){vertices[i].u,vertices[i].v};
     }
-    if (!SDL_RenderGeometry(renderer,NULL,v,(int)count,NULL,0))
-        log_err("Present: SDL_RenderGeometry failed: %s",SDL_GetError());
-    free(v);
+    debug_set_blend(renderer,texture,vertices[0].blend);
+    bool ok=SDL_RenderGeometry(renderer,texture,v,(int)count,NULL,0);
+    if(!ok) log_err("Present: SDL_RenderGeometry failed: %s",SDL_GetError());
+    return ok;
+}
+
+/* Shader math not expressible by SDL texture modulation goes through a
+ * transparent premultiplied CPU layer. Preserve video and draw ordering. */
+static void render_debug_shader_layer(SDL_Renderer *renderer,const struct ui_debug_vertex *v,size_t n,const SDL_FRect *viewport)
+{
+    int width=(int)ceilf(viewport->w),height=(int)ceilf(viewport->h);
+    if(width<=0||height<=0||width>8192||height>8192)return;
+    struct ui_sw_rect bounds=ui_sw_bounds(v,n,width,height);
+    int full_w=width,full_h=height;
+    if(v->has_clip){int x0=(int)floorf(fmaxf(0,fminf(1,v->clip[0]))*width),y0=(int)floorf(fmaxf(0,fminf(1,v->clip[1]))*height);
+        int x1=(int)ceilf(fmaxf(0,fminf(1,v->clip[2]))*width),y1=(int)ceilf(fmaxf(0,fminf(1,v->clip[3]))*height);
+        if(bounds.x0<x0)bounds.x0=x0;if(bounds.y0<y0)bounds.y0=y0;if(bounds.x1>x1)bounds.x1=x1;if(bounds.y1>y1)bounds.y1=y1;}
+    width=bounds.x1-bounds.x0;height=bounds.y1-bounds.y0;
+    if(width<=0||height<=0)return;
+    static uint32_t *pixels;static size_t capacity;
+    size_t len=(size_t)width*height;
+    if(len>capacity){void *q=realloc(pixels,len*4);if(!q)return;pixels=q;capacity=len;}
+    memset(pixels,0,len*4);struct ui_sw_surface surface={pixels,width,height};
+    for(size_t i=0;i<n;i+=3)ui_sw_shader_triangle_region(&surface,v+i,full_w,full_h,bounds.x0,bounds.y0);
+    static SDL_Texture *tex;static SDL_Renderer *owner;static int tw,th;
+    if(!tex||owner!=renderer||tw!=width||th!=height){if(tex)SDL_DestroyTexture(tex);tex=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,width,height);owner=renderer;tw=width;th=height;}
+    if(!tex)return;
+    /* CPU layer is already premultiplied. Avoid an entire extra image pass. */
+    if(!SDL_SetTextureBlendMode(tex,debug_blend_mode(1))){
+        if(!SDL_SetTextureBlendMode(tex,SDL_BLENDMODE_BLEND))return;
+        for(size_t i=0;i<len;++i){uint32_t z=pixels[i];unsigned a=z>>24;if(a&&a!=255){unsigned r=((z>>16)&255)*255/a,g=((z>>8)&255)*255/a,b=(z&255)*255/a;pixels[i]=(a<<24)|((r>255?255:r)<<16)|((g>255?255:g)<<8)|(b>255?255:b);}}
+    }
+    SDL_FRect rect={viewport->x+bounds.x0*viewport->w/full_w,viewport->y+bounds.y0*viewport->h/full_h,width*viewport->w/full_w,height*viewport->h/full_h};
+    if(SDL_UpdateTexture(tex,NULL,pixels,width*4))SDL_RenderTexture(renderer,tex,NULL,&rect);
+}
+
+/* A draw's shader may be expressed entirely as native GPU modulation. */
+static bool debug_native_vertices(const struct ui_debug_vertex *v,size_t n,struct ui_debug_vertex **out,bool *baked)
+{
+    *out=NULL;*baked=false;
+    if(!n)return false;
+    enum ui_debug_mode mode=v->mode;
+    if(mode!=UI_DEBUG_SHADER_ALPHA&&mode!=UI_DEBUG_SHADER_MODULATE&&mode!=UI_DEBUG_SHADER_RGBA&&mode!=UI_DEBUG_SHADER_DITHER)return false;
+    if(mode==UI_DEBUG_SHADER_RGBA||mode==UI_DEBUG_SHADER_DITHER){
+        bool mod=true,affine=true;
+        for(size_t i=0;i<n;++i)for(unsigned c=0;c<4;++c){
+            if(v[i].add[c]!=0||v[i].mul[c]<0||v[i].mul[c]>1)mod=false;
+            float lo=v[i].add[c],hi=lo+v[i].mul[c];
+            if(!isfinite(lo)||!isfinite(hi)||lo<0||lo>1||hi<0||hi>1||v[i].add[c]!=v[0].add[c]||v[i].mul[c]!=v[0].mul[c])affine=false;
+        }
+        if(!mod&&!affine)return false;
+        *baked=!mod;
+    }
+    struct ui_debug_vertex *tmp=malloc(n*sizeof(*tmp));if(!tmp)return false;
+    memcpy(tmp,v,n*sizeof(*tmp));
+    for(size_t i=0;i<n;++i){
+        struct ui_debug_vertex *q=tmp+i;
+        if(mode==UI_DEBUG_SHADER_RGBA||mode==UI_DEBUG_SHADER_DITHER){
+            q->r=*baked?1:q->mul[0];q->g=*baked?1:q->mul[1];q->b=*baked?1:q->mul[2];q->a=(*baked?1:q->mul[3])*q->coverage;
+        }
+        if(!isfinite(q->r)||!isfinite(q->g)||!isfinite(q->b)||!isfinite(q->a)||q->r<0||q->r>1||q->g<0||q->g>1||q->b<0||q->b>1||q->a<0||q->a>1||q->u<0||q->u>1||q->v<0||q->v>1){free(tmp);return false;}
+    }
+    *out=tmp;return true;
+}
+/* The capture shares immutable snapshots across draws. Upload each at most
+ * once per frame and reuse the GPU texture for all matching batches. */
+#define DEBUG_IMAGE_CACHE_MAX 32
+#define DEBUG_IMAGE_CACHE_BYTES (128u*1024u*1024u)
+static struct {struct ui_debug_image *image;bool alpha,baked;float add[4],mul[4];SDL_Texture *tex;SDL_Renderer *owner;uint64_t stamp;size_t bytes;} debug_image_cache[DEBUG_IMAGE_CACHE_MAX];
+static size_t debug_image_cache_bytes;static uint64_t debug_image_cache_clock;
+static void debug_image_cache_evict(unsigned i)
+{
+    if(!debug_image_cache[i].tex)return;
+    SDL_DestroyTexture(debug_image_cache[i].tex);ui_debug_image_release(debug_image_cache[i].image);
+    debug_image_cache_bytes-=debug_image_cache[i].bytes;memset(&debug_image_cache[i],0,sizeof(debug_image_cache[i]));
+}
+static void debug_image_cache_put(SDL_Renderer *r,struct ui_debug_image *im,bool alpha,bool baked,const struct ui_debug_vertex *v,SDL_Texture *tex)
+{
+    size_t bytes=(size_t)im->width*im->height*4;unsigned slot;
+    if(bytes>DEBUG_IMAGE_CACHE_BYTES){SDL_DestroyTexture(tex);return;}
+    for(;;){unsigned empty=DEBUG_IMAGE_CACHE_MAX,oldest=0;uint64_t stamp=UINT64_MAX;
+        for(unsigned i=0;i<DEBUG_IMAGE_CACHE_MAX;++i){if(!debug_image_cache[i].tex){empty=i;continue;}if(debug_image_cache[i].stamp<stamp){stamp=debug_image_cache[i].stamp;oldest=i;}}
+        if(empty<DEBUG_IMAGE_CACHE_MAX&&bytes<=DEBUG_IMAGE_CACHE_BYTES-debug_image_cache_bytes){slot=empty;break;}debug_image_cache_evict(oldest);
+    }
+    atomic_fetch_add_explicit(&im->refs,1,memory_order_relaxed);
+    debug_image_cache[slot].image=im;debug_image_cache[slot].alpha=alpha;debug_image_cache[slot].baked=baked;memcpy(debug_image_cache[slot].add,v->add,16);memcpy(debug_image_cache[slot].mul,v->mul,16);debug_image_cache[slot].tex=tex;debug_image_cache[slot].owner=r;debug_image_cache[slot].stamp=++debug_image_cache_clock;debug_image_cache[slot].bytes=bytes;debug_image_cache_bytes+=bytes;
+}
+static bool render_debug_native_texture(SDL_Renderer *renderer,const struct ui_debug_vertex *v,size_t n,const SDL_FRect *viewport,SDL_Texture *existing)
+{
+    struct ui_debug_image *im=v->image;
+    struct ui_debug_vertex *tmp=NULL;bool baked=false;if(!debug_native_vertices(v,n,&tmp,&baked))return false;
+    if(existing){
+        /* Alpha-only PS ignores texture RGB. A GPU target cannot be converted
+         * into an alpha-only texture by SDL_RenderGeometry alone. */
+        bool ok=!baked&&v->mode!=UI_DEBUG_SHADER_ALPHA&&render_debug_geometry(renderer,tmp,n,viewport,existing);free(tmp);return ok;
+    }
+    if(!im||!im->width||!im->height){free(tmp);return false;}
+    bool alpha=v->mode==UI_DEBUG_SHADER_ALPHA;
+    for(unsigned i=0;i<DEBUG_IMAGE_CACHE_MAX;++i)if(debug_image_cache[i].image==im&&debug_image_cache[i].alpha==alpha&&debug_image_cache[i].baked==baked&&(!baked||(!memcmp(debug_image_cache[i].add,v->add,16)&&!memcmp(debug_image_cache[i].mul,v->mul,16)))&&debug_image_cache[i].owner==renderer){debug_image_cache[i].stamp=++debug_image_cache_clock;bool ok=render_debug_geometry(renderer,tmp,n,viewport,debug_image_cache[i].tex);free(tmp);return ok;}
+    size_t pixels=(size_t)im->width*im->height;uint8_t *rgba=NULL;
+    if(alpha||baked){
+        rgba=malloc(pixels*4);if(!rgba){free(tmp);return false;}
+        if(alpha)for(size_t i=0;i<pixels;++i){rgba[i*4]=rgba[i*4+1]=rgba[i*4+2]=255;rgba[i*4+3]=im->pixels[i*4+3];}
+        else {uint8_t lut[4][256];for(unsigned c=0;c<4;++c)for(unsigned z=0;z<256;++z)lut[c][z]=(uint8_t)ui_sw_byte(fmaf(z/255.f,v->mul[c],v->add[c]));
+            for(size_t i=0;i<pixels*4;++i)rgba[i]=lut[i&3][im->pixels[i]];}
+    }
+    SDL_Texture *tex=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_RGBA32,SDL_TEXTUREACCESS_STATIC,(int)im->width,(int)im->height);
+    bool ok=tex&&SDL_SetTextureScaleMode(tex,SDL_SCALEMODE_LINEAR)&&SDL_UpdateTexture(tex,NULL,rgba?rgba:im->pixels,(int)im->width*4);
+    if(ok){
+        ok=render_debug_geometry(renderer,tmp,n,viewport,tex);
+        debug_image_cache_put(renderer,im,alpha,baked,v,tex);tex=NULL;
+    }
+    if(tex)SDL_DestroyTexture(tex);free(rgba);free(tmp);return ok;
+}
+
+static bool debug_draw_clip(SDL_Renderer *r,const struct ui_debug_vertex *v,const SDL_FRect *vp)
+{
+    float x0=0,y0=0,x1=1,y1=1;
+    if(v->has_clip){x0=fminf(1,fmaxf(0,v->clip[0]));y0=fminf(1,fmaxf(0,v->clip[1]));x1=fminf(1,fmaxf(0,v->clip[2]));y1=fminf(1,fmaxf(0,v->clip[3]));}
+    int l=(int)ceilf(vp->x+x0*vp->w),t=(int)ceilf(vp->y+y0*vp->h),rr=(int)floorf(vp->x+x1*vp->w),bb=(int)floorf(vp->y+y1*vp->h);
+    if(rr<=l||bb<=t)return false;
+    SDL_Rect clip={l,t,rr-l,bb-t},previous;
+    if(SDL_RenderClipEnabled(r)&&SDL_GetRenderClipRect(r,&previous)&&previous.x==clip.x&&previous.y==clip.y&&previous.w==clip.w&&previous.h==clip.h)return true;
+    return SDL_SetRenderClipRect(r,&clip);
+}
+static bool debug_draw_batch(SDL_Renderer *r,const struct ui_debug_vertex *v,size_t n,const SDL_FRect *vp,SDL_Texture *source)
+{
+    if(!debug_draw_clip(r,v,vp))return false;
+    if(v->mode==UI_DEBUG_CLEAR || v->mode<UI_DEBUG_SHADER_VECTOR)return render_debug_geometry(r,v,n,vp,NULL);
+    if(v->mode!=UI_DEBUG_SHADER_VECTOR && render_debug_native_texture(r,v,n,vp,source))return true;
+    if(source&&v->mode==UI_DEBUG_SHADER_SRGB){
+        /* SDL_RenderGeometry cannot execute the nonlinear sRGB shader on
+         * an existing target. Preview copy rather than synchronous readback. */
+        return render_debug_geometry(r,v,n,vp,source);
+    }
+    if(source){static bool reported;if(!reported&&getenv("LOADER_UI_SHADER_DEBUG")){reported=true;fprintf(stderr,"UI shader target sampling requires custom shader mode=%u\n",(unsigned)v->mode);}return false;} /* no implicit GPU readback */
+    if(v->mode!=UI_DEBUG_SHADER_VECTOR&&(!v->image||!v->image->width))return false;
+    if(v->mode==UI_DEBUG_CALIBRATION&&(!v->image2||!v->image2->width))return false;
+    render_debug_shader_layer(r,v,n,vp);return true;
+}
+static size_t debug_batch_end(const struct ui_debug_vertex *v,size_t n,size_t i)
+{
+    size_t j=i+3;
+    while(j+2<n){const struct ui_debug_vertex *a=v+i,*b=v+j;
+        if(b->mode!=a->mode||b->image!=a->image||b->image2!=a->image2||b->blend!=a->blend||b->target!=a->target||b->has_clip!=a->has_clip||(a->has_clip&&memcmp(a->clip,b->clip,sizeof(a->clip))))break;
+        /* Only solid triangles may merge across draws. No reordering. */
+        if(b->draw_start&&(a->mode!=UI_DEBUG_SOLID||a->image||a->image2))break;
+        j+=3;
+    }
+    return j;
+}
+static void render_debug_ui(SDL_Renderer *renderer,const struct ui_debug_vertex *v,size_t n,const SDL_FRect *viewport)
+{
+    SDL_Rect previous;bool clipped=SDL_RenderClipEnabled(renderer);
+    if(clipped&&!SDL_GetRenderClipRect(renderer,&previous))return;
+    for(size_t i=0;i+2<n;){size_t j=debug_batch_end(v,n,i);if(v[i].mode!=UI_DEBUG_CLEAR)debug_draw_batch(renderer,v+i,j-i,viewport,NULL);i=j;}
+    SDL_SetRenderClipRect(renderer,clipped?&previous:NULL);
+}
+
+/* Replay known render passes on native SDL target textures. Each target is
+ * keyed by guest resource VA; sampling a previous pass uses its SDL texture.
+ * Downscale large surfaces to the host viewport for the debug preview. */
+#define DEBUG_TARGET_MAX 16
+struct debug_target {uint64_t address;SDL_Texture *tex;int w,h;size_t geometry;bool meaningful;};
+static struct debug_target *debug_find_target(struct debug_target *targets,size_t count,uint64_t address)
+{
+    if(!address)return NULL;for(size_t i=0;i<count;++i)if(targets[i].address==address)return targets+i;return NULL;
+}
+static struct {SDL_Renderer *owner;SDL_Texture *tex;uint64_t address,stamp;int w,h;} debug_target_pool[DEBUG_TARGET_MAX];
+static uint64_t debug_target_epoch;
+static SDL_Texture *debug_target_acquire(SDL_Renderer *r,uint64_t address,int w,int h,uint64_t epoch)
+{
+    unsigned slot=DEBUG_TARGET_MAX;uint64_t oldest=UINT64_MAX;
+    for(unsigned i=0;i<DEBUG_TARGET_MAX;++i){
+        if(debug_target_pool[i].stamp==epoch)continue;
+        if(debug_target_pool[i].tex&&debug_target_pool[i].owner==r&&debug_target_pool[i].address==address&&debug_target_pool[i].w==w&&debug_target_pool[i].h==h){slot=i;break;}
+        if(!debug_target_pool[i].tex){slot=i;oldest=0;}else if(debug_target_pool[i].stamp<oldest){slot=i;oldest=debug_target_pool[i].stamp;}
+    }
+    if(slot==DEBUG_TARGET_MAX)return NULL;
+    if(!debug_target_pool[slot].tex||debug_target_pool[slot].owner!=r||debug_target_pool[slot].w!=w||debug_target_pool[slot].h!=h){
+        if(debug_target_pool[slot].tex)SDL_DestroyTexture(debug_target_pool[slot].tex);
+        debug_target_pool[slot].tex=SDL_CreateTexture(r,SDL_PIXELFORMAT_RGBA32,SDL_TEXTUREACCESS_TARGET,w,h);
+        if(!debug_target_pool[slot].tex)return NULL;
+        SDL_SetTextureScaleMode(debug_target_pool[slot].tex,SDL_SCALEMODE_LINEAR);
+    }
+    debug_target_pool[slot].owner=r;debug_target_pool[slot].address=address;debug_target_pool[slot].w=w;debug_target_pool[slot].h=h;debug_target_pool[slot].stamp=epoch;
+    return debug_target_pool[slot].tex;
+}
+static bool render_debug_targets(SDL_Renderer *r,const struct ui_debug_frame *f,const SDL_FRect *vp)
+{
+    const char *opt=getenv("LOADER_UI_TARGET_REPLAY");if(opt&&!strcmp(opt,"0"))return false;
+    if(!f->count||f->video_count)return false;
+    struct debug_target targets[DEBUG_TARGET_MAX]={0};size_t used=0;bool ok=false;uint64_t epoch=++debug_target_epoch;
+    for(size_t i=0;i+2<f->count;){
+        const struct ui_debug_vertex *v=f->vertices+i;size_t j=debug_batch_end(f->vertices,f->count,i);
+        if(!v->target){i=j;continue;}
+        struct debug_target *target=debug_find_target(targets,used,v->target);
+        if(!target){
+            if(used==DEBUG_TARGET_MAX){i=j;continue;}
+            unsigned tw=v->target_width,th=v->target_height;if(!tw||!th){i=j;continue;}
+            float scale=fminf(1.f,fminf(vp->w/tw,vp->h/th));int width=(int)fmaxf(1,ceilf(tw*scale)),height=(int)fmaxf(1,ceilf(th*scale));
+            SDL_Texture *tex=debug_target_acquire(r,v->target,width,height,epoch);
+            if(!tex){i=j;continue;}
+            target=targets+used++;*target=(struct debug_target){v->target,tex,width,height,0,false};
+            SDL_SetTextureScaleMode(tex,SDL_SCALEMODE_LINEAR);
+            if(!SDL_SetRenderTarget(r,tex)){--used;i=j;continue;}
+            SDL_SetRenderClipRect(r,NULL);SDL_SetRenderDrawColor(r,0,0,0,0);SDL_RenderClear(r);
+        }
+        struct debug_target *source=debug_find_target(targets,used,v->source);
+        if(source==target){i=j;continue;} /* undefined feedback */
+        if(v->source&&source&&!source->meaningful){i=j;continue;}
+        if(SDL_GetRenderTarget(r)!=target->tex&&!SDL_SetRenderTarget(r,target->tex)){i=j;continue;}
+        SDL_FRect pass={0,0,(float)target->w,(float)target->h};
+        bool drawn=debug_draw_batch(r,v,j-i,&pass,source?source->tex:NULL);
+        if(drawn&&v->mode!=UI_DEBUG_CLEAR){target->meaningful=true;target->geometry+=source?source->geometry:j-i;}
+        i=j;
+    }
+    SDL_SetRenderTarget(r,NULL);SDL_SetRenderClipRect(r,NULL);
+    struct debug_target *best=debug_find_target(targets,used,f->present_address);
+    struct debug_target *largest=NULL;
+    for(size_t i=0;i<used;++i)if(targets[i].meaningful&&(!largest||targets[i].geometry>largest->geometry))largest=targets+i;
+    if(!best||!best->meaningful||(largest&&best->geometry<largest->geometry/2))best=largest;
+    if(best&&best->meaningful){SDL_SetTextureBlendMode(best->tex,SDL_BLENDMODE_NONE);ok=SDL_RenderTexture(r,best->tex,NULL,vp);}
+    return ok;
 }
 
 /* SDL's native planar texture shader supports standard YCbCr matrices,
@@ -765,6 +1003,7 @@ static void host_present_debug(void *userdata)
     SDL_FRect viewport={((float)width-w)*0.5f,((float)height-h)*0.5f,w,h};
     size_t cursor=0;
     size_t rendered_video=0;
+    if(render_debug_targets(window->renderer,&frame,&viewport))cursor=frame.count;
     for (size_t i=0;i<frame.video_count;++i) {
         const struct ui_debug_yuv_draw *draw=&frame.video[i];
         size_t before=draw->ui_before;

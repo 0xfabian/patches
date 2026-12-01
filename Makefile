@@ -11,9 +11,13 @@ LDLIBS += -lm
 SOURCES := $(filter-out src/game_file.c src/xgamesave.c,$(wildcard src/*.c))
 MODULES := $(patsubst src/%.c,%.so,$(SOURCES))
 
-.PHONY: all clean
+.PHONY: all debug clean
 
 all: $(MODULES)
+
+debug:
+	$(MAKE) clean
+	$(MAKE) CFLAGS='$(CFLAGS) -O0 -g3 -DENABLE_LOGGING' all
 
 %.so: src/%.c ../loader/include/iat_patch.h \
               ../loader/include/pe_abi.h \

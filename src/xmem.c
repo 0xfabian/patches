@@ -218,6 +218,29 @@ static void *PE_MS_ABI XMemVirtualAlloc(void *address, size_t size,
                               protection_flags, __builtin_return_address(0));
 }
 
+/* Win32 VirtualAlloc uses the same reservation tracking as VirtualFree.
+ * Support reserve and reserve+commit with the existing 64 KiB allocator.
+ * Commit-only, special allocation flags and protection modifiers are not
+ * implemented by this wrapper. */
+static void *PE_MS_ABI VirtualAlloc(void *address, size_t size,
+    uint32_t allocation_type, uint32_t protect)
+{
+    if (allocation_type != XMEM_MEM_RESERVE &&
+        allocation_type != (XMEM_MEM_RESERVE | XMEM_MEM_COMMIT))
+        return NULL;
+
+    switch (protect) {
+    case 0x01: case 0x02: case 0x04:
+    case 0x10: case 0x20: case 0x40:
+        break;
+    default:
+        return NULL;
+    }
+
+    return host_virtual_alloc(address, size, allocation_type, 0,
+                              protect, __builtin_return_address(0));
+}
+
 static __attribute__((sysv_abi, noipa)) int32_t host_allocate_physical(
     uintptr_t flags, uintptr_t *page_count, uintptr_t *pages, void *caller)
 {
@@ -233,7 +256,7 @@ static __attribute__((sysv_abi, noipa)) int32_t host_allocate_physical(
      * Both currently use the same sparse host backing.
      * Semantics of the additional 0x100 flag remain unknown.
      */
-    if ((flags != 0x280 && flags != 0x380) || !count || count > INT64_MAX / XMEM_PAGE_SIZE) {
+    if ((flags != 0x180 && flags != 0x280 && flags != 0x380) || !count || count > INT64_MAX / XMEM_PAGE_SIZE) {
         log_err("XMemAllocatePhysicalPages: unsupported flags or count");
         *page_count = 0;
         PATCH_RETURN_ERROR(0);
@@ -825,6 +848,7 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("xmem.dll", "XMemAllocatePhysicalPages", XMemAllocatePhysicalPages, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("xmem.dll", "XMemMapPhysicalPages", XMemMapPhysicalPages, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("xmem.dll", "XMemFreePhysicalPages", XMemFreePhysicalPages, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-core-memory-l1-1-0.dll", "VirtualAlloc", VirtualAlloc, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-core-memory-l1-1-0.dll", "VirtualFree", VirtualFree, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("xmem.dll", "XMemMapPhysicalPagesScatter", XMemMapPhysicalPagesScatter, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
