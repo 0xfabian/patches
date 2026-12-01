@@ -13,6 +13,7 @@
 #include <link.h>
 #include <math.h>
 #include <unistd.h>
+#include <SDL3/SDL.h>
 
 #include <iat_patch.h>
 #include <host.h>
@@ -440,7 +441,187 @@ struct stream {
     double sum_sq;
     float peak;
     FILE *capture;
+    SDL_AudioStream *playback;
+    bool playback_started;
+    uint64_t playback_dropped, playback_errors;
 };
+
+/* SDL3 is loaded dynamically so the COM patch does not need a new link rule.
+ * Keep the library and its audio-subsystem reference for the process lifetime;
+ * the window module may independently own the video subsystem. */
+#define AUDIO_API_LIST(X) \
+    X(SDL_InitSubSystem) \
+    X(SDL_GetError) \
+    X(SDL_OpenAudioDeviceStream) \
+    X(SDL_DestroyAudioStream) \
+    X(SDL_GetAudioStreamQueued) \
+    X(SDL_PutAudioStreamData) \
+    X(SDL_ResumeAudioStreamDevice) \
+    X(SDL_GetCurrentAudioDriver)
+
+static struct {
+    void *library;
+    atomic_bool ready;
+#define AUDIO_DECLARE(name) __typeof__(&name) name;
+    AUDIO_API_LIST(AUDIO_DECLARE)
+#undef AUDIO_DECLARE
+} audio_sdl;
+
+/* Only invoked on the loader's host main thread, like window initialization. */
+static void audio_sdl_initialize(void *opaque)
+{
+    (void)opaque;
+    if (audio_sdl.ready)
+        return;
+    if (!audio_sdl.library) {
+        audio_sdl.library = dlopen("libSDL3.so.0", RTLD_NOW | RTLD_LOCAL);
+        if (!audio_sdl.library)
+            audio_sdl.library = dlopen("libSDL3.so", RTLD_NOW | RTLD_LOCAL);
+        if (!audio_sdl.library) {
+            log_warn("audio: SDL3 unavailable: %s", dlerror());
+            return;
+        }
+#define AUDIO_LOAD(name) do { \
+        audio_sdl.name = (__typeof__(audio_sdl.name))dlsym(audio_sdl.library, #name); \
+        if (!audio_sdl.name) { \
+            log_warn("audio: missing SDL3 symbol %s", #name); \
+            dlclose(audio_sdl.library); \
+            audio_sdl.library = NULL; \
+            return; \
+        } \
+    } while (0);
+        AUDIO_API_LIST(AUDIO_LOAD)
+#undef AUDIO_LOAD
+    }
+    if (!audio_sdl.SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        log_warn("audio: SDL3 initialization failed: %s", audio_sdl.SDL_GetError());
+        return;
+    }
+    audio_sdl.ready = true;
+    log_info("audio: SDL3 initialized, driver=%s", audio_sdl.SDL_GetCurrentAudioDriver());
+}
+#undef AUDIO_API_LIST
+
+#define PLAYBACK_PERIOD_BYTES (FRAMES * 2u * sizeof(float))
+#define PLAYBACK_PRIME_BYTES  (3u * PLAYBACK_PERIOD_BYTES)
+#define PLAYBACK_LIMIT_BYTES  (8u * PLAYBACK_PERIOD_BYTES)
+
+/* Called before the event worker starts, with no stream lock held. */
+static void playback_open(struct stream *s)
+{
+    const char *disabled = getenv("LOADER_AUDIO_DISABLE");
+    if (disabled && !strcmp(disabled, "1"))
+        return;
+    if (!host_main_thread_invoke(audio_sdl_initialize, NULL, true) || !audio_sdl.ready) {
+        log_warn("audio: SDL3 unavailable; continuing with null output");
+        return;
+    }
+    const SDL_AudioSpec spec = {
+        .format = SDL_AUDIO_F32,
+        .channels = 2,
+        .freq = RATE,
+    };
+    s->playback = audio_sdl.SDL_OpenAudioDeviceStream(
+        SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    s->playback_started = false;
+    s->playback_dropped = s->playback_errors = 0;
+    if (!s->playback) {
+        log_warn("audio: cannot open SDL3 playback: %s", audio_sdl.SDL_GetError());
+        return;
+    }
+    log_info("audio: SDL3 playback opened, float32 stereo %u Hz mask=%#x", RATE, s->mask);
+}
+
+/* Caller holds the stream lock. Destroying the convenience stream also closes
+ * its logical playback device. No SDL callback ever accesses guest objects. */
+static void playback_close(struct stream *s)
+{
+    if (s->playback) {
+        audio_sdl.SDL_DestroyAudioStream(s->playback);
+        s->playback = NULL;
+    }
+    s->playback_started = false;
+}
+
+/* Static speaker masks, not WAVEFORMATEXTENSIBLE channel-mask values.
+ * Stereo is exact; other supported static layouts are approximately downmixed. */
+static void stereo_weights(uint32_t type, double *left, double *right)
+{
+    *left = *right = 0;
+    switch (type) {
+    case 0x2: *left = 1; break;       /* front left */
+    case 0x4: *right = 1; break;      /* front right */
+    case 0x8: *left = *right = 0.70710678; break; /* center */
+    case 0x10: *left = *right = 0.25; break; /* LFE */
+    case 0x20: case 0x80: case 0x200: case 0x800:
+    case 0x2000: case 0x8000:
+        *left = 0.70710678; break;
+    case 0x40: case 0x100: case 0x400: case 0x1000:
+    case 0x4000: case 0x10000:
+        *right = 0.70710678; break;
+    case 0x20000: *left = *right = 0.5; break; /* back center */
+    }
+}
+
+static void playback_mix(struct stream *s, float stereo[FRAMES][2])
+{
+    double mix[FRAMES][2] = {0};
+    for (struct audio_object *a = s->objects; a; a = a->next) {
+        if (!a->active || !a->requested)
+            continue;
+        double left, right;
+        stereo_weights(a->type, &left, &right);
+        left *= a->volume;
+        right *= a->volume;
+        uint32_t n = a->valid_frames < FRAMES ? a->valid_frames : FRAMES;
+        for (uint32_t i = 0; i < n; ++i) {
+            float x = a->samples[i];
+            if (!isfinite(x))
+                continue;
+            mix[i][0] += (double)x * left;
+            mix[i][1] += (double)x * right;
+        }
+    }
+    for (unsigned i = 0; i < FRAMES; ++i)
+        for (unsigned c = 0; c < 2; ++c) {
+            double x = mix[i][c];
+            stereo[i][c] = (float)(x > 1.0 ? 1.0 : x < -1.0 ? -1.0 : x);
+        }
+}
+
+/* Called from EndUpdatingAudioObjects with the lock held. SDL copies the
+ * interleaved PCM; the guest can immediately reuse its mono buffers. */
+static void playback_period(struct stream *s)
+{
+    if (!s->playback)
+        return;
+    int queued = audio_sdl.SDL_GetAudioStreamQueued(s->playback);
+    if (queued < 0)
+        goto error;
+    /* Avoid unbounded latency if the guest submits faster than the device. */
+    if ((unsigned)queued > PLAYBACK_LIMIT_BYTES - PLAYBACK_PERIOD_BYTES) {
+        if (++s->playback_dropped == 1 || s->playback_dropped % 100 == 0)
+            log_warn("audio: SDL3 queue full, dropped periods=%llu queued=%d",
+                     (unsigned long long)s->playback_dropped, queued);
+        /* A paused device must still get a chance to resume after a failure. */
+    } else {
+        float stereo[FRAMES][2];
+        playback_mix(s, stereo);
+        if (!audio_sdl.SDL_PutAudioStreamData(s->playback, stereo, sizeof(stereo)))
+            goto error;
+        queued += sizeof(stereo);
+    }
+    if (!s->playback_started && (unsigned)queued >= PLAYBACK_PRIME_BYTES) {
+        if (!audio_sdl.SDL_ResumeAudioStreamDevice(s->playback))
+            goto error;
+        s->playback_started = true;
+        log_info("audio: SDL3 playback started, queued=%d bytes", queued);
+    }
+    return;
+error:
+    if (++s->playback_errors == 1 || s->playback_errors % 100 == 0)
+        log_warn("audio: SDL3 playback error: %s", audio_sdl.SDL_GetError());
+}
 
 /* Optional capture of the raw submitted stereo PCM, before volume scaling.
  * A separate file per stream avoids mixing unrelated streams. Missing channels
@@ -540,6 +721,7 @@ static int32_t PE_MS_ABI stream_stop(struct stream *s)
     }
     pthread_mutex_lock(&s->lock);
     s->updating = 0;
+    playback_close(s);
     pthread_mutex_unlock(&s->lock);
     return OK;
 }
@@ -552,9 +734,17 @@ static int32_t PE_MS_ABI stream_start(struct stream *s)
         pthread_join(s->worker, NULL);
         s->worker_valid = 0;
     }
+    /* A previous event-worker failure may have left a playback stream open. */
+    pthread_mutex_lock(&s->lock);
+    playback_close(s);
+    pthread_mutex_unlock(&s->lock);
+    playback_open(s);
     atomic_store(&s->running, 1);
     if (pthread_create(&s->worker, NULL, audio_worker, s)) {
         atomic_store(&s->running, 0);
+        pthread_mutex_lock(&s->lock);
+        playback_close(s);
+        pthread_mutex_unlock(&s->lock);
         return (int32_t)0x80004005u;
     }
     s->worker_valid = 1;
@@ -636,6 +826,7 @@ static int32_t PE_MS_ABI stream_end(struct stream *s)
         return ORDER;
     }
     capture_period(s);
+    playback_period(s);
     for (struct audio_object *a = s->objects; a; a = a->next) {
         if (a->active && a->requested) {
             for (uint32_t i = 0; i < a->valid_frames; i++) {
