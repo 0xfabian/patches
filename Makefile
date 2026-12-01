@@ -8,7 +8,7 @@ CPPFLAGS += -isystem ../loader/include
 LDFLAGS += -shared -pthread
 LDLIBS += -lm
 
-SOURCES := $(filter-out src/game_file.c src/xgamesave.c src/gpu_backend.c,$(wildcard src/*.c))
+SOURCES := $(filter-out src/game_file.c src/xgamesave.c src/native_gpu.c,$(wildcard src/*.c))
 MODULES := $(patsubst src/%.c,%.so,$(SOURCES))
 
 .PHONY: all debug clean
@@ -55,7 +55,7 @@ window.so: LDLIBS += $(shell pkg-config --libs sdl3)
 
 # D3D12 graphics backend
 d3d12_xs.so: CPPFLAGS += $(shell pkg-config --cflags libvkd3d libvkd3d-utils | sed 's/-I/-isystem /g')
-d3d12_xs.so: LDLIBS += $(shell pkg-config --libs libvkd3d libvkd3d-utils)
+d3d12_xs.so: LDLIBS += $(shell pkg-config --libs libvkd3d libvkd3d-utils vulkan) -ldl
 
 crt_stdio.so crt_time.so: CFLAGS += -Wno-format-nonliteral
 
@@ -86,12 +86,10 @@ build/replacement_ps.dxbc: shaders/replacement.hlsl
 build/replacement_shaders.h: build/replacement_vs.dxbc build/replacement_ps.dxbc
 	$(PYTHON) -c 'from pathlib import Path; print("\n".join("static const unsigned char replacement_"+s+"[]={"+",".join(str(x) for x in Path("build/replacement_"+s+".dxbc").read_bytes())+"};" for s in ("vs","ps")))' > $@.tmp
 	mv $@.tmp $@
-d3d12_xs.so: src/d3d12_xs.c src/gpu_backend.c src/gpu_backend.h src/ui_debug_frame.h build/replacement_shaders.h ../loader/include/iat_patch.h ../loader/include/pe_abi.h ../loader/include/host.h
-	$(CC) $(CPPFLAGS) -Ibuild $(CFLAGS) $(LDFLAGS) -o $@ src/d3d12_xs.c src/gpu_backend.c $(LDLIBS)
-window.so: src/gpu_backend.h src/ui_debug_frame.h
+d3d12_xs.so: src/d3d12_xs.c src/native_gpu.c src/native_gpu.h src/native_xbox.inc build/replacement_shaders.h ../loader/include/iat_patch.h ../loader/include/pe_abi.h ../loader/include/host.h
+	$(CC) $(CPPFLAGS) -Ibuild $(CFLAGS) $(LDFLAGS) -o $@ src/d3d12_xs.c src/native_gpu.c $(LDLIBS)
 
-# Standalone renderer validation, independent of the loader headers and game.
 .PHONY: gpu-smoke
 gpu-smoke: build/gpu-smoke
-build/gpu-smoke: tests/gpu_smoke.c src/gpu_backend.c src/gpu_backend.h src/ui_debug_frame.h build/replacement_shaders.h
-	$(CC) $(CFLAGS) -Isrc -Ibuild $(shell pkg-config --cflags libvkd3d libvkd3d-utils | sed 's/-I/-isystem /g') -o $@ tests/gpu_smoke.c src/gpu_backend.c $(shell pkg-config --libs libvkd3d libvkd3d-utils) -lm -pthread
+build/gpu-smoke: tests/gpu_smoke.c src/native_gpu.c src/native_gpu.h build/replacement_shaders.h
+	$(CC) $(CFLAGS) -DNG_TEST -Isrc -Ibuild $(shell pkg-config --cflags libvkd3d libvkd3d-utils | sed 's/-I/-isystem /g') -o $@ tests/gpu_smoke.c src/native_gpu.c $(shell pkg-config --libs libvkd3d libvkd3d-utils vulkan) -ldl -lm -pthread

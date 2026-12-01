@@ -1,38 +1,36 @@
-/* Standalone test: no loader, guest executable, SDL or game data required. */
+/* Exercise the exact native command recorder and shader used by the title.
+ * No SDL, loader ABI, guest code or proprietary assets required. */
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include "gpu_backend.h"
-
-static bool check_frame(struct ui_debug_frame *f, unsigned channel)
+#include "native_gpu.h"
+struct vertex {float x,y,z;uint32_t color;float u,v;};
+static bool draw(struct ng_queue *q,struct ng_image *target,bool indexed)
 {
-    struct gpu_frame_pixels p={0};
-    if(!guest_gpu_render_frame(f,64,64,&p)) {
-        fputs("GPU smoke: native frame submission failed\n",stderr);return false;
-    }
-    const unsigned char *center=p.pixels+((size_t)(p.height/2)*p.width+p.width/2)*4;
-    unsigned char rgba[4];memcpy(rgba,center,4);
-    bool ok=rgba[channel]>=230&&rgba[(channel+1)%3]<=20&&rgba[(channel+2)%3]<=20;
-    printf("GPU smoke: center RGBA = %u %u %u %u (%s)\n",rgba[0],rgba[1],rgba[2],rgba[3],ok?"PASS":"FAIL");
-    free(p.pixels);return ok;
+    const struct vertex verts[]={{-.8f,.8f,0,indexed?0xffffffffu:0xff0000ffu,.5f,.5f},{.8f,.8f,0,indexed?0xffffffffu:0xff0000ffu,.5f,.5f},{0,-.8f,0,indexed?0xffffffffu:0xff0000ffu,.5f,.5f}};
+    struct ng_record *r=ng_record_create(0);if(!r)return false;
+    struct ng_image *tex=NULL;
+    struct ng_draw d={.target=target,.viewport={0,0,64,64,0,1},.scissor={0,0,64,64},.blend=2,.topology=4,.count=3,.instances=1,.mode=indexed?7:1,.stride=sizeof(struct vertex),.indexed=indexed,.index_format=57};
+    bool ok=false;const float clear[]={0,0,0,1};
+    if(!ng_clear(r,target,clear,0,NULL))goto out;
+    d.vb=ng_upload(r,sizeof(verts));d.constants=ng_upload(r,128);if(!d.vb.va||!d.constants.va)goto out;
+    memcpy(d.vb.cpu,verts,sizeof(verts));float *c=d.constants.cpu;
+    if(indexed){
+        c[0]=c[5]=c[10]=c[15]=c[16]=c[21]=c[26]=c[31]=1;
+        const uint16_t ids[]={0,1,2};d.ib=ng_upload(r,sizeof(ids));if(!d.ib.va)goto out;memcpy(d.ib.cpu,ids,sizeof(ids));
+        const unsigned char green[]={0,255,0,255,0,255,0,255,0,255,0,255,0,255,0,255};
+        struct ng_image_desc desc={.address=123,.width=2,.height=2,.format=28,.levels=1,.layers=1,.samples=1};
+        tex=ng_texture(r,&desc,green,sizeof(green),8);if(!tex)goto out;d.textures[0].image=tex;
+    }else c[0]=c[1]=c[2]=c[3]=1;
+    if(!ng_draw(r,&d)||!ng_record_close(r)||!ng_record_submit(q,r)||!ng_queue_idle(q))goto out;
+    unsigned char rgba[4];if(!ng_test_pixel(q,target,32,32,rgba))goto out;
+    unsigned ch=indexed?1:0;ok=rgba[ch]>=230&&rgba[1-ch]<=20&&rgba[2]<=20;
+    printf("Native %s: center RGBA = %u %u %u %u (%s)\n",indexed?"indexed texture":"raw triangle",rgba[0],rgba[1],rgba[2],rgba[3],ok?"PASS":"FAIL");
+out:ng_image_release(tex);ng_record_release(r);return ok;
 }
 int main(void)
 {
-    struct ui_debug_vertex v[3]={0};
-    const float xy[3][2]={{0.1f,0.1f},{0.9f,0.1f},{0.5f,0.9f}};
-    for(unsigned i=0;i<3;i++)v[i]=(struct ui_debug_vertex){.x=xy[i][0],.y=xy[i][1],.r=1,.a=1,.coverage=1,.opacity=1,.target=1,.target_width=64,.target_height=64,.blend=2,.mode=UI_DEBUG_SOLID};
-    v[0].draw_start=true;
-    struct ui_debug_frame f={.vertices=v,.count=3,.present_address=1};
-    if(!check_frame(&f,0))return 1;
-    struct ui_debug_image *im=calloc(1,sizeof(*im)+16);if(!im)return 1;
-    atomic_init(&im->refs,1);im->width=im->height=2;
-    for(unsigned i=0;i<4;i++){im->pixels[i*4+1]=255;im->pixels[i*4+3]=255;}
-    for(unsigned i=0;i<3;i++){
-        v[i].r=v[i].g=v[i].b=v[i].a=1;v[i].mode=UI_DEBUG_SHADER_MODULATE;v[i].u=v[i].v=0.5f;v[i].image=im;
-        v[i].gpu_indexed=true;v[i].gpu_index=(uint16_t)i;v[i].gpu_transform=true;
-        v[i].guest_xy[0]=2*xy[i][0]-1;v[i].guest_xy[1]=1-2*xy[i][1];
-        v[i].position_rows[0]=1;v[i].position_rows[5]=1;v[i].gpu_viewport[2]=v[i].gpu_viewport[3]=1;
-    }
-    bool ok=check_frame(&f,1);ui_debug_image_release(im);
-    return ok?0:1;
+    if(!ng_init(true))return 1;
+    struct ng_queue *q=ng_queue_create(0);struct ng_image_desc desc={.width=64,.height=64,.format=28,.flags=1,.levels=1,.layers=1,.samples=1};
+    struct ng_image *target=ng_image_create(&desc);bool ok=q&&target&&draw(q,target,false)&&draw(q,target,true);
+    ng_image_release(target);ng_queue_destroy(q);return ok?0:1;
 }

@@ -15,7 +15,7 @@
 #include <sys/uio.h>
 #include <pthread.h>
 #include <math.h>
-#include "ui_debug_frame.h"
+#include "native_gpu.h"
 
 #include <vkd3d.h>
 #include <vkd3d_utils.h>
@@ -526,97 +526,6 @@ _Static_assert(sizeof(struct d3d12_command_queue_desc) == 16, "Queue descriptor 
 _Static_assert(sizeof(struct d3d12_command_queue_desc_x) == 32, "Xbox queue descriptor layout");
 
 /* Host-side preview data; never exposed as a guest resource. */
-#define UI_DEBUG_MAX_VERTICES (1u << 20)
-struct ui_debug_buffer {
-    struct ui_debug_vertex *vertices;
-    size_t count, capacity, image_bytes;
-    uint64_t present_address;
-    struct ui_debug_yuv_draw video[UI_DEBUG_MAX_VIDEO_DRAWS];
-    size_t video_count;
-};
-
-static void ui_debug_buffer_clear(struct ui_debug_buffer *b)
-{
-    for (size_t i = 0; i < b->video_count; ++i)
-        ui_debug_yuv_free(&b->video[i]);
-    b->video_count = 0;
-    ui_debug_vertices_release(b->vertices,b->count);
-    b->count = 0; b->image_bytes=0;
-}
-
-static void ui_debug_buffer_destroy(struct ui_debug_buffer *b)
-{
-    ui_debug_buffer_clear(b);
-    free(b->vertices);
-    *b = (struct ui_debug_buffer){0};
-}
-
-static pthread_mutex_t ui_debug_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct ui_debug_buffer ui_debug_ready;
-static bool ui_debug_ready_valid;
-
-static bool ui_debug_reserve(struct ui_debug_buffer *b, size_t extra)
-{
-    if (extra > UI_DEBUG_MAX_VERTICES - b->count) return false;
-    size_t needed = b->count + extra;
-    if (needed <= b->capacity) return true;
-    size_t cap = b->capacity ? b->capacity : 1024;
-    while (cap < needed) cap *= 2;
-    void *p = realloc(b->vertices, cap * sizeof(*b->vertices));
-    if (!p) return false;
-    b->vertices = p;
-    b->capacity = cap;
-    return true;
-}
-
-/* Called on the host SDL thread; transfers ownership to the caller. */
-bool guest_window_take_debug_frame(struct ui_debug_frame *frame)
-{
-    if (!frame) return false;
-    *frame = (struct ui_debug_frame){0};
-    pthread_mutex_lock(&ui_debug_lock);
-    bool ready = ui_debug_ready_valid;
-    if (ready) {
-        frame->vertices = ui_debug_ready.vertices;
-        frame->count = ui_debug_ready.count;
-        frame->present_address = ui_debug_ready.present_address;
-        frame->video_count = ui_debug_ready.video_count;
-        memcpy(frame->video, ui_debug_ready.video,
-               frame->video_count * sizeof(frame->video[0]));
-        ui_debug_ready = (struct ui_debug_buffer){0};
-        ui_debug_ready_valid = false;
-    }
-    pthread_mutex_unlock(&ui_debug_lock);
-    return ready;
-}
-
-/* Compatibility for consumers that only want the old UI geometry. */
-bool guest_window_take_ui_frame(struct ui_debug_vertex **vertices, size_t *count)
-{
-    if (!vertices || !count) return false;
-    struct ui_debug_frame frame;
-    bool ready = guest_window_take_debug_frame(&frame);
-    *vertices = frame.vertices;
-    *count = frame.count;
-    /* Legacy consumer cannot own image snapshots. Return solid geometry only. */
-    ui_debug_vertices_release(frame.vertices,frame.count);
-    for (size_t i=0;i<frame.count;++i) {
-        frame.vertices[i].image=NULL; frame.vertices[i].image2=NULL; frame.vertices[i].image_owner=false;
-        if (frame.vertices[i].mode >= UI_DEBUG_SHADER_RGBA) frame.vertices[i].a=0;
-        else if(frame.vertices[i].mode==UI_DEBUG_SHADER_VECTOR) {
-            struct ui_debug_vertex *v=&frame.vertices[i];
-            v->r=fminf(1,fmaxf(0,fmaf(v->r,v->mul[0],v->add[0])));
-            v->g=fminf(1,fmaxf(0,fmaf(v->g,v->mul[1],v->add[1])));
-            v->b=fminf(1,fmaxf(0,fmaf(v->b,v->mul[2],v->add[2])));
-            v->a=fminf(1,fmaxf(0,fmaf(v->a,v->mul[3],v->add[3])))*v->coverage;
-        }
-        frame.vertices[i].mode=UI_DEBUG_SOLID;
-    }
-    frame.vertices = NULL; frame.count=0;
-    ui_debug_frame_free(&frame);
-    return ready;
-}
-
 struct xbox_fence;
 struct queue_submission_list;
 enum queue_job_kind { QUEUE_JOB_EXECUTE, QUEUE_JOB_SIGNAL, QUEUE_JOB_PRESENT };
@@ -629,15 +538,14 @@ struct queue_job {
     uint64_t token, present_address, fence_value;
     struct xbox_fence *fence;
     bool has_plane;
+    struct ng_image *present_image;
 };
 
 struct xbox_command_queue {
     struct com_object base;
     struct d3d12_command_queue_desc_x desc;
     bool is_extended;
-    struct ui_debug_buffer ui_pending;
-    uint64_t ui_token;
-    bool ui_has_token;
+    struct ng_queue *native;
     pthread_mutex_t work_lock;
     pthread_cond_t work_ready;
     pthread_t worker;
@@ -648,7 +556,7 @@ struct xbox_command_queue {
 
 static void *queue_worker_main(void *arg);
 static void queue_job_free(struct queue_job *job);
-static void queue_publish_present(struct xbox_command_queue *,bool,uint64_t,uint64_t);
+static void queue_publish_present(struct xbox_command_queue *,struct ng_image *);
 
 static bool queue_enqueue(struct xbox_command_queue *queue,struct queue_job *job)
 {
@@ -661,14 +569,14 @@ static bool queue_enqueue(struct xbox_command_queue *queue,struct queue_job *job
     return true;
 }
 
-static void ui_debug_queue_destroy(struct com_object *object)
+static void native_queue_destroy(struct com_object *object)
 {
     struct xbox_command_queue *queue = (struct xbox_command_queue *)object;
     pthread_mutex_lock(&queue->work_lock);queue->work_stop=true;
     pthread_cond_signal(&queue->work_ready);pthread_mutex_unlock(&queue->work_lock);
     pthread_join(queue->worker,NULL);
     pthread_cond_destroy(&queue->work_ready);pthread_mutex_destroy(&queue->work_lock);
-    ui_debug_buffer_destroy(&queue->ui_pending);
+    ng_queue_destroy(queue->native);
 }
 
 struct xbox_fence {
@@ -1037,10 +945,12 @@ static int32_t create_queue(struct xbox_device *device,
 
     queue->desc = *desc;
     queue->is_extended = is_extended;
-    if(pthread_mutex_init(&queue->work_lock,NULL)!=0){com_release(&queue->base);return E_FAIL;}
-    if(pthread_cond_init(&queue->work_ready,NULL)!=0){pthread_mutex_destroy(&queue->work_lock);com_release(&queue->base);return E_FAIL;}
-    if(pthread_create(&queue->worker,NULL,queue_worker_main,queue)!=0){pthread_cond_destroy(&queue->work_ready);pthread_mutex_destroy(&queue->work_lock);com_release(&queue->base);return E_FAIL;}
-    queue->base.destroy = ui_debug_queue_destroy;
+    queue->native=ng_queue_create(desc->base.type);
+    if(!queue->native){com_release(&queue->base);return E_FAIL;}
+    if(pthread_mutex_init(&queue->work_lock,NULL)!=0){ng_queue_destroy(queue->native);com_release(&queue->base);return E_FAIL;}
+    if(pthread_cond_init(&queue->work_ready,NULL)!=0){pthread_mutex_destroy(&queue->work_lock);ng_queue_destroy(queue->native);com_release(&queue->base);return E_FAIL;}
+    if(pthread_create(&queue->worker,NULL,queue_worker_main,queue)!=0){pthread_cond_destroy(&queue->work_ready);pthread_mutex_destroy(&queue->work_lock);ng_queue_destroy(queue->native);com_release(&queue->base);return E_FAIL;}
+    queue->base.destroy = native_queue_destroy;
 
     COM_METHOD(&queue->base, 16, queue_signal);
     COM_METHOD(&queue->base, 18, queue_get_timestamp_frequency);
@@ -1526,15 +1436,8 @@ struct discovery_graphics_state {
     uint32_t predicate_operation;
 };
 
-/* A draw records addresses and ordering, not a CPU copy of video memory.
- * The textures and CBs are read on submission after preceding GPU writes. */
-struct yuv_debug_record {
-    uint64_t tables[DISCOVERY_ROOT_SLOTS];
-    size_t table_count, write_before, ui_before;
-    struct discovery_buffer_view vb;
-    uint32_t first_vertex;
-};
-
+/* Native command segments are split only at emulated host memory operations. */
+struct native_segment { size_t before; struct ng_record *record; };
 struct xbox_command_list {
     struct com_object base;
 
@@ -1562,77 +1465,18 @@ struct xbox_command_list {
     bool slot_75_enabled;
 
     uint64_t compute_unit_mask;
-    struct ui_debug_buffer ui_recorded;
-    struct yuv_debug_record video_recorded[UI_DEBUG_MAX_VIDEO_DRAWS];
-    size_t video_recorded_count;
+    struct native_segment *segments;
+    size_t segment_count,segment_capacity;
+    bool native_error;
 };
 
-/* Host preview registry of the resource VAs written through RTVs. */
-static pthread_mutex_t ui_target_lock=PTHREAD_MUTEX_INITIALIZER;
-static struct {uint64_t va;unsigned w,h;} ui_target_registry[256];
-static unsigned ui_target_cursor;
-static bool ui_target_lookup(uint64_t va,unsigned *w,unsigned *h)
-{
-    if(!va)return false;
-    bool found=false;pthread_mutex_lock(&ui_target_lock);
-    for(unsigned i=0;i<256;++i)if(ui_target_registry[i].va==va){if(w)*w=ui_target_registry[i].w;if(h)*h=ui_target_registry[i].h;found=true;break;}
-    pthread_mutex_unlock(&ui_target_lock);return found;
-}
-static void ui_target_register(uint64_t va,unsigned w,unsigned h)
-{
-    if(!va||!w||!h||w>8192||h>8192)return;
-    pthread_mutex_lock(&ui_target_lock);unsigned i;
-    for(i=0;i<256;++i)if(ui_target_registry[i].va==va)break;
-    if(i==256)i=ui_target_cursor++%256;
-    ui_target_registry[i].va=va;ui_target_registry[i].w=w;ui_target_registry[i].h=h;
-    pthread_mutex_unlock(&ui_target_lock);
-}
-static void ui_target_unregister(uint64_t va)
-{
-    pthread_mutex_lock(&ui_target_lock);
-    for(unsigned i=0;i<256;++i)if(ui_target_registry[i].va==va)ui_target_registry[i].va=0;
-    pthread_mutex_unlock(&ui_target_lock);
-}
-
-/* Snapshot the first RTV's guest VA, not its transient descriptor handle. */
-static uint8_t ui_pipeline_blend(const void *p);
-static void ui_mark_draw(struct xbox_command_list *list, size_t first)
-{
-    struct ui_debug_buffer *b=&list->ui_recorded;
-    const struct discovery_graphics_state *g=&list->graphics;
-    if(first>=b->count) return;
-    uint64_t target=0;
-    if(g->render_target_count) page_mapping_read(&target,g->render_targets[0],sizeof(target));
-    const struct discovery_viewport *vp=&g->viewports[0];
-    bool valid_vp=g->viewport_count && isfinite(vp->x)&&isfinite(vp->y)&&isfinite(vp->width)&&isfinite(vp->height)&&vp->width>=1&&vp->height>=1&&vp->width<=8192&&vp->height<=8192;
-    unsigned width=0,height=0;
-    bool registered=ui_target_lookup(target,&width,&height);
-    if(!registered && valid_vp){width=(unsigned)ceilf(vp->width);height=(unsigned)ceilf(vp->height);}
-    /* Unknown target AND viewport: retain the captured normalized coordinates,
-     * but do not invent a 4K target or divide by zero. */
-    float vw=valid_vp?vp->width:(float)width,vh=valid_vp?vp->height:(float)height;
-    uint8_t blend=ui_pipeline_blend(list->pipeline_state);
-    b->vertices[first].draw_start=true;
-    for(size_t i=first;i<b->count;++i) {
-        struct ui_debug_vertex *v=&b->vertices[i];
-        v->target=target;v->target_width=width;v->target_height=height;v->blend=v->mode==UI_DEBUG_CLEAR?2:blend;
-        if(v->image) v->source=v->image->address;
-        if(v->image2) v->source2=v->image2->address;
-        v->gpu_viewport[0]=v->gpu_viewport[1]=0;
-        v->gpu_viewport[2]=v->gpu_viewport[3]=1;
-        if(valid_vp && width && height) {
-            v->x=(vp->x+v->x*vw)/width;v->y=(vp->y+v->y*vh)/height;
-            v->gpu_viewport[0]=vp->x/width;v->gpu_viewport[1]=vp->y/height;
-            v->gpu_viewport[2]=vw/width;v->gpu_viewport[3]=vh/height;
-        }
-        if(g->scissor_count && width && height) {
-            const struct d3d12_rect *r=&g->scissors[0];
-            v->has_clip=true;v->clip[0]=(float)r->left/width;v->clip[1]=(float)r->top/height;
-            v->clip[2]=(float)r->right/width;v->clip[3]=(float)r->bottom/height;
-        }
-    }
-}
-
+static void native_draw_guest(struct xbox_command_list *,bool,uint32_t,uint32_t,uint32_t,int32_t,uint32_t);
+static void native_clear_guest(struct xbox_command_list *,uintptr_t,const float *,uint32_t,const struct d3d12_rect *);
+static void native_clear_depth_guest(struct xbox_command_list *,uintptr_t,uint32_t,float,uint8_t,uint32_t,const struct d3d12_rect *);
+static void native_segments_free(struct xbox_command_list *l){for(size_t i=0;i<l->segment_count;i++)ng_record_release(l->segments[i].record);free(l->segments);l->segments=NULL;l->segment_count=l->segment_capacity=0;l->native_error=false;}
+static bool native_segments_close(struct xbox_command_list *l){for(size_t i=0;i<l->segment_count;i++)if(!ng_record_close(l->segments[i].record))return false;return !l->native_error;}
+static struct ng_record *native_record(struct xbox_command_list *l){if(l->closed||l->native_error||l->desc.type!=0)return NULL;if(l->segment_count&&l->segments[l->segment_count-1].before==l->write_count)return l->segments[l->segment_count-1].record;
+ if(l->segment_count==l->segment_capacity){size_t cap=l->segment_capacity?l->segment_capacity*2:4;void *p=realloc(l->segments,cap*sizeof(*l->segments));if(!p){l->native_error=true;return NULL;}l->segments=p;l->segment_capacity=cap;}struct ng_record *r=ng_record_create(l->desc.type);if(!r){l->native_error=true;return NULL;}l->segments[l->segment_count++]=(struct native_segment){l->write_count,r};return r;}
 static void command_list_reset_discovery_state(struct xbox_command_list *list)
 {
     memset(&list->graphics, 0, sizeof(list->graphics));
@@ -1648,7 +1492,7 @@ static void command_list_destroy(struct com_object *object)
 
     if (list->writes)
         free(list->writes);
-    ui_debug_buffer_destroy(&list->ui_recorded);
+    native_segments_free(list);
 
     if (list->allocator != NULL)
         com_release(&list->allocator->base);
@@ -1665,7 +1509,7 @@ static int32_t PE_MS_ABI command_list_close(
 
     list->closed = true;
 
-    return S_OK;
+    return native_segments_close(list)?S_OK:E_FAIL;
 }
 
 static int32_t PE_MS_ABI command_list_reset_x(
@@ -1688,8 +1532,7 @@ static int32_t PE_MS_ABI command_list_reset_x(
     list->descriptor_heap_count = 0;
     memset(list->descriptor_heaps, 0, sizeof(list->descriptor_heaps));
     list->write_count = 0;
-    ui_debug_buffer_clear(&list->ui_recorded);
-    list->video_recorded_count = 0;
+    native_segments_free(list);
     list->primitive_topology = 0;
     list->shading_rate = 0;
     list->shading_rate_combiners[0] = 0;
@@ -1883,23 +1726,7 @@ static void PE_MS_ABI command_list_clear_render_target_view(
     if (!destination || !color)
         PATCH_ABORT();
 
-    uint64_t target=0;
-    if (!list->closed && page_mapping_read(&target,destination,sizeof(target)) && target &&
-        (!rect_count || rects) && rect_count<=128) {
-        unsigned width=0,height=0;
-        const struct discovery_viewport *vp=&list->graphics.viewports[0];
-        if(list->graphics.viewport_count&&isfinite(vp->width)&&isfinite(vp->height)&&vp->width>=1&&vp->height>=1&&vp->width<=8192&&vp->height<=8192) {width=(unsigned)ceilf(vp->width);height=(unsigned)ceilf(vp->height);}
-        ui_target_lookup(target,&width,&height);
-        unsigned n=rect_count?rect_count:1;
-        if(width&&height&&isfinite(color[0])&&isfinite(color[1])&&isfinite(color[2])&&isfinite(color[3])&&ui_debug_reserve(&list->ui_recorded,6u*n)) {
-            for(unsigned j=0;j<n;++j) {
-                float x0=0,y0=0,x1=1,y1=1;
-                if(rect_count){x0=(float)rects[j].left/width;y0=(float)rects[j].top/height;x1=(float)rects[j].right/width;y1=(float)rects[j].bottom/height;}
-                const float xy[6][2]={{x0,y0},{x0,y1},{x1,y1},{x0,y0},{x1,y1},{x1,y0}};
-                for(unsigned k=0;k<6;++k) list->ui_recorded.vertices[list->ui_recorded.count++]=(struct ui_debug_vertex){.x=xy[k][0],.y=xy[k][1],.r=color[0],.g=color[1],.b=color[2],.a=color[3],.target=target,.target_width=width,.target_height=height,.mode=UI_DEBUG_CLEAR,.blend=2,.draw_start=k==0};
-            }
-        }
-    }
+    native_clear_guest(list,destination,color,rect_count,rects);
 
     log_info(
         "D3D12CommandList::ClearRenderTargetView: "
@@ -1960,6 +1787,20 @@ static bool gpu_memory_transfer_locked(struct xbox_device *device,
                 }
                 host = entry->source + offset;
             }
+        }
+        /* Combine adjacent pages if their resolved host addresses are
+         * contiguous. This avoids one process_vm_* syscall per GPU page. */
+        while(chunk<size && chunk<16u*1024u*1024u && chunk<=UINT64_MAX-host){
+            uint64_t next=address+chunk,nhost=next;
+            if(next&(XBOX_GPU_PAGE_SIZE-1))break;
+            if(device->mapping_capacity){
+                size_t slot=page_mapping_slot(device->mappings,device->mapping_capacity,next);
+                const struct xbox_page_mapping *entry=&device->mappings[slot];
+                if(entry->destination==next){if(!entry->source)break;nhost=entry->source;}
+            }
+            if(nhost!=host+chunk)break;
+            size_t extra=size-chunk;if(extra>XBOX_GPU_PAGE_SIZE)extra=XBOX_GPU_PAGE_SIZE;
+            chunk+=extra;
         }
         if (chunk > UINT64_MAX - host)
             return false;
@@ -2132,157 +1973,6 @@ static bool execute_gpu_write(struct xbox_device *device,
     return result;
 }
 
-/* Only the linear R8_UNORM mip-0 image descriptors generated by
- * gfx10_build_image_view are accepted here. No tiled-memory guesses. */
-static bool yuv_debug_image(const uint32_t d[8], struct ui_debug_atlas *image,
-                            uint64_t *address)
-{
-    if (((d[1] >> 20) & 0x1ffu) != 1 || (d[3] >> 28) != 9 ||
-        (d[3] & 0x0ffff000u) || (d[3] & 7u) != 4 ||
-        !(d[2] & 0x80000000u) || (d[4] & ~0x1fffu)) return false;
-    uint32_t w = (((d[2] & 0x3fffu) << 2) | (d[1] >> 30)) + 1;
-    uint32_t h = ((d[2] >> 14) & 0x3fffu) + 1;
-    uint32_t pitch = (d[4] & 0x1fffu) + 1;
-    uint64_t va = ((uint64_t)(d[1] & 0xffu) << 40) | ((uint64_t)d[0] << 8);
-    if (!va || w > 8192 || h > 8192 || pitch < w ||
-        (uint64_t)pitch * h > UI_DEBUG_MAX_PLANE_BYTES) return false;
-    *address = va;
-    *image = (struct ui_debug_atlas){.width=(int)w, .height=(int)h, .pitch=(int)pitch};
-    return true;
-}
-
-static bool yuv_debug_cb_read(struct xbox_device *device, const uint32_t d[4],
-                              size_t offset, void *out, size_t size)
-{
-    uint64_t va = (uint64_t)d[0] | ((uint64_t)(d[1] & 0xffffu) << 32);
-    /* Native buffer descriptor or the software CBV emitted by device_create_cbv.
-     * Range is bounded by the shader's fixed accesses and mapped memory reads. */
-    if (!va || va > UINT64_MAX - offset) return false;
-    if (!d[3] && !(d[1] >> 16) && d[2] &&
-        (offset > d[2] || size > d[2] - offset)) return false;
-    return gpu_memory_transfer_locked(device, va + offset, out, size, false);
-}
-
-struct yuv_guest_vertex { float x,y,z; uint32_t color; float u,v; };
-_Static_assert(sizeof(struct yuv_guest_vertex) == 24, "video vertex ABI");
-
-static bool yuv_debug_capture_locked(struct xbox_device *device,
-    const struct yuv_debug_record *record, struct ui_debug_yuv_draw *out,
-    const char **failure)
-{
-    /* PS: t+0x20,0x40,0x60 = Cr,Y,Cb; t+0xc0 = conversion CB.
-     * VS: t+0 = object transform; t+0xa0 = view transform at CB+0x160. */
-    uint32_t table[52]; /* through 0xcf */
-    struct ui_debug_yuv_draw draw = {0};
-    uint64_t addresses[3];
-    bool found = false;
-    for (size_t i = 0; i < record->table_count; ++i) {
-        if (!gpu_memory_transfer_locked(device, record->tables[i], table, sizeof(table), false))
-            continue;
-        if (yuv_debug_image(table+16, &draw.planes[0], &addresses[0]) &&
-            yuv_debug_image(table+24, &draw.planes[1], &addresses[1]) &&
-            yuv_debug_image(table+8, &draw.planes[2], &addresses[2]) &&
-            draw.planes[1].width == draw.planes[2].width &&
-            draw.planes[1].height == draw.planes[2].height &&
-            draw.planes[0].width == 2*draw.planes[1].width &&
-            draw.planes[0].height == 2*draw.planes[1].height) {
-            found = true; break;
-        }
-    }
-    if (!found) { *failure="linear R8 4:2:0 descriptor table"; return false; }
-    *failure="constant buffer read";
-    float object[16], view[16];
-    uint32_t lut;
-    /* The recognized video pipeline can bind an all-zero object descriptor.
-     * The guest emits normalized quad positions; identity is the tested preview
-     * fallback. Never mask a failed read from a nonempty object descriptor. */
-    bool object_absent = true;
-    for (unsigned i = 0; i < 8; ++i)
-        if (table[i]) { object_absent = false; break; }
-    if (object_absent) {
-        memset(object, 0, sizeof(object));
-        object[0] = object[5] = object[10] = object[15] = 1.0f;
-    } else if (!yuv_debug_cb_read(device, table, 0, object, sizeof(object))) {
-        return false;
-    }
-    if (!yuv_debug_cb_read(device, table+40, 0x160, view, sizeof(view)) ||
-        !yuv_debug_cb_read(device, table+48, 0, draw.coeff, sizeof(draw.coeff)) ||
-        !yuv_debug_cb_read(device, table+48, 0x60, draw.uv_scale, sizeof(draw.uv_scale)) ||
-        !yuv_debug_cb_read(device, table+48, 0x70, &lut, sizeof(lut)) ||
-        !yuv_debug_cb_read(device, table+48, 0x80, &draw.min_y, sizeof(draw.min_y))) return false;
-    *failure="non-finite or unsupported shader constants";
-    for (unsigned i=0;i<16;++i)
-        if (!isfinite(object[i]) || !isfinite(view[i]) || !isfinite(draw.coeff[i/4][i%4])) return false;
-    for (unsigned i=0;i<4;++i)
-        if (!isfinite(draw.uv_scale[i]) || fabsf(draw.uv_scale[i])>16) return false;
-    if (!isfinite(draw.min_y)) return false;
-    draw.lut_omitted = lut != 0; /* 3D tiled LUT is not implemented in this preview. */
-    *failure="vertex buffer read";
-    struct yuv_guest_vertex vertices[4];
-    uint64_t offset = (uint64_t)record->first_vertex * sizeof(vertices[0]);
-    if (record->vb.address > UINT64_MAX-offset ||
-        !gpu_memory_transfer_locked(device, record->vb.address+offset, vertices, sizeof(vertices), false)) return false;
-    *failure="invalid vertex transform or clip W";
-    for (unsigned i=0;i<4;++i) {
-        const struct yuv_guest_vertex *v = vertices+i;
-        float p[3], clip[4];
-        for (unsigned j=0;j<3;++j)
-            p[j] = v->x*object[j]+v->y*object[4+j]+v->z*object[8+j]+object[12+j];
-        for (unsigned j=0;j<4;++j)
-            clip[j] = p[0]*view[j]+p[1]*view[4+j]+p[2]*view[8+j]+view[12+j];
-        if (!isfinite(clip[3]) || clip[3] <= 1e-6f ||
-            !isfinite(clip[0]) || !isfinite(clip[1]) || !isfinite(clip[2]) ||
-            !isfinite(v->u) || !isfinite(v->v) || fabsf(v->u)>16 || fabsf(v->v)>16) return false;
-        struct ui_debug_yuv_vertex *o = &draw.vertices[i];
-        o->x = 0.5f*(clip[0]/clip[3]+1); o->y = 0.5f*(1-clip[1]/clip[3]);
-        o->inv_w = 1/clip[3]; o->u=v->u; o->v=v->v;
-        if (!isfinite(o->x) || !isfinite(o->y) || fabsf(o->x)>16 || fabsf(o->y)>16) return false;
-        for (unsigned j=0;j<4;++j) o->color[j]=((v->color>>(8*j))&255)/255.0f;
-    }
-    *failure="plane allocation or GPU memory read";
-    for (unsigned i=0;i<3;++i) {
-        struct ui_debug_atlas *plane = &draw.planes[i];
-        size_t n = (size_t)plane->pitch*plane->height;
-        plane->pixels = malloc(n);
-        if (!plane->pixels || !gpu_memory_transfer_locked(device, addresses[i], plane->pixels, n, false)) {
-            ui_debug_yuv_free(&draw); return false;
-        }
-    }
-    *out = draw;
-    return true;
-}
-
-static void yuv_debug_execute(struct xbox_device *device,
-    const struct yuv_debug_record *record, struct ui_debug_buffer *pending,
-    size_t ui_base)
-{
-    if (pending->video_count >= UI_DEBUG_MAX_VIDEO_DRAWS) return;
-    struct ui_debug_yuv_draw draw;
-    pthread_mutex_lock(&page_mapping_lock);
-    const char *failure="unknown";
-    bool ok = yuv_debug_capture_locked(device, record, &draw, &failure);
-    pthread_mutex_unlock(&page_mapping_lock);
-    static atomic_uint hits, failures;
-    if (!ok) {
-        unsigned n=atomic_fetch_add_explicit(&failures,1,memory_order_relaxed)+1;
-        if (n<=8 || !(n&(n-1))) log_warn("YUV preview rejected: %s (hits=%u)",failure,n);
-        return;
-    }
-    size_t bytes=0;
-    for (size_t j=0;j<pending->video_count;++j)
-        for (unsigned k=0;k<3;++k) bytes+=(size_t)pending->video[j].planes[k].pitch*pending->video[j].planes[k].height;
-    for (unsigned k=0;k<3;++k) bytes+=(size_t)draw.planes[k].pitch*draw.planes[k].height;
-    if (bytes>UI_DEBUG_MAX_FRAME_VIDEO_BYTES) { ui_debug_yuv_free(&draw); return; }
-    draw.ui_before = ui_base + record->ui_before;
-    pending->video[pending->video_count++] = draw;
-    unsigned n=atomic_fetch_add_explicit(&hits,1,memory_order_relaxed)+1;
-    if (n<=8 || !(n&(n-1)))
-        log_info("YUV preview: captured %dx%d pitch=%d chroma=%dx%d pitch=%d scale=%g,%g,%g,%g min_y=%g lut_omitted=%d hits=%u",
-            draw.planes[0].width,draw.planes[0].height,draw.planes[0].pitch,
-            draw.planes[1].width,draw.planes[1].height,draw.planes[1].pitch,
-            draw.uv_scale[0],draw.uv_scale[1],draw.uv_scale[2],draw.uv_scale[3],draw.min_y,draw.lut_omitted,n);
-}
-
 /* Queue submissions own independent snapshots. The title may immediately
  * recycle a command list after ExecuteCommandListsX returns. Never retain
  * pointers to its mutable recording arrays. */
@@ -2294,9 +1984,8 @@ struct queue_submission_list {
     struct xbox_command_allocator *allocator;
     struct deferred_gpu_write *writes;
     size_t write_count;
-    struct ui_debug_buffer ui_recorded;
-    struct yuv_debug_record video_recorded[UI_DEBUG_MAX_VIDEO_DRAWS];
-    size_t video_recorded_count;
+    struct native_segment *segments;
+    size_t segment_count;
 };
 
 static void queue_job_free(struct queue_job *job)
@@ -2304,109 +1993,34 @@ static void queue_job_free(struct queue_job *job)
     if(!job)return;
     if(job->lists){for(uint32_t i=0;i<job->count;i++){
         struct queue_submission_list *l=job->lists+i;
-        free(l->writes);ui_debug_buffer_destroy(&l->ui_recorded);
+        free(l->writes);for(size_t j=0;j<l->segment_count;j++)ng_record_release(l->segments[j].record);free(l->segments);
         if(l->allocator)com_release(&l->allocator->base);
     }free(job->lists);}
     if(job->fence)com_release(&job->fence->base);
+    ng_image_release(job->present_image);
     free(job);
 }
 
 static void queue_execute_submission(struct xbox_command_queue *queue,
     uint32_t count,struct queue_submission_list *lists,uint64_t frame_token)
 {
-    struct ui_debug_buffer submitted = {0};
-    for (uint32_t i = 0; i < count; ++i) {
-        struct queue_submission_list *list = &lists[i];
-
-        log_info(
-            "Executing command list: "
-            "object=%p type=%u closed=%d writes=%zu",
-            list->origin,
-            list->type,
-            list->closed,
-            list->write_count
-        );
-
-        log_info("Command list discovery counts: list=%p draws=%llu dispatches=%llu indirect=%llu (untranslated draws/dispatches remain discovery-only)",
-                 list->origin, (unsigned long long)list->draw_count,
-                 (unsigned long long)list->dispatch_count,
-                 (unsigned long long)list->indirect_count);
-
-        if (!list->closed)
-            log_warn("Submitting an open command list");
-
-        const struct ui_debug_buffer *b = &list->ui_recorded;
-        size_t ui_base = submitted.count;
-        bool ui_ok = b->image_bytes <= UI_DEBUG_MAX_FRAME_VIDEO_BYTES-submitted.image_bytes && ui_debug_reserve(&submitted, b->count);
-        if (ui_ok && b->count) {
-            memcpy(submitted.vertices+submitted.count,b->vertices,b->count*sizeof(*b->vertices));
-            ui_debug_vertices_retain(b->vertices,b->count);
-            submitted.image_bytes+=b->image_bytes;
-            submitted.count += b->count;
-        }
-        size_t video_index=0;
-        for (size_t j = 0; j <= list->write_count; ++j) {
-            while (video_index < list->video_recorded_count &&
-                   list->video_recorded[video_index].write_before == j) {
-                if (ui_ok) yuv_debug_execute((struct xbox_device *)queue->base.parent,
-                    &list->video_recorded[video_index], &submitted, ui_base);
-                ++video_index;
+    (void)frame_token;
+    for(uint32_t i=0;i<count;i++){
+        struct queue_submission_list *list=&lists[i];size_t segment=0;
+        for(size_t j=0;j<=list->write_count;j++){
+            while(segment<list->segment_count&&list->segments[segment].before==j){
+                if(!ng_record_submit(queue->native,list->segments[segment++].record)){fprintf(stderr,"[native] command submission failed list=%p\n",list->origin);PATCH_ABORT();}
             }
-            if (j == list->write_count) break;
-            if (!execute_gpu_write((struct xbox_device *)queue->base.parent,
-                                   &list->writes[j])) {
-                const char *v = getenv("LOADER_D3D12_SKIP_FAILED_OPS");
-                log_err("Deferred GPU operation failed: list=%p index=%zu", list->origin, j);
-                if (!v || strcmp(v, "1") != 0) {
-                    const struct deferred_gpu_write *op=&list->writes[j];
-                    fprintf(stderr,"[queue] deferred %s failed: queue=%p type=%u list=%p op=%zu address=%#llx value=%#llx comparison=%u\n",op->is_wait?"wait":"write",(void *)queue,list->type,list->origin,j,(unsigned long long)op->address,(unsigned long long)op->value,op->comparison);
-                    PATCH_ABORT();
-                }
+            if(j==list->write_count)break;
+            /* Host writes, waits, and CPU-backed bulk copies are ordered after preceding real GPU work. */
+            if(!ng_queue_idle(queue->native))PATCH_ABORT();
+            if(!execute_gpu_write((struct xbox_device *)queue->base.parent,&list->writes[j])){
+                const char *v=getenv("LOADER_D3D12_SKIP_FAILED_OPS");const struct deferred_gpu_write *op=&list->writes[j];
+                fprintf(stderr,"[queue] deferred %s failed: list=%p op=%zu address=%#llx value=%#llx comparison=%u\n",op->is_wait?"wait":"write",list->origin,j,(unsigned long long)op->address,(unsigned long long)op->value,op->comparison);
+                if(!v||strcmp(v,"1"))PATCH_ABORT();
             }
         }
     }
-
-    /* Preserve submitted list order and keep recording independent of SDL. */
-    {
-        pthread_mutex_lock(&ui_debug_lock);
-        if (!queue->ui_has_token || queue->ui_token != frame_token) {
-            ui_debug_buffer_clear(&queue->ui_pending);
-            queue->ui_token = frame_token;
-            queue->ui_has_token = true;
-        }
-        if (submitted.image_bytes <= UI_DEBUG_MAX_FRAME_VIDEO_BYTES-queue->ui_pending.image_bytes && ui_debug_reserve(&queue->ui_pending, submitted.count)) {
-            size_t base=queue->ui_pending.count;
-            if (submitted.count)
-                memcpy(queue->ui_pending.vertices+base,submitted.vertices,submitted.count*sizeof(*submitted.vertices));
-            ui_debug_vertices_retain(submitted.vertices,submitted.count);
-            queue->ui_pending.image_bytes+=submitted.image_bytes;
-            queue->ui_pending.count += submitted.count;
-            size_t bytes=0;
-            for (size_t j=0;j<queue->ui_pending.video_count;++j)
-                for (unsigned k=0;k<3;++k) bytes+=(size_t)queue->ui_pending.video[j].planes[k].pitch*queue->ui_pending.video[j].planes[k].height;
-            for (size_t j=0;j<submitted.video_count && queue->ui_pending.video_count<UI_DEBUG_MAX_VIDEO_DRAWS;++j) {
-                struct ui_debug_yuv_draw *d=&submitted.video[j];
-                size_t n=0;
-                for (unsigned k=0;k<3;++k) n+=(size_t)d->planes[k].pitch*d->planes[k].height;
-                if (n>UI_DEBUG_MAX_FRAME_VIDEO_BYTES-bytes) break;
-                bytes+=n;
-                d->ui_before+=base;
-                queue->ui_pending.video[queue->ui_pending.video_count++]=*d;
-                *d=(struct ui_debug_yuv_draw){0};
-            }
-        }
-        static atomic_uint ui_submits;
-        unsigned hit = atomic_fetch_add_explicit(&ui_submits, 1, memory_order_relaxed) + 1;
-        if (hit <= 16 || (hit && !(hit & (hit - 1))))
-            log_info("UI preview submit: token=%llu vertices=%zu", (unsigned long long)frame_token, queue->ui_pending.count);
-        pthread_mutex_unlock(&ui_debug_lock);
-    }
-    ui_debug_buffer_destroy(&submitted);
-
-    log_info(
-        "D3D12CommandQueue::ExecuteCommandListsX: "
-        "deferred host memory operations complete"
-    );
 }
 
 static void *queue_worker_main(void *arg)
@@ -2421,8 +2035,8 @@ static void *queue_worker_main(void *arg)
         pthread_mutex_unlock(&queue->work_lock);
         switch(job->kind){
         case QUEUE_JOB_EXECUTE: queue_execute_submission(queue,job->count,job->lists,job->token);break;
-        case QUEUE_JOB_SIGNAL: fence_signal(job->fence,job->fence_value);break;
-        case QUEUE_JOB_PRESENT: queue_publish_present(queue,job->has_plane,job->token,job->present_address);break;
+        case QUEUE_JOB_SIGNAL: if(!ng_queue_idle(queue->native))PATCH_ABORT();fence_signal(job->fence,job->fence_value);break;
+        case QUEUE_JOB_PRESENT: queue_publish_present(queue,job->present_image);break;
         }
         queue_job_free(job);
     }
@@ -2456,18 +2070,11 @@ static void PE_MS_ABI queue_execute_command_lists_x(
             dst->writes=malloc(bytes);if(!dst->writes)goto fail;job->bytes+=bytes;
             memcpy(dst->writes,src->writes,src->write_count*sizeof(*dst->writes));dst->write_count=src->write_count;
         }
-        const struct ui_debug_buffer *b=&src->ui_recorded;
-        if(b->count){
-            size_t bytes=b->count*sizeof(*b->vertices);
-            if(bytes>512u*1024u*1024u-job->bytes||b->image_bytes>512u*1024u*1024u-job->bytes-bytes)goto fail;
-            dst->ui_recorded.vertices=malloc(bytes);if(!dst->ui_recorded.vertices)goto fail;
-            dst->ui_recorded.capacity=b->count;job->bytes+=bytes+b->image_bytes;
-            memcpy(dst->ui_recorded.vertices,b->vertices,bytes);
-            ui_debug_vertices_retain(b->vertices,b->count);dst->ui_recorded.count=b->count;dst->ui_recorded.image_bytes=b->image_bytes;
+        if(src->segment_count){
+            if(!src->closed||src->native_error)goto fail;
+            dst->segments=calloc(src->segment_count,sizeof(*dst->segments));if(!dst->segments)goto fail;
+            for(size_t j=0;j<src->segment_count;j++){dst->segments[j]=src->segments[j];ng_record_retain(dst->segments[j].record);dst->segment_count++;}
         }
-        if(src->video_recorded_count>UI_DEBUG_MAX_VIDEO_DRAWS)goto fail;
-        dst->video_recorded_count=src->video_recorded_count;
-        memcpy(dst->video_recorded,src->video_recorded,src->video_recorded_count*sizeof(*src->video_recorded));
     }
     if(!queue_enqueue(queue,job))goto fail;
     return;
@@ -2557,70 +2164,19 @@ static void PE_MS_ABI command_list_set_graphics_root_signature(
 /* Console slot mapping: 0-27 match PC; 32-55 correspond to PC 28-51.
  * See XCL HANDOFF.md (real::console_remap). These discovery handlers retain
  * state or log arguments only; they do not execute graphics/compute work. */
-static void ui_snapshot_draw(const struct xbox_command_list *list,
-    uint32_t kind, uint32_t count, uint32_t first,
-    const void *indices, size_t index_bytes,
-    const void *vertices, size_t vertex_bytes);
-
 static void shader_dump_draw(const struct xbox_command_list *list, const void *caller,
                              const char *kind, uint32_t count, uint32_t instances,
                              uint32_t first, int32_t base, uint32_t first_instance);
-static void ui_debug_capture_stream(struct xbox_command_list *,uint32_t,uint32_t,uint32_t,uint32_t);
-static void ui_debug_capture_tint(struct xbox_command_list *list, uint32_t count,
-                                  uint32_t instances, uint32_t first, uint32_t first_instance);
-
-static bool yuv_debug_pipeline_supported(const void *pipeline);
-static void ui_debug_capture_blit(struct xbox_command_list *list,uint32_t count,
-    uint32_t instances,uint32_t first,uint32_t first_instance);
-
-static void yuv_debug_record_draw(struct xbox_command_list *list, uint32_t vertices,
-    uint32_t instances, uint32_t first_vertex, uint32_t first_instance)
-{
-    const char *enabled = getenv("LOADER_D3D12_YUV_PREVIEW");
-    if (enabled && !strcmp(enabled,"0")) return;
-    if (!yuv_debug_pipeline_supported(list->pipeline_state)) return;
-    const struct discovery_buffer_view *vb=&list->graphics.vertex_buffers[0];
-    if (list->closed || vertices!=4 || instances!=1 || first_instance ||
-        list->primitive_topology!=5 || list->video_recorded_count>=UI_DEBUG_MAX_VIDEO_DRAWS ||
-        vb->stride_or_format!=24 || !vb->address || (uint64_t)first_vertex+4>vb->size/24u) {
-        static atomic_uint rejected;
-        unsigned n=atomic_fetch_add_explicit(&rejected,1,memory_order_relaxed)+1;
-        if (n<=8 || !(n&(n-1))) log_warn("YUV preview draw rejected: vertices=%u instances=%u topology=%u stride=%u hits=%u",vertices,instances,list->primitive_topology,vb->stride_or_format,n);
-        return;
-    }
-    struct yuv_debug_record r={.vb=*vb,.first_vertex=first_vertex,
-        .write_before=list->write_count,.ui_before=list->ui_recorded.count};
-    for (unsigned i=0;i<DISCOVERY_ROOT_SLOTS;++i) {
-        const struct discovery_root_binding *b=&list->graphics.graphics[i];
-        if (b->kind==DISCOVERY_ROOT_TABLE && b->address) r.tables[r.table_count++]=b->address;
-    }
-    if (!r.table_count) {
-        static atomic_uint missing;
-        unsigned n=atomic_fetch_add_explicit(&missing,1,memory_order_relaxed)+1;
-        if (n<=8 || !(n&(n-1))) log_warn("YUV preview draw rejected: no root descriptor table (hits=%u)",n);
-        return;
-    }
-    list->video_recorded[list->video_recorded_count++]=r;
-}
-
 static void PE_MS_ABI command_list_draw_instanced(
     struct xbox_command_list *list, uint32_t vertices, uint32_t instances,
     uint32_t first_vertex, uint32_t first_instance)
 {
     ++list->graphics.draw_count;
     shader_dump_draw(list, __builtin_return_address(0), "draw", vertices, instances, first_vertex, 0, first_instance);
-    size_t ui_first=list->ui_recorded.count;
-    ui_debug_capture_tint(list, vertices, instances, first_vertex, first_instance);
-    ui_debug_capture_blit(list,vertices,instances,first_vertex,first_instance);
-    ui_debug_capture_stream(list,vertices,instances,first_vertex,first_instance);
-    ui_mark_draw(list,ui_first);
-    yuv_debug_record_draw(list, vertices, instances, first_vertex, first_instance);
-    log_info("D3D12CommandList::DrawInstanced: caller=%p list=%p vertices=%u instances=%u first_vertex=%u first_instance=%u topology=%u pipeline=%p (discovery only)",
+    native_draw_guest(list,false,vertices,instances,first_vertex,0,first_instance);
+    log_info("D3D12CommandList::DrawInstanced: caller=%p list=%p vertices=%u instances=%u first_vertex=%u first_instance=%u topology=%u pipeline=%p",
              __builtin_return_address(0), (void *)list, vertices, instances,
              first_vertex, first_instance, list->primitive_topology, list->pipeline_state);
-    if (vertices == 3 && instances == 1 && first_instance == 0 &&
-        (uintptr_t)__builtin_return_address(0) == UINT64_C(0x1400bff06))
-        ui_snapshot_draw(list, 0, vertices, first_vertex, NULL, 0, NULL, 0);
 }
 
 /* Prototype: signature of the confirmed vector UI pipeline, not a general
@@ -2629,133 +2185,6 @@ enum ui_cpu_shader_id { UI_CPU_UNKNOWN, UI_CPU_TINT, UI_CPU_VECTOR_BATCHED,
     UI_CPU_VECTOR_SINGLE, UI_CPU_TEXTURE_RGBA, UI_CPU_TEXTURE_ALPHA,
     UI_CPU_TEXTURE_DITHER, UI_CPU_TEXTURE_MODULATE, UI_CPU_TEXTURE_SRGB, UI_CPU_BINK, UI_CPU_STREAM_CLEAR, UI_CPU_STREAM_CALIBRATION };
 static enum ui_cpu_shader_id ui_cpu_identify(const void *p);
-static void ui_debug_capture_textured(struct xbox_command_list *list, uint32_t count,
-    uint32_t instances,uint32_t first,int32_t base,uint32_t first_instance,
-    enum ui_cpu_shader_id shader);
-
-struct ui_debug_guest_vertex {
-    uint32_t color, attributes;
-    float x, y;
-};
-_Static_assert(sizeof(struct ui_debug_guest_vertex) == 16, "UI vertex ABI");
-
-/* Log early and then at powers of two to avoid flooding the render loop. */
-static void ui_debug_rejected(const char *reason, uint32_t count)
-{
-    static atomic_uint failures;
-    unsigned n = atomic_fetch_add_explicit(&failures, 1, memory_order_relaxed) + 1;
-    if (n <= 16 || (n && !(n & (n - 1)))) {
-        log_warn("UI preview rejected: %s indices=%u hits=%u", reason, count, n);
-        const char *debug=getenv("LOADER_UI_SHADER_DEBUG");
-        if(debug&&!strcmp(debug,"1"))fprintf(stderr,"UI shader capture rejected: %s indices=%u hits=%u\n",reason,count,n);
-    }
-}
-
-/* Decoded from the captured native GFX10 VS/PS pair (parts 4 and 2).
- * VS: COLOR0 = RGBA8_UNORM at +0; coverage = UNORM8 at +7;
- * +6 selects a 64-byte record. Its first two float4s are additive
- * and multiplicative RGBA transforms, followed by two position rows.
- * PS: rgb = saturate(C.rgb * mul.rgb + add.rgb);
- *     a   = saturate(C.a * mul.a + add.a) * coverage.
- * There is no image_sample in this indexed shader. The native backend
- * executes the position transform and interpolated pixel shader on the GPU.
- * Blend modes are selected from the observed guest pipeline state.
- */
-static float ui_shader_saturate(float v)
-{
-    return fminf(1.0f, fmaxf(0.0f, v));
-}
-
-static bool ui_shader_vertex(const struct ui_debug_guest_vertex *v,
-                             const float m[16], struct ui_debug_vertex *out)
-{
-    for (unsigned i = 0; i < 16; ++i)
-        if (!isfinite(m[i])) return false;
-    if (!isfinite(v->x) || !isfinite(v->y)) return false;
-    float x = fmaf(v->y, m[9], v->x * m[8]) + m[11];
-    float y = fmaf(v->y, m[13], v->x * m[12]) + m[15];
-    if (!isfinite(x) || !isfinite(y) || x < -16 || x > 16 || y < -16 || y > 16)
-        return false;
-    float c[4];
-    for (unsigned i = 0; i < 4; ++i) {
-        float component = ((v->color >> (i * 8)) & 255u) / 255.0f;
-        c[i] = component;
-    }
-    float coverage = (v->attributes >> 24) / 255.0f;
-    *out = (struct ui_debug_vertex){
-        .x = (x + 1.0f) * 0.5f, .y = (1.0f - y) * 0.5f,
-        .r = c[0], .g = c[1], .b = c[2], .a = c[3],
-        .coverage=coverage,.opacity=1,.mode=UI_DEBUG_SHADER_VECTOR,
-        .gpu_indexed=true,.gpu_transform=true,.guest_xy={v->x,v->y},
-    };
-    memcpy(out->position_rows,m+8,8*sizeof(float));
-    memcpy(out->add,m,4*sizeof(float)); memcpy(out->mul,m+4,4*sizeof(float));
-    return true;
-}
-
-/* Capture only supported linear mip-0 image views. Never treat tiled or
- * compressed memory as linear. Expand the hardware destination selectors. */
-/* Content-checked cache: guest memory may be rewritten directly, so a VA
- * alone is never sufficient. Keep the raw bytes and compare before decoding.
- * Cache owns one reference; frames/SDL own independent references. */
-#define UI_IMAGE_CACHE_SLOTS 32u
-#define UI_IMAGE_CACHE_BYTES (128u*1024u*1024u)
-static pthread_mutex_t ui_image_cache_lock=PTHREAD_MUTEX_INITIALIZER;
-static struct ui_image_cache_entry {
-    struct xbox_device *device; uint32_t descriptor[8]; bool rbplus;
-    uint8_t *raw; size_t raw_size, bytes; uint64_t stamp;
-    struct ui_debug_image *image;
-} ui_image_cache[UI_IMAGE_CACHE_SLOTS];
-static size_t ui_image_cache_bytes;
-static uint64_t ui_image_cache_clock;
-static void ui_image_cache_evict(unsigned i)
-{
-    struct ui_image_cache_entry *e=&ui_image_cache[i];
-    if(!e->image)return;
-    ui_image_cache_bytes-=e->bytes;free(e->raw);ui_debug_image_release(e->image);
-    *e=(struct ui_image_cache_entry){0};
-}
-static struct ui_debug_image *ui_image_cache_get(struct xbox_device *device,const uint32_t d[8],bool rbplus,const uint8_t *raw,size_t n)
-{
-    struct ui_debug_image *im=NULL;
-    pthread_mutex_lock(&ui_image_cache_lock);
-    for(unsigned i=0;i<UI_IMAGE_CACHE_SLOTS;++i){struct ui_image_cache_entry *e=&ui_image_cache[i];
-        if(e->image&&e->device==device&&e->rbplus==rbplus&&e->raw_size==n&&!memcmp(e->descriptor,d,32)&&!memcmp(e->raw,raw,n)){
-            e->stamp=++ui_image_cache_clock;im=e->image;atomic_fetch_add_explicit(&im->refs,1,memory_order_relaxed);break;
-        }
-    }
-    pthread_mutex_unlock(&ui_image_cache_lock);return im;
-}
-static void ui_image_cache_put(struct xbox_device *device,const uint32_t d[8],bool rbplus,uint8_t *raw,size_t n,struct ui_debug_image *im)
-{
-    size_t bytes=n+sizeof(*im)+(size_t)im->width*im->height*4;
-    if(bytes>UI_IMAGE_CACHE_BYTES){free(raw);return;}
-    pthread_mutex_lock(&ui_image_cache_lock);
-    unsigned slot;
-    for(;;){
-        unsigned empty=UI_IMAGE_CACHE_SLOTS,oldest=0;uint64_t stamp=UINT64_MAX;
-        for(unsigned i=0;i<UI_IMAGE_CACHE_SLOTS;++i){struct ui_image_cache_entry *e=&ui_image_cache[i];
-            if(!e->image){empty=i;continue;}
-            if(e->device==device&&e->rbplus==rbplus&&!memcmp(e->descriptor,d,32)){ui_image_cache_evict(i);empty=i;continue;}
-            if(e->stamp<stamp){stamp=e->stamp;oldest=i;}
-        }
-        if(empty<UI_IMAGE_CACHE_SLOTS&&bytes<=UI_IMAGE_CACHE_BYTES-ui_image_cache_bytes){slot=empty;break;}
-        ui_image_cache_evict(oldest);
-    }
-    struct ui_image_cache_entry *e=&ui_image_cache[slot];
-    *e=(struct ui_image_cache_entry){.device=device,.rbplus=rbplus,.raw=raw,.raw_size=n,.bytes=bytes,.stamp=++ui_image_cache_clock,.image=im};
-    memcpy(e->descriptor,d,32);atomic_fetch_add_explicit(&im->refs,1,memory_order_relaxed);ui_image_cache_bytes+=bytes;
-    pthread_mutex_unlock(&ui_image_cache_lock);
-}
-static struct ui_debug_image *ui_image_reference(uint64_t va)
-{
-    struct ui_debug_image *im=calloc(1,sizeof(*im));if(im){atomic_init(&im->refs,1);im->address=va;}return im;
-}
-/* Non-XOR 2D address patterns from AMD AddrLib's GFX10 tables.
- * Positive entries select X bits, negative entries Y bits, zero is a byte
- * within the element. Mode 2 is 256B_D, mode 5 is 4KB_S. Preserve the
- * previous experimental 4-byte RB+ display variant (legacy opt-out).
- * A block-compressed texel block is an element, not a pixel. */
 static unsigned ui_tile_offset(unsigned mode,unsigned bytes,bool rbplus,unsigned x,unsigned y)
 {
     static const int8_t display[5][8]={
@@ -2771,356 +2200,16 @@ static unsigned ui_tile_offset(unsigned mode,unsigned bytes,bool rbplus,unsigned
         if(bit>0)off|=((x>>(bit-1))&1u)<<i;else if(bit<0)off|=((y>>(-bit-1))&1u)<<i;}
     return off;
 }
-static bool ui_bc_format(unsigned fmt,unsigned *bytes,unsigned *channels)
-{
-    if(fmt>=169&&fmt<=174){*bytes=fmt<=170?8:16;*channels=4;return true;}
-    if(fmt==175||fmt==177){*bytes=fmt==175?8:16;*channels=fmt==175?1:2;return true;}
-    return false;
-}
-static void ui_bc_alpha(const uint8_t *b,uint8_t out[16])
-{
-    unsigned t[8]={b[0],b[1]};
-    if(t[0]>t[1])for(unsigned i=1;i<=6;++i)t[i+1]=((7-i)*t[0]+i*t[1])/7;
-    else {for(unsigned i=1;i<=4;++i)t[i+1]=((5-i)*t[0]+i*t[1])/5;t[6]=0;t[7]=255;}
-    uint64_t bits=0;for(unsigned i=0;i<6;++i)bits|=(uint64_t)b[i+2]<<(8*i);
-    for(unsigned i=0;i<16;++i)out[i]=(uint8_t)t[(bits>>(3*i))&7];
-}
-static void ui_bc_color(const uint8_t *b,bool bc1,uint8_t out[16][4])
-{
-    unsigned c0=b[0]|b[1]<<8,c1=b[2]|b[3]<<8;uint8_t c[4][4]={{0}};
-    unsigned q[2]={c0,c1};for(unsigned i=0;i<2;++i){unsigned r=q[i]>>11,g=(q[i]>>5)&63,bl=q[i]&31;c[i][0]=(r<<3)|(r>>2);c[i][1]=(g<<2)|(g>>4);c[i][2]=(bl<<3)|(bl>>2);c[i][3]=255;}
-    bool four=!bc1||c0>c1;
-    for(unsigned j=0;j<3;++j){c[2][j]=four?(2*c[0][j]+c[1][j])/3:(c[0][j]+c[1][j])/2;c[3][j]=four?(c[0][j]+2*c[1][j])/3:0;}c[2][3]=255;c[3][3]=four?255:0;
-    uint32_t bits;memcpy(&bits,b+4,4);for(unsigned i=0;i<16;++i)memcpy(out[i],c[(bits>>(2*i))&3],4);
-}
-static void ui_bc_decode(unsigned fmt,const uint8_t *b,uint8_t out[16][4])
-{
-    if(fmt<=170){ui_bc_color(b,true,out);return;}
-    if(fmt<=174){ui_bc_color(b+8,false,out);uint8_t alpha[16];
-        if(fmt<=172)for(unsigned i=0;i<16;++i)alpha[i]=((b[i/2]>>(4*(i&1)))&15)*17;else ui_bc_alpha(b,alpha);
-        for(unsigned i=0;i<16;++i)out[i][3]=alpha[i];
-        return;}
-    uint8_t r[16],g[16]={0};ui_bc_alpha(b,r);if(fmt==177)ui_bc_alpha(b+8,g);
-    for(unsigned i=0;i<16;++i){out[i][0]=r[i];out[i][1]=g[i];out[i][2]=0;out[i][3]=255;}
-}
-static struct ui_debug_image *ui_capture_image(struct xbox_device *device,const uint32_t d[8])
-{
-    uint64_t va=((uint64_t)(d[1]&255)<<40)|((uint64_t)d[0]<<8);
-    /* Render-target references are useful even when their CPU format is unsupported. */
-    if((d[3]>>28)==9 && ui_target_lookup(va,NULL,NULL))return ui_image_reference(va);
-    unsigned fmt=(d[1]>>20)&0x1ffu,channels=0,bytes=0,component=0;
-    bool bc=ui_bc_format(fmt,&bytes,&channels);
-    if(!bc)switch(fmt) {
-    case 1: channels=1;bytes=1;component=1;break;
-    case 8:case 11:channels=1;bytes=2;component=2;break;
-    case 14:channels=2;bytes=2;component=1;break;
-    case 56:case 130:channels=4;bytes=4;component=1;break;
-    case 22:channels=1;bytes=4;component=4;break;
-    case 64:channels=2;bytes=8;component=4;break;
-    case 77:channels=4;bytes=16;component=4;break;
-    case 29:channels=2;bytes=4;component=3;break;
-    case 71:channels=4;bytes=8;component=3;break;
-    default:return NULL;
-    }
-    unsigned width=(((d[2]&0x3fffu)<<2)|(d[1]>>30))+1,height=((d[2]>>14)&0x3fffu)+1;
-    unsigned pitch=(d[4]&0x1fffu)+1;
-    unsigned mode=(d[3]>>20)&31,first_mip=(d[3]>>12)&15;
-    if((d[3]>>28)!=9 || !(d[2]&0x80000000u)||!va||width>8192||height>8192) return NULL;
-    for(unsigned i=0;i<4;++i){unsigned sel=(d[3]>>(3*i))&7;if(sel>=2&&(sel<4||sel>=4+channels))return NULL;}
-    const char *tile_opt=getenv("LOADER_UI_MICROTILE");
-    bool rbplus=!tile_opt||strcmp(tile_opt,"legacy");
-    bool tiled=(mode==2||mode==5)&&(!tile_opt||strcmp(tile_opt,"0"));
-    static const unsigned tw[2][5]={{16,16,8,8,4},{64,64,32,32,16}},th[2][5]={{16,8,8,4,4},{64,32,32,16,16}};
-    unsigned levels=((d[5]>>4)&15)+1;
-    if(first_mip>=levels||levels>15||(mode&&!tiled)||(mode==5&&levels!=1)||(!tiled&&(levels!=1||first_mip||bc)))return ui_image_reference(va);
-    unsigned b=(unsigned)__builtin_ctz(bytes),tile_w=tw[mode==5][b],tile_h=th[mode==5][b],tile_bytes=mode==5?4096:256;
-    uint64_t offset=0;unsigned w=width,h=height,storage_w=width,storage_h=height;
-    if(tiled){
-        /* Encoder uses a smallest-level-first, independently padded chain. */
-        for(unsigned m=0;m<levels;++m){
-            unsigned ew=bc?(w+3)/4:w,eh=bc?(h+3)/4:h;
-            if(m==first_mip){storage_w=w;storage_h=h;}
-            if(m>first_mip)offset+=(uint64_t)((ew+tile_w-1)/tile_w)*((eh+tile_h-1)/tile_h)*tile_bytes;
-            w=(w+1)/2;h=(h+1)/2;
-        }
-        /* Storage rounds odd mip dimensions up; logical dimensions down. */
-        width=width>>first_mip;height=height>>first_mip;if(!width)width=1;if(!height)height=1;
-    }
-    unsigned ew=bc?(width+3)/4:width,eh=bc?(height+3)/4:height;
-    unsigned sw=bc?(storage_w+3)/4:storage_w,sh=bc?(storage_h+3)/4:storage_h;
-    size_t tile_columns=(sw+tile_w-1)/tile_w;
-    uint64_t raw_bytes=tiled?(uint64_t)tile_columns*((sh+tile_h-1)/tile_h)*tile_bytes:(uint64_t)pitch*height*bytes;
-    if((uint64_t)width*height*4>UI_DEBUG_MAX_PLANE_BYTES||(!tiled&&(pitch<width||(d[4]&~0x1fffu)))||raw_bytes>UI_DEBUG_MAX_PLANE_BYTES||offset>UINT64_MAX-va)return ui_image_reference(va);
-    size_t n=(size_t)raw_bytes;
-    uint8_t *raw=malloc(n);
-    if(!raw)return NULL;
-    pthread_mutex_lock(&page_mapping_lock);
-    bool ok=gpu_memory_transfer_locked(device,va+offset,raw,n,false);
-    pthread_mutex_unlock(&page_mapping_lock);
-    if(!ok){free(raw);return ui_image_reference(va);}
-    struct ui_debug_image *im=ui_image_cache_get(device,d,rbplus,raw,n);
-    if(im){free(raw);return im;}
-    im=malloc(sizeof(*im)+(size_t)width*height*4);
-    if(!im){free(raw);return NULL;}
-    atomic_init(&im->refs,1);im->address=va;im->width=width;im->height=height;
-    /* Common RGBA8 identity view: use row copies, not float conversion. */
-    if(!tiled&&fmt==56&&(d[3]&0xfff)==0xfac){
-        for(unsigned y=0;y<height;++y)memcpy(im->pixels+(size_t)y*width*4,raw+(size_t)y*pitch*4,(size_t)width*4);
-        ui_image_cache_put(device,d,rbplus,raw,n,im);return im;
-    }
-    if(bc){
-        for(unsigned by=0;by<eh;++by)for(unsigned bx=0;bx<ew;++bx){
-            size_t pos=((size_t)(by/tile_h)*tile_columns+bx/tile_w)*tile_bytes+ui_tile_offset(mode,bytes,rbplus,bx,by);
-            uint8_t block[16][4];ui_bc_decode(fmt,raw+pos,block);
-            for(unsigned y=0;y<4&&by*4+y<height;++y)for(unsigned x=0;x<4&&bx*4+x<width;++x)for(unsigned c=0;c<4;++c){
-                unsigned sel=(d[3]>>(3*c))&7;unsigned z=sel==1?255:sel>=4?block[y*4+x][sel-4]:0;
-                if((fmt==170||fmt==172||fmt==174)&&sel>=4&&sel<=6){float f=z/255.f;z=(unsigned)((f<=0.04045f?f/12.92f:powf((f+0.055f)/1.055f,2.4f))*255.f+0.5f);}
-                im->pixels[((size_t)(by*4+y)*width+bx*4+x)*4+c]=(uint8_t)z;
-            }
-        }
-    }else for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x){
-        size_t pos=tiled?((size_t)(y/tile_h)*tile_columns+x/tile_w)*tile_bytes+ui_tile_offset(mode,bytes,rbplus,x,y):((size_t)y*pitch+x)*bytes;
-        for(unsigned c=0;c<4;++c){unsigned sel=(d[3]>>(3*c))&7;float v=0;
-            if(sel==1)v=1;
-            else if(sel>=4){const uint8_t *src=raw+pos+(sel-4)*(component==3?2:component);
-                if(component==1){if(fmt!=130||sel==7){im->pixels[((size_t)y*width+x)*4+c]=*src;continue;}v=*src/255.f;}
-                else if(component==2){uint16_t z;memcpy(&z,src,2);v=z/65535.f;}
-                else if(component==3){uint16_t z;memcpy(&z,src,2);unsigned e=(z>>10)&31,m=z&1023;v=e==31?0:ldexpf(e?1.f+m/1024.f:m/1024.f,e?(int)e-15:-14);if(z&0x8000)v=-v;}
-                else memcpy(&v,src,4);
-                if(fmt==130&&sel<=6)v=v<=0.04045f?v/12.92f:powf((v+0.055f)/1.055f,2.4f);
-            }
-            im->pixels[((size_t)y*width+x)*4+c]=(uint8_t)(ui_shader_saturate(v)*255.f+0.5f);
-        }
-    }
-    ui_image_cache_put(device,d,rbplus,raw,n,im);return im;
-}
-
-/* Share byte-identical snapshots within the recording, not just identical
- * guest addresses: dynamic atlas updates must remain visible. */
-static size_t ui_share_snapshot(struct ui_debug_buffer *buf,struct ui_debug_image **image)
-{
-    struct ui_debug_image *im=*image;if(!im)return 0;
-    size_t bytes=(size_t)im->width*im->height*4;
-    unsigned owners=0;
-    for(size_t i=buf->count;i>0&&owners<64;){
-        const struct ui_debug_vertex *v=buf->vertices+--i;if(!v->image_owner)continue;++owners;
-        struct ui_debug_image *candidates[2]={v->image,v->image2};
-        for(unsigned k=0;k<2;++k){struct ui_debug_image *old=candidates[k];
-            if(old&&old->address==im->address&&old->width==im->width&&old->height==im->height&&(old==im||!bytes||!memcmp(old->pixels,im->pixels,bytes))){
-                atomic_fetch_add_explicit(&old->refs,1,memory_order_relaxed);ui_debug_image_release(im);*image=old;return 0;
-            }
-        }
-    }
-    return bytes;
-}
-
-static bool ui_capture_constants(struct xbox_device *device,uint64_t table,unsigned offset,float *out,unsigned count)
-{
-    uint32_t d[4];
-    if(!table||table>UINT64_MAX-offset||!page_mapping_read(d,table+offset,sizeof(d))) return false;
-    pthread_mutex_lock(&page_mapping_lock);
-    bool ok=yuv_debug_cb_read(device,d,0,out,count*sizeof(float));
-    pthread_mutex_unlock(&page_mapping_lock);
-    if(!ok) return false;
-    for(unsigned i=0;i<count;++i) if(!isfinite(out[i])) return false;
-    return true;
-}
-
-/* Shader-specific indexed UI layouts derived from the native VS/PS pairs.
- * The dither shader uses a separate array-noise resource; until that layout
- * is decoded the base RGBA equation is rendered without the noise term. */
-static void ui_debug_capture_textured(struct xbox_command_list *list,uint32_t count,
-    uint32_t instances,uint32_t first,int32_t base,uint32_t first_instance,enum ui_cpu_shader_id shader)
-{
-    const struct discovery_graphics_state *g=&list->graphics;
-    const struct discovery_buffer_view *ib=&g->index_buffer,*vb=&g->vertex_buffers[0];
-    const struct discovery_root_binding *root=&g->graphics[0];
-    bool alpha=shader==UI_CPU_TEXTURE_ALPHA,dither=shader==UI_CPU_TEXTURE_DITHER;
-    unsigned stride=alpha?20:12, image_offset=dither?32:0, cb_offset=dither?64:32;
-    if(list->closed||!count||count%3||count>UI_DEBUG_MAX_VERTICES||instances!=1||first_instance||list->primitive_topology!=4||!g->has_index_buffer||ib->stride_or_format!=57||vb->stride_or_format!=stride||root->kind!=DISCOVERY_ROOT_TABLE||!root->address||!g->viewport_count||(uint64_t)first+count>ib->size/2||ib->address>UINT64_MAX-(uint64_t)first*2) { ui_debug_rejected("textured UI bindings",count);return; }
-    struct xbox_device *device=(struct xbox_device *)list->base.parent;
-    float m[24]; uint32_t desc[8];
-    if(!ui_capture_constants(device,root->address,cb_offset,m,alpha?16:24)||!page_mapping_read(desc,root->address+image_offset,sizeof(desc))) { ui_debug_rejected("textured UI constants/descriptor",count);return; }
-    uint16_t *ids=malloc((size_t)count*2); uint8_t *raw=NULL; struct ui_debug_vertex *decoded=NULL; struct ui_debug_image *im=NULL;
-    const char *failure="textured UI indices";
-    if(!ids||!page_mapping_read(ids,ib->address+(uint64_t)first*2,(size_t)count*2)) goto done;
-    uint32_t min=UINT32_MAX,max=0;
-    for(uint32_t i=0;i<count;++i) { int64_t id=(int64_t)ids[i]+base; if(id<0||(uint64_t)id>=vb->size/stride) goto done; if((uint32_t)id<min) min=(uint32_t)id; if((uint32_t)id>max) max=(uint32_t)id; }
-    size_t n=(size_t)max-min+1;
-    failure="textured UI vertex read";
-    if(vb->address>UINT64_MAX-(uint64_t)min*stride) goto done;
-    raw=malloc(n*stride); decoded=calloc(count,sizeof(*decoded));
-    if(!raw||!decoded||!page_mapping_read(raw,vb->address+(uint64_t)min*stride,n*stride)) goto done;
-    for(uint32_t i=0;i<count;++i) {
-        const uint8_t *p=raw+((size_t)((int64_t)ids[i]+base-min))*stride;
-        float x,y,u,v; memcpy(&x,p+(alpha?12:4),4); memcpy(&y,p+(alpha?16:8),4);
-        struct ui_debug_vertex *q=&decoded[i];
-        q->gpu_indexed=true;q->gpu_transform=true;q->gpu_index=ids[i];
-        q->guest_xy[0]=x;q->guest_xy[1]=y;memcpy(q->position_rows,m+8,sizeof(q->position_rows));
-        q->x=(fmaf(y,m[9],x*m[8])+m[11]+1)*0.5f;
-        q->y=(1-(fmaf(y,m[13],x*m[12])+m[15]))*0.5f;
-        q->opacity=1; q->coverage=1;
-        if(alpha) {
-            memcpy(&u,p+4,4); memcpy(&v,p+8,4);
-            q->r=fmaf(p[0]/255.f,m[4],m[0]);q->g=fmaf(p[1]/255.f,m[5],m[1]);q->b=fmaf(p[2]/255.f,m[6],m[2]);q->a=fmaf(p[3]/255.f,m[7],m[3]);
-            q->mode=UI_DEBUG_SHADER_ALPHA;
-        } else {
-            u=fmaf(y,m[17],x*m[16])+m[19]; v=fmaf(y,m[21],x*m[20])+m[23];
-            q->coverage=p[3]/255.f; q->r=q->g=q->b=q->a=1;
-            memcpy(q->add,m,4*sizeof(float));memcpy(q->mul,m+4,4*sizeof(float));
-            q->mode=dither?UI_DEBUG_SHADER_DITHER:UI_DEBUG_SHADER_RGBA;
-        }
-        q->u=u;q->v=v;
-        failure="textured UI invalid vertices";
-        if(!isfinite(q->x)||!isfinite(q->y)||!isfinite(u)||!isfinite(v)||fabsf(q->x)>16||fabsf(q->y)>16) goto done;
-    }
-    const char *snapshot=getenv("LOADER_UI_SHADER_DEBUG");
-    if(snapshot&&!strcmp(snapshot,"1"))ui_snapshot_draw(list,3,count,first,ids,(size_t)count*2,raw,n*stride);
-    failure="textured UI image (linear R8/RGBA8 mip0 only)";
-    im=ui_capture_image(device,desc);
-    if(!im || !im->width) {
-        static pthread_mutex_t reject_lock=PTHREAD_MUTEX_INITIALIZER;
-        static uint64_t keys[32];static unsigned used;
-        uint64_t key=((uint64_t)shader<<32)|((uint64_t)((desc[1]>>20)&511)<<16)|(desc[3]>>12);
-        const char *debug=getenv("LOADER_UI_SHADER_DEBUG");
-        if(debug&&!strcmp(debug,"1")){pthread_mutex_lock(&reject_lock);unsigned i;for(i=0;i<used;++i)if(keys[i]==key)break;
-            if(i==used&&used<32){keys[used++]=key;fprintf(stderr,"UI shader %u unsupported image descriptor:", (unsigned)shader);for(unsigned j=0;j<8;++j)fprintf(stderr," %08x",desc[j]);fputc('\n',stderr);}pthread_mutex_unlock(&reject_lock);}
-        if(!im)goto done;
-    }
-    failure="textured UI capacity";
-    size_t image_bytes=ui_share_snapshot(&list->ui_recorded,&im);
-    if(image_bytes>UI_DEBUG_MAX_FRAME_VIDEO_BYTES-list->ui_recorded.image_bytes||!ui_debug_reserve(&list->ui_recorded,count)) goto done;
-    list->ui_recorded.image_bytes+=image_bytes;
-    for(uint32_t i=0;i<count;++i) decoded[i].image=im;
-    decoded[0].image_owner=true;
-    memcpy(list->ui_recorded.vertices+list->ui_recorded.count,decoded,(size_t)count*sizeof(*decoded));
-    list->ui_recorded.count+=count; im=NULL; failure=NULL;
- done:
-    if(failure) ui_debug_rejected(failure,count);
-    ui_debug_image_release(im);free(decoded);free(raw);free(ids);
-}
-
-static void ui_debug_capture(struct xbox_command_list *list, uint32_t count,
-                             uint32_t instances, uint32_t first,
-                             int32_t base, uint32_t first_instance)
-{
-    const struct discovery_graphics_state *g = &list->graphics;
-    const struct discovery_buffer_view *ib = &g->index_buffer;
-    const struct discovery_buffer_view *vb = &g->vertex_buffers[0];
-    const struct discovery_root_binding *root = &g->graphics[0];
-    enum ui_cpu_shader_id shader=ui_cpu_identify(list->pipeline_state);
-    const char *debug=getenv("LOADER_UI_SHADER_DEBUG");
-    if(debug&&!strcmp(debug,"1")) {
-        static atomic_uint seen;
-        unsigned mask=1u<<(unsigned)shader;
-        if(!(atomic_fetch_or_explicit(&seen,mask,memory_order_relaxed)&mask))
-            fprintf(stderr,"UI shader dispatched: id=%u pso=%p stride=%u\n",(unsigned)shader,list->pipeline_state,vb->stride_or_format);
-    }
-    if(shader==UI_CPU_TEXTURE_RGBA || shader==UI_CPU_TEXTURE_ALPHA || shader==UI_CPU_TEXTURE_DITHER) {
-        ui_debug_capture_textured(list,count,instances,first,base,first_instance,shader); return;
-    }
-    if (list->closed || !count || count % 3 ||
-        instances != 1 || first_instance != 0 ||
-        list->primitive_topology != 4 || !g->has_index_buffer ||
-        ib->stride_or_format != 57 || vb->stride_or_format != 16 ||
-        root->kind != DISCOVERY_ROOT_TABLE || !root->address ||
-        !g->viewport_count || (shader!=UI_CPU_VECTOR_BATCHED && shader!=UI_CPU_VECTOR_SINGLE)) {
-        ui_debug_rejected("pipeline or binding state", count);
-        return;
-    }
-    if ((uint64_t)first + count > ib->size / 2u || count > UI_DEBUG_MAX_VERTICES ||
-        ib->address > UINT64_MAX - (uint64_t)first * 2u ||
-        root->address > UINT64_MAX - 16u) {
-        ui_debug_rejected("buffer bounds", count);
-        return;
-    }
-
-    /* Read the buffer descriptor, not a fixed offset from the table. */
-    uint64_t header;
-    if (!page_mapping_read(&header, root->address, sizeof(header)) ||
-        !(header & UINT64_C(0xffffffffffff))) {
-        ui_debug_rejected("descriptor header", count);
-        return;
-    }
-
-    const char *failure = "index read/allocation";
-    uint16_t *ids = malloc((size_t)count * sizeof(*ids));
-    struct ui_debug_guest_vertex *raw = NULL;
-    struct ui_debug_vertex *decoded = NULL;
-    if (!ids || !page_mapping_read(ids, ib->address + (uint64_t)first * 2u,
-                                  (size_t)count * sizeof(*ids))) goto out;
-    uint32_t min_id=UINT32_MAX,max_id=0;
-    for(uint32_t j=0;j<count;++j){int64_t id=(int64_t)ids[j]+base;if(id<0||(uint64_t)id>=vb->size/sizeof(*raw))goto out;
-        if((uint32_t)id<min_id)min_id=(uint32_t)id;if((uint32_t)id>max_id)max_id=(uint32_t)id;}
-    size_t n=(size_t)max_id-min_id+1;
-    failure="vertex read/allocation";
-    if(vb->address>UINT64_MAX-(uint64_t)min_id*sizeof(*raw))goto out;
-    raw=malloc(n*sizeof(*raw));decoded=calloc(n,sizeof(*decoded));
-    if(!raw||!decoded||!page_mapping_read(raw,vb->address+(uint64_t)min_id*sizeof(*raw),n*sizeof(*raw)))goto out;
-    for(uint32_t j=0;j<count;++j)ids[j]=(uint16_t)((int64_t)ids[j]+base-min_id);
-    uint32_t cb_desc[4];
-    if(!page_mapping_read(cb_desc,root->address,sizeof(cb_desc)))goto out;
-    struct xbox_device *device=(struct xbox_device *)list->base.parent;
-    float transforms[256][16];bool loaded[256]={0};
-    unsigned cb_stride=(cb_desc[1]>>16)&0x3fffu;
-    uint64_t cb_bytes=(uint64_t)cb_desc[2]*(cb_stride?cb_stride:1);
-    for(uint32_t j=0;j<count;++j){
-        uint16_t id=ids[j];if(decoded[id].opacity==1)continue;
-        const struct ui_debug_guest_vertex *v=&raw[id];
-        unsigned k=shader==UI_CPU_VECTOR_SINGLE?0:(v->attributes>>16)&255u;
-        failure="transform read";
-        if(!loaded[k]){
-            if((uint64_t)(k+1)*64>cb_bytes)goto out;
-            pthread_mutex_lock(&page_mapping_lock);
-            bool ok=yuv_debug_cb_read(device,cb_desc,k*64u,transforms[k],64);
-            pthread_mutex_unlock(&page_mapping_lock);
-            if(!ok)goto out;loaded[k]=true;
-        }
-        failure="invalid UI shader inputs";
-        if(!ui_shader_vertex(v,transforms[k],&decoded[id]))goto out;
-    }
-    const char *capture=getenv("LOADER_UI_SHADER_DEBUG");
-    if(capture&&!strcmp(capture,"1"))ui_snapshot_draw(list,count>=100?2u:1u,count,first,ids,(size_t)count*sizeof(*ids),raw,n*sizeof(*raw));
-    failure = "recording capacity";
-    if (!ui_debug_reserve(&list->ui_recorded, count)) goto out;
-    failure = NULL;
-    for (uint32_t j = 0; j < count; j+=3) {
-        struct ui_debug_vertex tri[3]={decoded[ids[j]],decoded[ids[j+1]],decoded[ids[j+2]]};
-        for(unsigned k=0;k<3;k++)tri[k].gpu_index=ids[j+k];
-        if (shader==UI_CPU_VECTOR_SINGLE) {
-            /* Constant transforms: PS uses flat attributes for add/mul. */
-            for(unsigned i=1;i<3;++i) { memcpy(tri[i].add,tri[0].add,sizeof(tri[i].add)); memcpy(tri[i].mul,tri[0].mul,sizeof(tri[i].mul)); }
-        }
-        memcpy(list->ui_recorded.vertices+list->ui_recorded.count,tri,sizeof(tri));
-        list->ui_recorded.count+=3;
-    }
-    static atomic_uint successful_captures;
-    unsigned hit = atomic_fetch_add_explicit(&successful_captures, 1, memory_order_relaxed) + 1;
-    if (hit <= 8 || (hit && !(hit & (hit - 1))))
-        log_info("UI preview capture: indices=%u total_vertices=%zu hits=%u",
-                 count, list->ui_recorded.count, hit);
-out:
-    if (failure) ui_debug_rejected(failure, count);
-    free(decoded);
-    free(raw);
-    free(ids);
-}
-
 static void PE_MS_ABI command_list_draw_indexed_instanced(
     struct xbox_command_list *list, uint32_t indices, uint32_t instances,
     uint32_t first_index, int32_t base_vertex, uint32_t first_instance)
 {
     ++list->graphics.draw_count;
     shader_dump_draw(list, __builtin_return_address(0), "indexed", indices, instances, first_index, base_vertex, first_instance);
-    log_info("D3D12CommandList::DrawIndexedInstanced: caller=%p list=%p indices=%u instances=%u first_index=%u base_vertex=%d first_instance=%u topology=%u pipeline=%p (discovery only)",
+    log_info("D3D12CommandList::DrawIndexedInstanced: caller=%p list=%p indices=%u instances=%u first_index=%u base_vertex=%d first_instance=%u topology=%u pipeline=%p",
              __builtin_return_address(0), (void *)list, indices, instances,
              first_index, base_vertex, first_instance, list->primitive_topology, list->pipeline_state);
-    /* Hash-based identification, independent of guest code addresses. */
-    enum ui_cpu_shader_id shader=ui_cpu_identify(list->pipeline_state);
-    size_t ui_first=list->ui_recorded.count;
-    if(shader==UI_CPU_VECTOR_BATCHED||shader==UI_CPU_VECTOR_SINGLE||shader==UI_CPU_TEXTURE_RGBA||shader==UI_CPU_TEXTURE_ALPHA||shader==UI_CPU_TEXTURE_DITHER)
-        ui_debug_capture(list, indices, instances, first_index, base_vertex, first_instance);
-    ui_mark_draw(list,ui_first);
+    native_draw_guest(list,true,indices,instances,first_index,base_vertex,first_instance);
 }
 
 static void PE_MS_ABI command_list_dispatch(
@@ -3399,6 +2488,7 @@ static void PE_MS_ABI command_list_clear_depth_stencil_view(
              flags, depth, (unsigned)stencil, count, (const void *)rects);
     if (!target || (count && !rects))
         PATCH_ABORT();
+    native_clear_depth_guest(list,target,flags,depth,stencil,count,rects);
 }
 
 static void PE_MS_ABI command_list_set_marker(
@@ -3961,8 +3051,11 @@ struct xbox_resource {
     void (PE_MS_ABI *release_display_memory)(void *, uint64_t);
     struct d3d12_resource_desc desc;
     uint32_t initial_state;
+    struct ng_image *native;
+    struct xbox_resource *native_next;
 };
 
+static struct ng_image *native_image_get(struct xbox_device *,uint64_t);
 static void PE_MS_ABI list_copy_buffer(struct xbox_command_list *list,
     struct xbox_resource *dst, uint64_t doff, struct xbox_resource *src,
     uint64_t soff, uint64_t size)
@@ -3979,6 +3072,14 @@ static void PE_MS_ABI list_copy_buffer(struct xbox_command_list *list,
 static void PE_MS_ABI list_copy_resource(struct xbox_command_list *list,
     struct xbox_resource *dst, struct xbox_resource *src)
 {
+    if(dst&&src&&dst->desc.dimension==3&&src->desc.dimension==3){
+        struct xbox_device *dev=(void *)list->base.parent;
+        struct ng_image *d=native_image_get(dev,dst->gpu_address),*s=native_image_get(dev,src->gpu_address);
+        struct ng_record *r=d&&s?native_record(list):NULL;
+        bool ok=r&&ng_copy_image(r,d,s);ng_image_release(d);ng_image_release(s);
+        if(!ok)log_warn("CopyResource: unsupported native image pair");
+        return;
+    }
     if (!dst || !src || dst->desc.width != src->desc.width ||
         dst->desc.dimension != 1 || src->desc.dimension != 1) {
         log_warn("CopyResource: only equal-sized buffers supported"); return;
@@ -3986,7 +3087,9 @@ static void PE_MS_ABI list_copy_resource(struct xbox_command_list *list,
     list_copy_buffer(list,dst,0,src,0,src->desc.width);
 }
 
-extern void guest_window_present_debug(void);
+static void native_resource_register(struct xbox_resource *);
+static void native_resource_unregister(struct xbox_resource *);
+static void placed_resource_destroy(struct com_object *object){native_resource_unregister((struct xbox_resource *)object);}
 
 static int32_t PE_MS_ABI queue_present_x(
     struct xbox_command_queue *queue,
@@ -4057,34 +3160,15 @@ static int32_t PE_MS_ABI queue_present_x(
     struct queue_job *job=calloc(1,sizeof(*job));
     if(!job)return E_OUTOFMEMORY;
     job->kind=QUEUE_JOB_PRESENT;job->bytes=sizeof(*job);job->has_plane=plane_count!=0;
-    if(plane_count){job->token=planes[0].token;if(planes[0].resource_count)job->present_address=planes[0].resources[0]->gpu_address;}
+    if(plane_count){job->token=planes[0].token;if(planes[0].resource_count){job->present_address=planes[0].resources[0]->gpu_address;job->present_image=native_image_get((struct xbox_device *)queue->base.parent,job->present_address);}}
     if(!queue_enqueue(queue,job)){queue_job_free(job);return E_FAIL;}
     return S_OK;
 }
 
-static void queue_publish_present(struct xbox_command_queue *queue,bool has_plane,uint64_t token,uint64_t address)
+static void queue_publish_present(struct xbox_command_queue *queue,struct ng_image *image)
 {
-    {
-        pthread_mutex_lock(&ui_debug_lock);
-        ui_debug_buffer_destroy(&ui_debug_ready);
-        if (has_plane && queue->ui_has_token && queue->ui_token == token) {
-            ui_debug_ready = queue->ui_pending;
-            ui_debug_ready.present_address=address;
-            queue->ui_pending = (struct ui_debug_buffer){0};
-        }
-        ui_debug_ready_valid = true;
-        static atomic_uint ui_presents;
-        unsigned hit = atomic_fetch_add_explicit(&ui_presents, 1, memory_order_relaxed) + 1;
-        if (hit <= 16 || (hit && !(hit & (hit - 1))))
-            log_info("UI preview publish: token=%llu pending_token=%llu vertices=%zu",
-                     (unsigned long long)token,
-                     (unsigned long long)queue->ui_token, ui_debug_ready.count);
-        ui_debug_buffer_clear(&queue->ui_pending);
-        queue->ui_has_token = false;
-        pthread_mutex_unlock(&ui_debug_lock);
-    }
-    guest_window_present_debug();
-
+    if(!image)return;
+    if(!ng_present(queue->native,image)){static atomic_uint misses;unsigned n=atomic_fetch_add(&misses,1)+1;if(n<=8||!(n&(n-1)))fprintf(stderr,"[native] PresentX failed (%u)\n",n);}
 }
 
 static uint64_t PE_MS_ABI resource_get_gpu_virtual_address(
@@ -4236,6 +3320,8 @@ static int32_t create_resource(struct xbox_device *device, uint64_t address, con
     resource->gpu_address = address;
     resource->desc = *desc;
     resource->initial_state = initial_state;
+    resource->base.destroy=placed_resource_destroy;
+    native_resource_register(resource);
 
     COM_METHOD(&resource->base, 8, resource_map);
     COM_METHOD(&resource->base, 9, resource_unmap);
@@ -4862,6 +3948,51 @@ struct d3d12_srv_desc {
 _Static_assert(sizeof(struct d3d12_srv_desc) == 40,
                "Invalid SRV descriptor layout");
 
+/* Private image-reference descriptor for the native compatibility backend.
+ * It travels through the same guest descriptor copies as a T# but is never
+ * submitted as an AMD hardware descriptor. Opaque RT memory is owned by
+ * vkd3d, so no Xbox tiling or pitch is needed to sample its native image. */
+#define NATIVE_RT_SRV_TAG UINT32_C(0x4e525456)
+static bool native_rt_srv_reference(const struct xbox_resource *r,
+    const struct d3d12_srv_desc *v, uint32_t words[8])
+{
+    const struct d3d12_resource_desc *d = &r->desc;
+    uint64_t va = r->gpu_address;
+    if (d->dimension != 3 || !(d->flags & 1u) || (d->flags & 2u) ||
+        d->depth_or_array_size != 1 || d->sample_count != 1 ||
+        !d->width || d->width > 16384 || !d->height || d->height > 16384 ||
+        !va || (va & 255u) || va >= (UINT64_C(1) << 48) ||
+        v->dimension != 4 || v->format != d->format ||
+        gfx10_view_dword(v->data, 0) || gfx10_view_dword(v->data, 2) ||
+        (gfx10_view_dword(v->data, 3) & 0x7fffffffu) ||
+        !(v->component_mapping & 0x1000u) || (v->component_mapping & ~0x1fffu))
+        return false;
+    /* Only float/normalized color views, not integer/depth/MSAA views. */
+    switch (v->format) {
+    case 2: case 10: case 16: case 26: case 28: case 29: case 34:
+    case 35: case 41: case 49: case 54: case 56: case 61: case 65:
+    case 67: case 87: case 91: break;
+    default: return false;
+    }
+    uint32_t selectors = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned c = (v->component_mapping >> (3*i)) & 7u;
+        if (c > 5) return false;
+        selectors |= (c < 4 ? c + 4 : c - 4) << (3*i);
+    }
+    uint32_t bytes = 0, code = 0, channels = 0;
+    (void)gfx10_image_format(v->format, &bytes, &code, &channels);
+    uint32_t w = (uint32_t)d->width - 1, h = d->height - 1;
+    memset(words, 0, 32);
+    words[0] = (uint32_t)(va >> 8);
+    words[1] = (uint32_t)(va >> 40) | (code << 20) | ((w & 3u) << 30);
+    words[2] = (w >> 2) | (h << 14) | (1u << 31);
+    words[3] = selectors | (31u << 20) | (9u << 28);
+    words[6] = v->component_mapping;
+    words[7] = NATIVE_RT_SRV_TAG;
+    return true;
+}
+
 static void PE_MS_ABI device_create_shader_resource_view(
     struct xbox_device *device,
     struct xbox_resource *resource,
@@ -4919,9 +4050,16 @@ static void PE_MS_ABI device_create_shader_resource_view(
             desc->dimension, desc->component_mapping, desc->data, false, words);
         if (!reason)
             gfx10_store_image_view("SRV", destination, words);
-        else
+        else if (native_rt_srv_reference(resource, desc, words)) {
+            memcpy((void *)(uintptr_t)destination, words, sizeof(words));
+            log_info("Native RT SRV: va=%#llx dst=%#llx format=%u (opaque layout reference)",
+                (unsigned long long)resource->gpu_address,
+                (unsigned long long)destination, desc->format);
+        } else {
+            memset((void *)(uintptr_t)destination, 0, sizeof(words));
             gfx10_log_view("SRV", resource, desc->format, desc->dimension,
                            destination, reason);
+        }
         return;
     }
     gfx10_log_view("SRV", resource, desc ? desc->format : 0,
@@ -5020,7 +4158,7 @@ static void PE_MS_ABI device_create_render_target_view(
     }
 
     memcpy((void *)destination, &view, sizeof(view));
-    if(view.dimension==4 && view.mip==0)ui_target_register(resource->gpu_address,(unsigned)resource->desc.width,resource->desc.height);
+
 
     log_dbg(
         "CreateRenderTargetView: format=%u dimension=%u "
@@ -5882,7 +5020,7 @@ device_get_resource_allocation_info_2(
 static void committed_resource_destroy(struct com_object *object)
 {
     struct xbox_resource *resource = (struct xbox_resource *)object;
-    ui_target_unregister(resource->gpu_address);
+    native_resource_unregister(resource);
 
     if (resource->release_display_memory != NULL)
         resource->release_display_memory(resource->owned_mapping, DISPLAY_XMEM_ATTRIBUTES);
@@ -6689,110 +5827,6 @@ struct xbox_graphics_pipeline_state {
     uint8_t bytes[];
 };
 
-/* A bounded, one-shot data capture for each observed startup UI PSO.
- * No environment flag and no change to guest resources or normal rendering.
- * Text hex records preserve exact bytes for offline shader/descriptor decoding. */
-static pthread_mutex_t ui_snapshot_lock = PTHREAD_MUTEX_INITIALIZER;
-static FILE *ui_snapshot_file;
-static bool ui_snapshot_open_attempted;
-static struct { const void *pipeline; uint32_t kind; } ui_snapshot_seen[16];
-static size_t ui_snapshot_count;
-
-static void ui_snapshot_bytes(FILE *f, const char *name, const void *data, size_t n)
-{
-    if (!data || n > 2u * 1024u * 1024u) return;
-    const uint8_t *p = data;
-    fprintf(f, "%s bytes=%zu\n", name, n);
-    for (size_t i = 0; i < n; ++i) {
-        fprintf(f, "%02x", (unsigned)p[i]);
-        if ((i & 31u) == 31u || i + 1 == n) fputc('\n', f);
-    }
-}
-
-static void ui_snapshot_memory(FILE *f, const char *name, uint64_t addr, size_t n)
-{
-    if (!addr || !n || n > 65536u) return;
-    uint8_t *p = malloc(n);
-    if (!p) return;
-    if (page_mapping_read(p, addr, n)) ui_snapshot_bytes(f, name, p, n);
-    else fprintf(f, "%s unreadable address=%#llx bytes=%zu\n", name,
-                 (unsigned long long)addr, n);
-    free(p);
-}
-
-static const struct xbox_graphics_pipeline_state *ui_cpu_original_graphics(const void *p);
-
-static void ui_snapshot_draw(const struct xbox_command_list *list,
-    uint32_t kind, uint32_t count, uint32_t first,
-    const void *indices, size_t index_bytes,
-    const void *vertices, size_t vertex_bytes)
-{
-    if (!list->pipeline_state) return;
-    const struct xbox_graphics_pipeline_state *p=ui_cpu_original_graphics(list->pipeline_state);
-    if (!p) return;
-    pthread_mutex_lock(&ui_snapshot_lock);
-    for (size_t i = 0; i < ui_snapshot_count; ++i)
-        if (ui_snapshot_seen[i].pipeline == list->pipeline_state &&
-            ui_snapshot_seen[i].kind == kind) goto out;
-    if (ui_snapshot_count == sizeof(ui_snapshot_seen)/sizeof(ui_snapshot_seen[0])) goto out;
-    if (!ui_snapshot_open_attempted) {
-        ui_snapshot_open_attempted = true;
-        char path[] = "/tmp/loader-ui-data-XXXXXX";
-        int fd = mkstemp(path);
-        if (fd >= 0) {
-            ui_snapshot_file = fdopen(fd, "w");
-            if (!ui_snapshot_file) { close(fd); unlink(path); }
-            else log_info("UI data snapshot: %s", path);
-        }
-    }
-    FILE *f = ui_snapshot_file;
-    if (!f) goto out;
-    ui_snapshot_seen[ui_snapshot_count].pipeline = list->pipeline_state;
-    ui_snapshot_seen[ui_snapshot_count++].kind = kind;
-    const struct discovery_graphics_state *g = &list->graphics;
-    fprintf(f, "\nDRAW kind=%u count=%u first=%u topology=%u pso=%p\n", kind,
-            count, first, list->primitive_topology, list->pipeline_state);
-    for (unsigned i = 0; i < 6; ++i) {
-        char label[32]; snprintf(label, sizeof(label), "pso_part_%u", i);
-        ui_snapshot_bytes(f, label, p->parts[i].data, p->parts[i].size);
-    }
-    if (list->graphics_root_signature)
-        ui_snapshot_bytes(f, "root_signature", list->graphics_root_signature->bytes,
-                          list->graphics_root_signature->size);
-    for (unsigned i = 0; i < DISCOVERY_ROOT_SLOTS; ++i) {
-        const struct discovery_root_binding *b = &g->graphics[i];
-        if (b->kind == DISCOVERY_ROOT_NONE) continue;
-        fprintf(f, "binding=%u kind=%u address=%#llx mask=%#llx\n", i,
-                (unsigned)b->kind, (unsigned long long)b->address,
-                (unsigned long long)b->constant_mask);
-        char label[32]; snprintf(label, sizeof(label), "binding_%u", i);
-        if (b->kind == DISCOVERY_ROOT_CONSTANTS)
-            ui_snapshot_bytes(f, label, b->constants, sizeof(b->constants));
-        else if (b->kind == DISCOVERY_ROOT_TABLE || b->kind == DISCOVERY_ROOT_SRV ||
-                 b->kind == DISCOVERY_ROOT_CBV)
-            ui_snapshot_memory(f, label, b->address,
-                kind && i == 0 && b->kind == DISCOVERY_ROOT_TABLE ? 32u+24u*64u : 128u);
-    }
-    const struct discovery_buffer_view *vb = &g->vertex_buffers[0];
-    fprintf(f, "vb_address=%#llx vb_size=%u stride=%u\n",
-            (unsigned long long)vb->address, vb->size, vb->stride_or_format);
-    if (kind) {
-        ui_snapshot_bytes(f, "indices_u16", indices, index_bytes);
-        ui_snapshot_bytes(f, "vertices", vertices, vertex_bytes);
-    } else if (vb->stride_or_format && vb->stride_or_format <= 256u &&
-               first <= vb->size/vb->stride_or_format &&
-               count <= vb->size/vb->stride_or_format-first &&
-               vb->address <= UINT64_MAX-(uint64_t)first*vb->stride_or_format) {
-        ui_snapshot_memory(f, "vertices", vb->address+(uint64_t)first*vb->stride_or_format,
-                           (size_t)count*vb->stride_or_format);
-    }
-    fputs("END_DRAW\n", f);
-    fflush(f);
-out:
-    pthread_mutex_unlock(&ui_snapshot_lock);
-}
-
-/* Resolve only the known host object types, never infer the type from size. */
 static const struct xbox_graphics_pipeline_state *ui_cpu_original_graphics(const void *p)
 {
     for (unsigned depth = 0; p && depth < 16; ++depth) {
@@ -6844,174 +5878,6 @@ static uint8_t ui_pipeline_blend(const void *p)
     uint32_t reg=0;if(!g||g->parts[0].size<0xd4)return 0;
     memcpy(&reg,(const uint8_t *)g->parts[0].data+0xd0,4);
     switch(reg){case 0xe5010501u:return 1;case 0xe5040504u:return 3;default:return 0;}
-}
-
-/* VS_Clear uses two packed stream headers: low nibble component count,
- * bits [8:??] byte offset /4, bits [5:8] stride in dwords (native ISA).
- * PS_Clear exports flat float4, so capture triangle positions and color. */
-static void ui_debug_capture_stream(struct xbox_command_list *list,uint32_t count,uint32_t instances,uint32_t first,uint32_t first_instance)
-{
-    enum ui_cpu_shader_id id=ui_cpu_identify(list->pipeline_state);
-    if(list->closed||instances!=1||first_instance||first)return;
-    if(id==UI_CPU_STREAM_CLEAR&&count!=3)return;
-    if(id==UI_CPU_STREAM_CALIBRATION&&count!=3&&count!=4)return;
-    if(id==UI_CPU_STREAM_CLEAR||id==UI_CPU_STREAM_CALIBRATION){
-        static atomic_uint seen;const char *debug=getenv("LOADER_UI_SHADER_DEBUG");unsigned bit=1u<<(unsigned)id;
-        if(debug&&!strcmp(debug,"1")&&!(atomic_fetch_or_explicit(&seen,bit,memory_order_relaxed)&bit))
-            fprintf(stderr,"UI shader stream id=%u topology=%u stride=%u root0_kind=%u\n",id,list->primitive_topology,list->graphics.vertex_buffers[0].stride_or_format,list->graphics.graphics[0].kind);
-    }
-    const struct discovery_root_binding *root=&list->graphics.graphics[0];
-    if(id==UI_CPU_STREAM_CLEAR&&root->kind==DISCOVERY_ROOT_SRV&&root->address&&list->primitive_topology==4){
-        uint32_t header[4];if(!page_mapping_read(header,root->address,sizeof(header))||(header[0]&15)!=3||(header[3]&15)!=4)return;
-        unsigned ps=(header[0]>>3)&60,cs=(header[3]>>3)&60,po=(header[0]>>7)&0x1fffffc,co=(header[3]>>7)&0x1fffffc;
-        if(ps<12||cs<16||po>65536||co>65536)return;
-        struct ui_debug_vertex v[3]={0};float rgba[4];
-        if(!page_mapping_read(rgba,root->address+co,16))return;
-        for(unsigned c=0;c<4;++c)if(!isfinite(rgba[c]))return;
-        for(unsigned k=0;k<3;++k){float pos[3];if(!page_mapping_read(pos,root->address+po+k*ps,12)||!isfinite(pos[0])||!isfinite(pos[1])||fabsf(pos[0])>16||fabsf(pos[1])>16)return;
-            v[k]=(struct ui_debug_vertex){.x=(pos[0]+1)*.5f,.y=(1-pos[1])*.5f,.r=rgba[0],.g=rgba[1],.b=rgba[2],.a=rgba[3],.mode=UI_DEBUG_CLEAR,.coverage=1,.opacity=1};}
-        if(ui_debug_reserve(&list->ui_recorded,3)){memcpy(list->ui_recorded.vertices+list->ui_recorded.count,v,sizeof(v));list->ui_recorded.count+=3;}
-        return;
-    }
-    /* PS_BlitCalibration is a nonlinear two-alpha-texture operation.
-     * VS_Blit is a wrapped shader with an external fetch routine; only use
-     * the verified 24-byte position/color/UV layout for this preview. */
-    if(id!=UI_CPU_STREAM_CALIBRATION||root->kind!=DISCOVERY_ROOT_TABLE||!root->address||!((list->primitive_topology==17&&count==3)||(list->primitive_topology==5&&count==4)))return;
-    const struct discovery_buffer_view *vb=&list->graphics.vertex_buffers[0];
-    struct yuv_guest_vertex in[4];uint32_t table[16];float cb[4];
-    struct xbox_device *device=(struct xbox_device *)list->base.parent;
-    if(vb->stride_or_format!=24||vb->size<count*sizeof(*in)||!page_mapping_read(in,vb->address,count*sizeof(*in))||!page_mapping_read(table,root->address,sizeof(table)))return;
-    /* Read the exact CB float4 at +0x30 (not the first vector). */
-    uint32_t desc[4];if(!page_mapping_read(desc,root->address+64,sizeof(desc)))return;
-    pthread_mutex_lock(&page_mapping_lock);bool ok=yuv_debug_cb_read(device,desc,0x30,cb,sizeof(cb));pthread_mutex_unlock(&page_mapping_lock);
-    if(!ok||!isfinite(cb[0])||!isfinite(cb[1])||!isfinite(cb[2])||!isfinite(cb[3])||cb[2]<=0||cb[3]<=0)return;
-    struct ui_debug_image *a=ui_capture_image(device,table),*b=ui_capture_image(device,table+8);
-    if(!a||!b||!a->width||!b->width){
-        static atomic_bool reported;const char *dbg=getenv("LOADER_UI_SHADER_DEBUG");
-        if(dbg&&!strcmp(dbg,"1")&&!atomic_exchange(&reported,true)){fprintf(stderr,"UI shader calibration image descriptors:");for(unsigned j=0;j<16;++j)fprintf(stderr," %08x",table[j]);fputc('\n',stderr);}
-        ui_debug_image_release(a);ui_debug_image_release(b);return;}
-    struct ui_debug_vertex v[4]={0};
-    for(unsigned k=0;k<count;++k){if(!isfinite(in[k].x)||!isfinite(in[k].y)||!isfinite(in[k].u)||!isfinite(in[k].v)||fabsf(in[k].x)>16||fabsf(in[k].y)>16){ui_debug_image_release(a);ui_debug_image_release(b);return;}
-        v[k]=(struct ui_debug_vertex){.x=(in[k].x+1)*.5f,.y=(1-in[k].y)*.5f,.u=in[k].u,.v=in[k].v,.mode=UI_DEBUG_CALIBRATION,.coverage=1,.opacity=1,.image=a,.image2=b};memcpy(v[k].add,cb,sizeof(cb));}
-    if(count==3){v[3]=v[1];v[3].x=v[0].x+v[2].x-v[1].x;v[3].y=v[0].y+v[2].y-v[1].y;v[3].u=v[0].u+v[2].u-v[1].u;v[3].v=v[0].v+v[2].v-v[1].v;}
-    size_t bytes=ui_share_snapshot(&list->ui_recorded,&a)+ui_share_snapshot(&list->ui_recorded,&b);
-    for(unsigned k=0;k<4;++k){v[k].image=a;v[k].image2=b;}
-    if(bytes>UI_DEBUG_MAX_FRAME_VIDEO_BYTES-list->ui_recorded.image_bytes||!ui_debug_reserve(&list->ui_recorded,6)){ui_debug_image_release(a);ui_debug_image_release(b);return;}
-    const unsigned ids[6]={0,1,2,0,2,3},strip[6]={0,1,2,2,1,3};for(unsigned k=0;k<6;++k){struct ui_debug_vertex q=v[(count==4?strip:ids)[k]];q.image_owner=k==0;list->ui_recorded.vertices[list->ui_recorded.count++]=q;}list->ui_recorded.image_bytes+=bytes;
-}
-
-/* Experimental reference shader: VS passes clip-space XYZ + RGBA8;
- * PS multiplies interpolated RGBA by float4 at CB + 0x20. The product
- * can be moved to the vertices for a uniform tint. The existing preview
- * still flattens render targets and assumes straight-alpha blending, so
- * this path is opt-in until the original blend/target state is decoded. */
-static void ui_debug_capture_tint(struct xbox_command_list *list, uint32_t count,
-                                  uint32_t instances, uint32_t first, uint32_t first_instance)
-{
-    const char *enabled = getenv("LOADER_UI_TINT_PREVIEW");
-    if ((enabled && !strcmp(enabled, "0")) || list->closed || count != 3 ||
-        instances != 1 || first_instance || list->primitive_topology != 17 ||
-        ui_cpu_identify(list->pipeline_state) != UI_CPU_TINT) return;
-    const struct discovery_buffer_view *vb = &list->graphics.vertex_buffers[0];
-    const struct discovery_root_binding *root = &list->graphics.graphics[0];
-    struct { float x,y,z; uint32_t color; float u,v; } in[3];
-    if (vb->stride_or_format != 24 || (uint64_t)first+3 > vb->size/24 ||
-        vb->address > UINT64_MAX-(uint64_t)first*24 ||
-        root->kind != DISCOVERY_ROOT_TABLE || !root->address ||
-        !page_mapping_read(in, vb->address+(uint64_t)first*24, sizeof(in))) return;
-    uint64_t descriptor;
-    float tint[4];
-    if (!page_mapping_read(&descriptor, root->address, sizeof(descriptor))) return;
-    uint64_t cb = descriptor & UINT64_C(0xffffffffffff);
-    if (!cb || !page_mapping_read(tint, cb+0x20, sizeof(tint))) return;
-    for (unsigned c=0; c<4; ++c) if (!isfinite(tint[c])) return;
-    /* Only the observed axis-aligned three-corner rectangle; do not guess
-     * arbitrary Xbox topology-17 interpolation or clip-space semantics. */
-    if (in[0].x != in[1].x || in[1].y != in[2].y ||
-        in[0].x == in[2].x || in[0].y == in[1].y ||
-        in[0].z != in[1].z || in[1].z != in[2].z ||
-        in[0].color != in[1].color || in[1].color != in[2].color) return;
-    for (unsigned i=0; i<3; ++i)
-        if (!isfinite(in[i].x) || !isfinite(in[i].y) || !isfinite(in[i].z) ||
-            fabsf(in[i].x)>1.0f || fabsf(in[i].y)>1.0f) return;
-    if (!ui_debug_reserve(&list->ui_recorded, 6)) return;
-    float rgba[4];
-    for (unsigned c=0;c<4;++c)
-        rgba[c] = ui_shader_saturate(((in[0].color>>(8*c))&255u)/255.0f*tint[c]);
-    struct ui_debug_vertex v[4];
-    for (unsigned i=0;i<4;++i) {
-        float x=i==3?in[2].x:in[i].x, y=i==3?in[0].y:in[i].y;
-        v[i]=(struct ui_debug_vertex){.x=(x+1)*0.5f,.y=(1-y)*0.5f,
-            .r=rgba[0],.g=rgba[1],.b=rgba[2],.a=rgba[3]};
-    }
-    static const unsigned ids[6]={0,1,2,0,2,3};
-    for (unsigned i=0;i<6;++i)
-        list->ui_recorded.vertices[list->ui_recorded.count++]=v[ids[i]];
-}
-
-/* The two 24-byte texture blits share the same matrix/UV VS. A final
- * blit often samples a guest render target that our preview never writes.
- * Keep explicit opt-in for testing only CPU-backed texture inputs. */
-static void ui_debug_capture_blit(struct xbox_command_list *list,uint32_t count,
-    uint32_t instances,uint32_t first,uint32_t first_instance)
-{
-    const char *enabled=getenv("LOADER_UI_TEXTURE_BLIT_PREVIEW");
-    if(enabled&&!strcmp(enabled,"0"))return;
-    enum ui_cpu_shader_id id=ui_cpu_identify(list->pipeline_state);
-    if(id!=UI_CPU_TEXTURE_MODULATE&&id!=UI_CPU_TEXTURE_SRGB)return;
-    const struct discovery_buffer_view *vb=&list->graphics.vertex_buffers[0];
-    const struct discovery_root_binding *root=&list->graphics.graphics[0];
-    unsigned top=list->primitive_topology;
-    if(list->closed||instances!=1||first_instance||!((top==17&&count==3)||(top==5&&count==4)||(top==4&&count==3))||vb->stride_or_format!=24||(uint64_t)first+count>vb->size/24||vb->address>UINT64_MAX-(uint64_t)first*24||root->kind!=DISCOVERY_ROOT_TABLE||!root->address)return;
-    struct xbox_device *device=(struct xbox_device *)list->base.parent;
-    uint32_t table[20]; float object[16],view[16]; struct yuv_guest_vertex in[4];
-    if(!page_mapping_read(table,root->address,sizeof(table))||!page_mapping_read(in,vb->address+(uint64_t)first*24,count*sizeof(*in)))return;
-    pthread_mutex_lock(&page_mapping_lock);
-    bool ok=yuv_debug_cb_read(device,table+16,0x160,view,sizeof(view));
-    if(ok && !(table[0]|table[1]|table[2]|table[3])) { memset(object,0,sizeof(object));for(unsigned k=0;k<4;++k)object[k*5]=1; }
-    else if(ok)ok=yuv_debug_cb_read(device,table,0,object,sizeof(object));
-    pthread_mutex_unlock(&page_mapping_lock);
-    if(!ok)return;
-    for(unsigned i=0;i<16;++i)if(!isfinite(object[i])||!isfinite(view[i]))return;
-    struct ui_debug_vertex v[4]={0}; float cw=0;
-    for(unsigned i=0;i<count;++i) {
-        float p[3],clip[4];
-        for(unsigned j=0;j<3;++j)p[j]=in[i].x*object[j]+in[i].y*object[4+j]+in[i].z*object[8+j]+object[12+j];
-        for(unsigned j=0;j<4;++j)clip[j]=p[0]*view[j]+p[1]*view[4+j]+p[2]*view[8+j]+view[12+j];
-        if(!isfinite(clip[3])||clip[3]<=1e-6f||(i&&fabsf(clip[3]-cw)>1e-5f*fabsf(cw)))return;
-        cw=clip[3];
-        v[i]=(struct ui_debug_vertex){.x=(1+clip[0]/cw)*.5f,.y=(1-clip[1]/cw)*.5f,.u=in[i].u,.v=in[i].v,
-            .r=(in[i].color&255)/255.f,.g=((in[i].color>>8)&255)/255.f,.b=((in[i].color>>16)&255)/255.f,.a=(in[i].color>>24)/255.f,
-            .coverage=1,.opacity=1,.mode=id==UI_CPU_TEXTURE_SRGB?UI_DEBUG_SHADER_SRGB:UI_DEBUG_SHADER_MODULATE};
-        if(!isfinite(v[i].x)||!isfinite(v[i].y)||!isfinite(v[i].u)||!isfinite(v[i].v)||fabsf(v[i].x)>16||fabsf(v[i].y)>16)return;
-    }
-    if(top==17) {
-        /* Observed 3-corner rectangle: complete the affine fourth vertex. */
-        v[3]=v[1];v[3].x=v[0].x+v[2].x-v[1].x;v[3].y=v[0].y+v[2].y-v[1].y;
-        v[3].u=v[0].u+v[2].u-v[1].u;v[3].v=v[0].v+v[2].v-v[1].v;
-        v[3].r=v[0].r+v[2].r-v[1].r;v[3].g=v[0].g+v[2].g-v[1].g;v[3].b=v[0].b+v[2].b-v[1].b;v[3].a=v[0].a+v[2].a-v[1].a;
-    }
-    unsigned n=top==4?3:6;
-    struct ui_debug_image *im=ui_capture_image(device,table+8);if(!im)return;
-    size_t bytes=ui_share_snapshot(&list->ui_recorded,&im);
-    if(bytes>UI_DEBUG_MAX_FRAME_VIDEO_BYTES-list->ui_recorded.image_bytes||!ui_debug_reserve(&list->ui_recorded,n)){ui_debug_image_release(im);return;}
-    static const unsigned rect[6]={0,1,2,0,2,3},strip[6]={0,1,2,2,1,3};
-    for(unsigned i=0;i<n;++i){struct ui_debug_vertex q=v[(top==5?strip:rect)[i]];q.image=im;q.image_owner=i==0;list->ui_recorded.vertices[list->ui_recorded.count++]=q;}
-    list->ui_recorded.image_bytes+=bytes;
-}
-
-static bool yuv_debug_pipeline_supported(const void *p)
-{
-    if (!p) return false;
-    const struct com_object *object=p;
-    if (!object->name || strcmp(object->name,"GraphicsPipelineStateX")) return false;
-    const struct xbox_graphics_pipeline_state *pipeline=p;
-    const size_t expected[6]={388,188,576,400,576,240};
-    static const uint8_t ps[]={0xde,0x0f,0x80,0xd5,0x68,0x77,0xfe,0x03,0x50,0x3d,0x32,0xee,0xf4,0xc7,0x80,0xd5,0x53,0x73,0xff,0x03,0x26,0xca,0x3b,0x3a};
-    static const uint8_t vs[]={0xf6,0xf5,0x80,0xd5,0x96,0x87,0xfe,0x03,0xed,0x93,0x29,0x44,0x1a,0xdc,0x80,0xd5,0x8c,0xeb,0xff,0x03,0x56,0x5b,0xd4,0xb9};
-    for (unsigned i=0;i<6;++i) if (pipeline->parts[i].size!=expected[i]) return false;
-    return pipeline->parts[2].data && pipeline->parts[4].data &&
-        !memcmp(pipeline->parts[2].data,ps,sizeof(ps)) && !memcmp(pipeline->parts[4].data,vs,sizeof(vs));
 }
 
 static void graphics_pipeline_destroy(struct com_object *object)
@@ -7384,8 +6250,11 @@ static void PE_MS_ABI device_get_copyable_footprints(struct xbox_device *d,
     if(total) *total=cursor-initial;
 }
 
+#include "native_xbox.inc"
+
 static struct xbox_device *host_create_device(void)
 {
+    if(!ng_init(false))return NULL;
     struct xbox_device *device = (struct xbox_device *)
         com_create(sizeof(*device), "Device", device_iid, NULL, false);
     if (device == NULL)

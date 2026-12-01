@@ -11,12 +11,12 @@
 #include <unistd.h>
 
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+#include <vulkan/vulkan.h>
 
 #include <iat_patch.h>
 #include <host.h>
 #include <log.h>
-#include "ui_debug_frame.h"
-#include "gpu_backend.h"
 #include "gameinput_host.h"
 
 typedef intptr_t (PE_MS_ABI *win_wndproc_fn)(
@@ -270,9 +270,7 @@ static uint16_t PE_MS_ABI RegisterClassExA(
 struct guest_window {
     SDL_Window *native;
     SDL_WindowID id;
-    SDL_Renderer *renderer;
-    SDL_Texture *gpu_present_texture;
-    unsigned gpu_width,gpu_height;
+
 
     struct window_class *window_class;
     pthread_t owner;
@@ -364,7 +362,7 @@ static void host_create_window(void *userdata)
     if (height <= 0)
         height = 1;
 
-    SDL_WindowFlags flags = 0;
+    SDL_WindowFlags flags = SDL_WINDOW_VULKAN;
 
     if (request->style & WIN_WS_THICKFRAME)
         flags |= SDL_WINDOW_RESIZABLE;
@@ -568,69 +566,39 @@ static struct guest_window *find_present_window(void)
     return NULL;
 }
 
-static bool ensure_window_renderer(struct guest_window *window)
+/* SDL operations stay on the host main thread; WSI uses the vkd3d VkDevice. */
+struct vulkan_extensions_request { const char *const *names; uint32_t count; };
+static void host_vulkan_extensions(void *arg)
 {
-    if (window->renderer != NULL)
-        return true;
-
-    window->renderer = SDL_CreateRenderer(window->native, NULL);
-    if (window->renderer == NULL) {
-        log_err("Present: SDL_CreateRenderer failed: %s", SDL_GetError());
-        return false;
-    }
-
-    if (!SDL_SetRenderDrawBlendMode(window->renderer, SDL_BLENDMODE_BLEND))
-        log_err("Present: SDL_SetRenderDrawBlendMode failed: %s", SDL_GetError());
-
-    log_info("Present: created SDL renderer=%p for hwnd=%p native=%p",
-             (void *)window->renderer,
-             (void *)window,
-             (void *)window->native);
-
-    return true;
+    struct vulkan_extensions_request *r=arg;
+    static bool loaded;
+    if(!window_initialize())return;
+    if(!loaded){if(!SDL_Vulkan_LoadLibrary(NULL)){fprintf(stderr,"[native] SDL_Vulkan_LoadLibrary: %s\n",SDL_GetError());return;}loaded=true;}
+    r->names=SDL_Vulkan_GetInstanceExtensions(&r->count);
 }
-
-/* SDL only displays pixels produced by the native D3D12 render target. */
-static atomic_bool gpu_present_queued;
-static void host_present_debug(void *userdata)
+bool guest_window_vulkan_extensions(const char *const **names,uint32_t *count)
 {
-    (void)userdata;
-    atomic_store_explicit(&gpu_present_queued,false,memory_order_release);
-    struct guest_window *window=find_present_window();
-    if(!window)return;
-    struct ui_debug_frame frame;
-    if(!guest_window_take_debug_frame(&frame))return;
-    struct gpu_frame_pixels gpu={0};
-    if(!ensure_window_renderer(window))goto out;
+    struct vulkan_extensions_request r={0};
+    if(host_main_thread_is_current())host_vulkan_extensions(&r);
+    else if(!host_main_thread_invoke(host_vulkan_extensions,&r,true))return false;
+    *names=r.names;*count=r.count;return r.names!=NULL;
+}
+struct vulkan_surface_request {VkInstance instance;VkSurfaceKHR surface;uint32_t width,height;bool ok;};
+static void host_vulkan_surface(void *arg)
+{
+    struct vulkan_surface_request *r=arg;struct guest_window *w=find_present_window();
+    if(!w)return;
     int width=0,height=0;
-    if(!SDL_GetWindowSizeInPixels(window->native,&width,&height)||width<=0||height<=0)goto out;
-    float w=(float)width,h=(float)height;
-    if(w*9>h*16)w=h*16/9;else h=w*9/16;
-    SDL_FRect vp={((float)width-w)*.5f,((float)height-h)*.5f,w,h};
-    if(!guest_gpu_render_frame(&frame,(unsigned)w,(unsigned)h,&gpu))goto out;
-    if(!window->gpu_present_texture||window->gpu_width!=gpu.width||window->gpu_height!=gpu.height){
-        if(window->gpu_present_texture)SDL_DestroyTexture(window->gpu_present_texture);
-        window->gpu_present_texture=SDL_CreateTexture(window->renderer,SDL_PIXELFORMAT_RGBA32,SDL_TEXTUREACCESS_STREAMING,(int)gpu.width,(int)gpu.height);
-        if(!window->gpu_present_texture)goto out;
-        window->gpu_width=gpu.width;window->gpu_height=gpu.height;
-        SDL_SetTextureBlendMode(window->gpu_present_texture,SDL_BLENDMODE_NONE);
-        SDL_SetTextureScaleMode(window->gpu_present_texture,SDL_SCALEMODE_LINEAR);
-    }
-    if(!SDL_UpdateTexture(window->gpu_present_texture,NULL,gpu.pixels,(int)(gpu.width*4))||
-       !SDL_SetRenderDrawColor(window->renderer,0,0,0,255)||!SDL_RenderClear(window->renderer)||
-       !SDL_RenderTexture(window->renderer,window->gpu_present_texture,NULL,&vp)||!SDL_RenderPresent(window->renderer))
-        fprintf(stderr,"[vkd3d] SDL presentation failed: %s\n",SDL_GetError());
-out:
-    free(gpu.pixels);ui_debug_frame_free(&frame);
+    if(!SDL_GetWindowSizeInPixels(w->native,&width,&height)||width<=0||height<=0)return;
+    if(!r->surface&&!SDL_Vulkan_CreateSurface(w->native,r->instance,NULL,&r->surface)){fprintf(stderr,"[native] SDL_Vulkan_CreateSurface: %s\n",SDL_GetError());return;}
+    r->width=(uint32_t)width;r->height=(uint32_t)height;r->ok=true;
 }
-
-void guest_window_present_debug(void)
+bool guest_window_vulkan_surface(VkInstance instance,VkSurfaceKHR *surface,uint32_t *width,uint32_t *height)
 {
-    /* Mailbox-style presentation: a slow GPU/SDL frame must not block a
-     * queue worker or prevent submission of a cross-queue producer. */
-    if(!atomic_exchange_explicit(&gpu_present_queued,true,memory_order_acq_rel))
-        if(!host_main_thread_invoke(host_present_debug,NULL,false))
-            atomic_store_explicit(&gpu_present_queued,false,memory_order_release);
+    struct vulkan_surface_request r={.instance=instance,.surface=*surface};
+    if(host_main_thread_is_current())host_vulkan_surface(&r);
+    else if(!host_main_thread_invoke(host_vulkan_surface,&r,true))return false;
+    if(!r.ok)return false;*surface=r.surface;*width=r.width;*height=r.height;return true;
 }
 
 static int32_t PE_MS_ABI ShowWindow(void *hwnd, int32_t command)
