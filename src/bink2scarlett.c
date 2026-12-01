@@ -546,7 +546,7 @@ static int bink_audio_decode(struct bink_movie *m, const AVPacket *pkt)
 static void bink_audio_apply_volume(struct bink_movie *m)
 {
     if (!m->audio_output) return;
-    int volume = m->audio_force_volume ? 32768 : atomic_load_explicit(&m->audio_volume, memory_order_relaxed);
+    int volume = m->audio_force_volume ? 3277 : atomic_load_explicit(&m->audio_volume, memory_order_relaxed);
     if (volume == m->audio_applied_volume) return;
     float gain = volume > 0 ? volume / 32768.0f : 0.0f;
     if (bink_sdl.SDL_SetAudioStreamGain(m->audio_output, gain))
@@ -1147,8 +1147,7 @@ static void *PE_MS_ABI bink_open_with_options(const void *source, const void *op
     atomic_init(&movie->audio_play, false);
     atomic_init(&movie->audio_dropped, 0);
     movie->audio_applied_volume = 32768; /* SDL default gain is unity. */
-    const char *force_audio = getenv("LOADER_BINK_FORCE_AUDIO");
-    movie->audio_force_volume = force_audio && !strcmp(force_audio, "1");
+    movie->audio_force_volume = true; /* TODO: Fix this */
     const char *validate = getenv("LOADER_BINK_VALIDATE_PLANES");
     movie->validate_each_frame = validate && !strcmp(validate, "1");
     movie->guest.width = width;

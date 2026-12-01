@@ -256,10 +256,82 @@ fail:
     log_err("XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo: caller=%p object=%p inputs=%p stream=%p type=%u flags=%#x descs=%u layout=%u address=%#llx reason=%s; zero sizes", caller, (void *)self, (const void *)inputs, stream_desc, in.type, in.flags, in.num_descs, in.descs_layout, (unsigned long long)in.descs, reason);
 }
 
+/* Discovery-only: the descriptor array is opaque until its Scarlett ABI
+ * is established. Do not touch the result/scratch resources or claim that
+ * a hardware acceleration structure has been built. */
+static void PE_MS_ABI xbox_bvh_build_batched2_x(
+    struct xbox_bvh_builder *self, void *command_list,
+    uint32_t count, const void *descs)
+{
+    log_info("XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X: "
+             "caller=%p object=%p list=%p count=%u descs=%p "
+             "(discovery stub; no GPU build)",
+             __builtin_return_address(0), (void *)self, command_list,
+             (unsigned)count, descs);
+    (void)self;
+    (void)command_list;
+    (void)count;
+    (void)descs;
+}
+
+/* Rehydration has an HRESULT return, unlike the void build method.
+ * Serialized Scarlett acceleration structures are not decoded by this shim.
+ * Leave all destination buffers untouched and allow a guest fallback if any.
+ */
+static int32_t PE_MS_ABI xbox_bvh_rehydrate_batched2_x(
+    struct xbox_bvh_builder *self, void *command_list,
+    uint32_t count, const void *descs, const uint64_t *serialized_addresses)
+{
+    log_info("XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X: "
+             "caller=%p object=%p list=%p count=%u descs=%p addresses=%p "
+             "(not implemented; no GPU rehydration)",
+             __builtin_return_address(0), (void *)self, command_list,
+             (unsigned)count, descs, (const void *)serialized_addresses);
+    (void)self;
+    (void)command_list;
+    (void)count;
+    (void)descs;
+    (void)serialized_addresses;
+    return (int32_t)UINT32_C(0x80004001); /* E_NOTIMPL */
+}
+
+/* The discovery constructor owns no resources and does not retain the
+ * device. This is an in-place C++ destructor: guest owns object storage. */
+static void PE_MS_ABI xbox_bvh_destruct(struct xbox_bvh_builder *self)
+{
+    log_dbg("XboxBvhBuilder::~XboxBvhBuilder: caller=%p object=%p (discovery stub)",
+            __builtin_return_address(0), (void *)self);
+    (void)self;
+}
+
+/* GPU VAs are opaque here. In particular, CLONE/COMPACT/SERIALIZE/
+ * DESERIALIZE are not interchangeable with a CPU memcpy. A real backend
+ * must implement the requested operation at command-list execution time. */
+static void PE_MS_ABI xbox_bvh_copy_acceleration_structure(
+    struct xbox_bvh_builder *self, void *command_list,
+    uint64_t destination, uint64_t source, uint32_t mode)
+{
+    log_info("XboxBvhBuilder::CopyRaytracingAccelerationStructure: "
+             "caller=%p object=%p list=%p dst=%#llx src=%#llx mode=%u "
+             "(discovery stub; no GPU copy)",
+             __builtin_return_address(0), (void *)self, command_list,
+             (unsigned long long)destination, (unsigned long long)source,
+             (unsigned)mode);
+    (void)self;
+    (void)command_list;
+    (void)destination;
+    (void)source;
+    (void)mode;
+}
+
 static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("XboxBvhBuilder.dll", "??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z", xbox_bvh_construct, IAT_PATCH_STUB),
     IAT_PATCH_EXPORT("XboxBvhBuilder.dll", "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z", xbox_bvh_get_prebuild_info, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("XboxBvhBuilder.dll", "?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z", xbox_bvh_set_64bit_morton_codes, IAT_PATCH_STUB),
+    IAT_PATCH_EXPORT("XboxBvhBuilder.dll", "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z", xbox_bvh_build_batched2_x, IAT_PATCH_STUB),
+    IAT_PATCH_EXPORT("XboxBvhBuilder.dll", "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z", xbox_bvh_rehydrate_batched2_x, IAT_PATCH_STUB),
+    IAT_PATCH_EXPORT("XboxBvhBuilder.dll", "??1XboxBvhBuilder@@QEAA@XZ", xbox_bvh_destruct, IAT_PATCH_STUB),
+    IAT_PATCH_EXPORT("XboxBvhBuilder.dll", "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z", xbox_bvh_copy_acceleration_structure, IAT_PATCH_STUB),
     IAT_PATCH_EXPORT_END,
 };
 

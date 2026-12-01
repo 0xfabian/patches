@@ -317,6 +317,65 @@ static int valid_pfn(uintptr_t pfn)
            physical_live[pfn / XMEM_PFN_STRIDE - 1];
 }
 
+/* Host-side writer for DirectStorage. PFNs refer to the same backing file
+ * used by XMemMapPhysicalPages, including pages not yet mapped by the title. */
+__attribute__((visibility("default")))
+int xmem_write_physical_pages(const uintptr_t *pages, uint16_t page_offset,
+                              const void *data, size_t size)
+{
+    if (!pages || !data || !size || size > SIZE_MAX - page_offset) {
+        log_err("XMem physical write: invalid page array or range");
+        return -1;
+    }
+
+    size_t page_count = (size + page_offset - 1) / XMEM_PAGE_SIZE + 1;
+    int result = -1;
+    pthread_mutex_lock(&xmem_lock);
+
+    /* Reject invalid or freed pages before changing any destination bytes. */
+    for (size_t i = 0; i < page_count; ++i) {
+        if (!valid_pfn(pages[i])) {
+            log_err("XMem physical write: invalid PFN at index %zu: 0x%lx",
+                     i, (unsigned long)pages[i]);
+            goto done;
+        }
+    }
+
+    const unsigned char *source = data;
+    size_t remaining = size;
+    size_t offset = page_offset;
+
+    for (size_t i = 0; i < page_count; ++i) {
+        size_t bytes = XMEM_PAGE_SIZE - offset;
+        if (bytes > remaining)
+            bytes = remaining;
+
+        off_t file_offset = (off_t)((pages[i] / XMEM_PFN_STRIDE - 1) * XMEM_PAGE_SIZE + offset);
+        for (size_t written = 0; written < bytes;) {
+            ssize_t n = pwrite(physical_fd, source + written, bytes - written,
+                               file_offset + (off_t)written);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0) {
+                log_err("XMem physical write: failed PFN=0x%lx offset=0x%zx errno=%d",
+                         (unsigned long)pages[i], offset + written, n < 0 ? errno : EIO);
+                goto done;
+            }
+            written += (size_t)n;
+        }
+
+        source += bytes;
+        remaining -= bytes;
+        offset = 0;
+    }
+
+    result = 0;
+
+done:
+    pthread_mutex_unlock(&xmem_lock);
+    return result;
+}
+
 static __attribute__((sysv_abi, noipa)) void *host_map_physical(
     void *address, uintptr_t page_count, const uintptr_t *pages, void *caller)
 {

@@ -1557,12 +1557,13 @@ static void ui_mark_draw(struct xbox_command_list *list, size_t first)
     uint64_t target=0;
     if(g->render_target_count) page_mapping_read(&target,g->render_targets[0],sizeof(target));
     const struct discovery_viewport *vp=&g->viewports[0];
-    unsigned width=3840,height=2160;
-    if(g->viewport_count && isfinite(vp->width)&&isfinite(vp->height)&&vp->width>=1&&vp->height>=1&&vp->width<=8192&&vp->height<=8192) {
-        width=(unsigned)ceilf(vp->width);height=(unsigned)ceilf(vp->height);
-    }
-    unsigned vw=width,vh=height;
-    ui_target_lookup(target,&width,&height);
+    bool valid_vp=g->viewport_count && isfinite(vp->x)&&isfinite(vp->y)&&isfinite(vp->width)&&isfinite(vp->height)&&vp->width>=1&&vp->height>=1&&vp->width<=8192&&vp->height<=8192;
+    unsigned width=0,height=0;
+    bool registered=ui_target_lookup(target,&width,&height);
+    if(!registered && valid_vp){width=(unsigned)ceilf(vp->width);height=(unsigned)ceilf(vp->height);}
+    /* Unknown target AND viewport: retain the captured normalized coordinates,
+     * but do not invent a 4K target or divide by zero. */
+    float vw=valid_vp?vp->width:(float)width,vh=valid_vp?vp->height:(float)height;
     uint8_t blend=ui_pipeline_blend(list->pipeline_state);
     b->vertices[first].draw_start=true;
     for(size_t i=first;i<b->count;++i) {
@@ -1570,10 +1571,10 @@ static void ui_mark_draw(struct xbox_command_list *list, size_t first)
         v->target=target;v->target_width=width;v->target_height=height;v->blend=v->mode==UI_DEBUG_CLEAR?2:blend;
         if(v->image) v->source=v->image->address;
         if(v->image2) v->source2=v->image2->address;
-        if(g->viewport_count && isfinite(vp->x)&&isfinite(vp->y)) {
+        if(valid_vp && width && height) {
             v->x=(vp->x+v->x*vw)/width;v->y=(vp->y+v->y*vh)/height;
         }
-        if(g->scissor_count) {
+        if(g->scissor_count && width && height) {
             const struct d3d12_rect *r=&g->scissors[0];
             v->has_clip=true;v->clip[0]=(float)r->left/width;v->clip[1]=(float)r->top/height;
             v->clip[2]=(float)r->right/width;v->clip[3]=(float)r->bottom/height;
@@ -1834,12 +1835,12 @@ static void PE_MS_ABI command_list_clear_render_target_view(
     uint64_t target=0;
     if (!list->closed && page_mapping_read(&target,destination,sizeof(target)) && target &&
         (!rect_count || rects) && rect_count<=128) {
-        unsigned width=3840,height=2160;
+        unsigned width=0,height=0;
         const struct discovery_viewport *vp=&list->graphics.viewports[0];
         if(list->graphics.viewport_count&&isfinite(vp->width)&&isfinite(vp->height)&&vp->width>=1&&vp->height>=1&&vp->width<=8192&&vp->height<=8192) {width=(unsigned)ceilf(vp->width);height=(unsigned)ceilf(vp->height);}
         ui_target_lookup(target,&width,&height);
         unsigned n=rect_count?rect_count:1;
-        if(isfinite(color[0])&&isfinite(color[1])&&isfinite(color[2])&&isfinite(color[3])&&ui_debug_reserve(&list->ui_recorded,6u*n)) {
+        if(width&&height&&isfinite(color[0])&&isfinite(color[1])&&isfinite(color[2])&&isfinite(color[3])&&ui_debug_reserve(&list->ui_recorded,6u*n)) {
             for(unsigned j=0;j<n;++j) {
                 float x0=0,y0=0,x1=1,y1=1;
                 if(rect_count){x0=(float)rects[j].left/width;y0=(float)rects[j].top/height;x1=(float)rects[j].right/width;y1=(float)rects[j].bottom/height;}
@@ -1930,48 +1931,79 @@ static bool gpu_memory_transfer_locked(struct xbox_device *device,
     return true;
 }
 
+/* A wait can depend on another queue or a guest CPU thread. Never hold
+ * page_mapping_lock while waiting for the producer to make progress. */
+#define GPU_WAIT_TIMEOUT_NS UINT64_C(5000000000)
+#define GPU_WAIT_POLL_NS 1000000L
+
 static bool execute_gpu_wait(struct xbox_device *device,
     const struct deferred_gpu_write *op)
 {
-    uint64_t value = 0;
-
-    if ((op->width != 4 && op->width != 8) ||
-        !gpu_memory_transfer_locked(device, op->address, &value, op->width, false)) {
-        log_warn("GPU wait: inaccessible address=0x%llx",
-                 (unsigned long long)op->address);
+    if (op->width != 4 && op->width != 8) {
+        log_warn("GPU wait: invalid width=%u", op->width);
+        return false;
+    }
+    if (op->comparison < 1 || op->comparison > 8) {
+        log_warn("GPU wait: unknown comparison=%u", op->comparison);
         return false;
     }
 
-    value &= op->mask;
-    uint64_t reference = op->value & op->mask;
-    bool satisfied;
+    const uint64_t reference = op->value & op->mask;
+    const uint64_t start = gpu_timestamp_now();
+    const struct timespec delay = { .tv_sec = 0, .tv_nsec = GPU_WAIT_POLL_NS };
 
-    switch (op->comparison) {
-    case 1: satisfied = false; break;
-    case 2: satisfied = value < reference; break;
-    case 3: satisfied = value == reference; break;
-    case 4: satisfied = value <= reference; break;
-    case 5: satisfied = value > reference; break;
-    case 6: satisfied = value != reference; break;
-    case 7: satisfied = value >= reference; break;
-    case 8: satisfied = true; break;
-    default:
-        log_warn("GPU wait: unknown comparison=%u",
-                 op->comparison);
-        return false;
+    for (;;) {
+        uint64_t value = 0;
+        pthread_mutex_lock(&page_mapping_lock);
+        bool readable = gpu_memory_transfer_locked(device, op->address,
+                                                  &value, op->width, false);
+        pthread_mutex_unlock(&page_mapping_lock);
+
+        if (!readable) {
+            log_warn("GPU wait: inaccessible address=0x%llx",
+                     (unsigned long long)op->address);
+            return false;
+        }
+
+        value &= op->mask;
+        bool satisfied;
+        switch (op->comparison) {
+        case 1: satisfied = false; break;
+        case 2: satisfied = value < reference; break;
+        case 3: satisfied = value == reference; break;
+        case 4: satisfied = value <= reference; break;
+        case 5: satisfied = value > reference; break;
+        case 6: satisfied = value != reference; break;
+        case 7: satisfied = value >= reference; break;
+        case 8: satisfied = true; break;
+        default: return false;
+        }
+
+        if (satisfied) {
+            log_info("GPU wait: address=0x%llx current=0x%llx "
+                     "reference=0x%llx comparison=%u satisfied=1",
+                     (unsigned long long)op->address,
+                     (unsigned long long)value,
+                     (unsigned long long)reference, op->comparison);
+            return true;
+        }
+
+        if (op->comparison == 1 || gpu_timestamp_now() - start >= GPU_WAIT_TIMEOUT_NS) {
+            log_err("GPU wait %s: address=0x%llx current=0x%llx "
+                    "reference=0x%llx comparison=%u mask=0x%llx",
+                    op->comparison == 1 ? "never satisfied" : "timed out",
+                    (unsigned long long)op->address,
+                    (unsigned long long)value,
+                    (unsigned long long)reference, op->comparison,
+                    (unsigned long long)op->mask);
+            return false;
+        }
+
+        if (nanosleep(&delay, NULL) != 0 && errno != EINTR) {
+            log_err("GPU wait: nanosleep failed: %s", strerror(errno));
+            return false;
+        }
     }
-
-    log_info(
-        "GPU wait: address=0x%llx current=0x%llx "
-        "reference=0x%llx comparison=%u satisfied=%d",
-        (unsigned long long)op->address,
-        (unsigned long long)value,
-        (unsigned long long)op->value,
-        op->comparison,
-        satisfied
-    );
-
-    return satisfied;
 }
 
 static bool execute_gpu_bulk(struct xbox_device *device,
@@ -2004,8 +2036,6 @@ static bool execute_gpu_write_locked(struct xbox_device *device,
 {
     if (write->bulk_kind)
         return execute_gpu_bulk(device, write);
-    if (write->is_wait)
-        return execute_gpu_wait(device, write);
 
     uint64_t value = write->value;
 
@@ -2042,6 +2072,9 @@ static bool execute_gpu_write_locked(struct xbox_device *device,
 static bool execute_gpu_write(struct xbox_device *device,
                               const struct deferred_gpu_write *write)
 {
+    if (!write->bulk_kind && write->is_wait)
+        return execute_gpu_wait(device, write);
+
     pthread_mutex_lock(&page_mapping_lock);
     bool result = execute_gpu_write_locked(device, write);
     pthread_mutex_unlock(&page_mapping_lock);
@@ -3512,6 +3545,16 @@ static void list_install_extra(struct xbox_command_list *list)
 
 }
 
+static void PE_MS_ABI command_list_driver_hint_x(
+    struct xbox_command_list *list,
+    uint32_t feature,
+    uint32_t value)
+{
+    log_info("D3D12CommandList::DriverHintX: "
+             "list=%p feature=%u value=%u",
+             (void *)list, feature, value);
+}
+
 static int32_t PE_MS_ABI device_create_command_list_x(
     struct xbox_device *device,
     const struct d3d12_command_list_desc_x *desc,
@@ -3616,6 +3659,7 @@ static int32_t PE_MS_ABI device_create_command_list_x(
     COM_METHOD(&list->base, 72, command_list_write64_bottom_of_pipe_x);
     COM_METHOD(&list->base, 74, command_list_wait64_x);
     COM_METHOD(&list->base, 75, command_list_slot_75);
+    COM_METHOD(&list->base, 101, command_list_driver_hint_x);
     COM_METHOD(&list->base, 142, command_list_slot_142);
     COM_METHOD(&list->base, 126, command_list_rs_set_shading_rate);
     COM_METHOD(&list->base, 127, command_list_rs_set_shading_rate_image);
@@ -5315,6 +5359,83 @@ static bool resource_xg_copy_size(const struct d3d12_resource_desc *desc,
     return total != 0;
 }
 
+/* Match the streamed 0x10a BC layout in xg_compute_texture_layout:
+ * standard mips occupy whole 64 KiB tiles; the packed tail uses a
+ * half-width/full-height boundary, 256-byte mip alignment and a
+ * 64 KiB-aligned footprint per array slice. This is not hardware swizzling. */
+static bool resource_xg_bc_streaming_size(const struct d3d12_resource_desc *desc,
+                                          const struct d3d12_format_block *block,
+                                          uint32_t mip_levels, uint64_t *size)
+{
+    const uint64_t tile_width = block->bytes == 8 ? 512 : 256;
+    const uint64_t tile_height = 256;
+    uint64_t width = desc->width, height = desc->height;
+    uint64_t standard_size = 0, tail_size = 0;
+    bool packed = false;
+
+    for (uint32_t mip = 0; mip < mip_levels; ++mip) {
+        if (mip_levels > 1 && (packed ||
+            (width <= tile_width / 2 && height <= tile_height &&
+             mip_levels - mip <= 12))) {
+            packed = true;
+            uint64_t bytes = 1 + (width - 1) / 4;
+            if (!multiply_u64(&bytes, 1 + (height - 1) / 4) ||
+                !multiply_u64(&bytes, block->bytes) ||
+                !align_up_u64(tail_size, 256, &tail_size) ||
+                !add_u64(&tail_size, bytes))
+                return false;
+        } else {
+            uint64_t bytes = 1 + (width - 1) / tile_width;
+            if (!multiply_u64(&bytes, 1 + (height - 1) / tile_height) ||
+                !multiply_u64(&bytes, 0x10000) ||
+                !add_u64(&standard_size, bytes))
+                return false;
+        }
+        if (width > 1) width >>= 1;
+        if (height > 1) height >>= 1;
+    }
+
+    if (!align_up_u64(tail_size, 0x10000, &tail_size) ||
+        !add_u64(&standard_size, tail_size) ||
+        !multiply_u64(&standard_size, desc->depth_or_array_size))
+        return false;
+    *size = standard_size;
+    return true;
+}
+
+/* Match XG's thin non-XOR 4 KiB BC macro-tile model for both explicit
+ * 0x105 and the observed implicit small-alignment allocation queries.
+ * Eight packed levels fit in one shared 4 KiB tile. Scarlett hardware
+ * correspondence is inferred, not independently validated. */
+static bool resource_xg_bc_small_tile_size(const struct d3d12_resource_desc *desc,
+                                           const struct d3d12_format_block *block,
+                                           uint32_t mip_levels, uint64_t *size)
+{
+    const uint64_t tile_w = block->bytes == 8 ? 32 : 16;
+    const uint64_t tile_h = 16;
+    uint64_t w = desc->width, h = desc->height;
+    uint64_t total = 0;
+    for (uint32_t mip = 0; mip < mip_levels; ++mip) {
+        uint64_t bx = 1 + (w - 1) / 4;
+        uint64_t by = 1 + (h - 1) / 4;
+        if (mip_levels > 1 && bx <= tile_w / 2 && by <= tile_h && mip_levels - mip <= 8) {
+            if (!add_u64(&total, 4096))
+                return false;
+            break;
+        }
+        uint64_t bytes = 1 + (bx - 1) / tile_w;
+        if (!multiply_u64(&bytes, 1 + (by - 1) / tile_h) ||
+            !multiply_u64(&bytes, 4096) || !add_u64(&total, bytes))
+            return false;
+        if (w > 1) w >>= 1;
+        if (h > 1) h >>= 1;
+    }
+    if (!multiply_u64(&total, desc->depth_or_array_size))
+        return false;
+    *size = total;
+    return true;
+}
+
 static bool resource_estimated_size(const struct d3d12_resource_desc *desc,
                                     uint64_t *size)
 {
@@ -5388,6 +5509,35 @@ static bool resource_estimated_size(const struct d3d12_resource_desc *desc,
             depth >>= 1;
     }
 
+    /* Streaming descriptors must reserve the same whole-tile footprint
+     * as XG, including the standalone mip immediately preceding the tail. */
+    if (desc->layout == 0x10a && desc->dimension == 3 &&
+        desc->sample_count == 1 && !(desc->flags & 2u) &&
+        block.width == 4 && block.height == 4 &&
+        (block.bytes == 8 || block.bytes == 16)) {
+        uint64_t footprint;
+        if (!resource_xg_bc_streaming_size(desc, &block, mip_levels, &footprint))
+            return false;
+        if (footprint > total)
+            total = footprint;
+    }
+
+    /* The engine also queries non-streamed BC mip chains with an
+     * implicit layout and 4 KiB alignment. Rounding only the sum of
+     * tight BC bytes loses per-mip tile padding (observed 0x3000 vs
+     * 0x4000). Do not change the explicit 0x10a streaming path. */
+    if ((desc->layout == 0x105 || (desc->layout == 0 && desc->alignment == 0x1000)) &&
+        desc->dimension == 3 && desc->sample_count == 1 &&
+        desc->sample_quality == 0 && !(desc->flags & 3u) &&
+        mip_levels <= 15 && block.width == 4 && block.height == 4 &&
+        (block.bytes == 8 || block.bytes == 16)) {
+        uint64_t footprint;
+        if (!resource_xg_bc_small_tile_size(desc, &block, mip_levels, &footprint))
+            return false;
+        if (footprint > total)
+            total = footprint;
+    }
+
     /* XG accepts a subset of these profiles. Never shrink the existing
      * estimate and do not alter depth/stencil or MSAA sizing here. */
     /* The guest allocation query deliberately drops the explicit swizzle
@@ -5396,7 +5546,8 @@ static bool resource_estimated_size(const struct d3d12_resource_desc *desc,
      * as the existing XG 0x105 model rather than just rounding tight bytes.
      * Observed 128x4 RGBA16_UNORM: four 32x16 tiles, 16 KiB total.
      * This is an inferred default, not a verified general Scarlett policy.
-     * Leave explicit layouts, MSAA, BC/packed formats and depth aliases alone. */
+     * Leave explicit layouts, MSAA, BC/packed formats and depth aliases
+     * to their separate sizing paths. */
     struct d3d12_resource_desc implicit_desc;
     if (desc->layout == 0 && desc->alignment == 0x1000 &&
         desc->dimension == 3 && desc->mip_levels == 1 &&
@@ -5417,7 +5568,7 @@ static bool resource_estimated_size(const struct d3d12_resource_desc *desc,
         desc->mip_levels && desc->mip_levels <= 15 &&
         ((linear && (desc->dimension == 3 ||
                      (desc->dimension == 2 && desc->height == 1) ||
-                     (desc->dimension == 4 && desc->depth_or_array_size == 1 && desc->mip_levels == 1))) ||
+                     (desc->dimension == 4 && desc->mip_levels == 1))) ||
          (small_tile && desc->dimension == 3 &&
           (desc->mip_levels == 1 || (desc->layout == 0x102 &&
            block.width == 1 && block.height == 1)) &&

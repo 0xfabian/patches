@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include <pthread.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -156,13 +157,78 @@ struct apu_allocation {
 
 static struct apu_allocation *allocations;
 
+/* Synthetic byte-addressed APU VA space. Reserve zero as an invalid address.
+ * This base preserves the low bits of ordinary page-aligned CPU allocations
+ * for the observed 64/128/2048-byte alignments. It is not a hardware address. */
+#define APU_ADDRESS_BASE UINT32_C(0x10000)
+
+/* All helpers below require heap_lock. Never dereference a guest address. */
+static bool apu_live_offset(size_t offset)
+{
+    if (!heap_base || offset >= heap_size)
+        return false;
+    for (const struct apu_allocation *a = allocations; a; a = a->next) {
+        if (offset < a->offset)
+            break;
+        if (offset - a->offset < a->size)
+            return true;
+    }
+    return false;
+}
+
+static uint32_t apu_map_virtual_locked(const void *address)
+{
+    uintptr_t p = (uintptr_t)address, base = (uintptr_t)heap_base;
+    if (!address || !heap_base || p < base)
+        return 0;
+    size_t offset = p - base;
+    if (offset > UINT32_MAX - APU_ADDRESS_BASE || !apu_live_offset(offset))
+        return 0;
+    return APU_ADDRESS_BASE + (uint32_t)offset;
+}
+
+/* The observed constants are powers of two; alignment is inferred rather
+ * than a confirmed official ABI. Returning a full 0/1 also supports AL tests. */
+static uint32_t PE_MS_ABI ApuIsVirtualAddressValid(const void *address, uint32_t alignment)
+{
+    if (alignment == 0)
+        alignment = 1;
+    if ((alignment & (alignment - 1u)) != 0 ||
+        ((uintptr_t)address & (alignment - 1u)) != 0)
+        return 0;
+    pthread_mutex_lock(&heap_lock);
+    uint32_t apu = apu_map_virtual_locked(address);
+    uint32_t valid = apu != 0 && (apu & (alignment - 1u)) == 0;
+    pthread_mutex_unlock(&heap_lock);
+    return valid;
+}
+
+static uint32_t PE_MS_ABI ApuMapVirtualAddress(const void *address)
+{
+    pthread_mutex_lock(&heap_lock);
+    uint32_t apu = apu_map_virtual_locked(address);
+    pthread_mutex_unlock(&heap_lock);
+    return apu;
+}
+
+static void *PE_MS_ABI ApuMapApuAddress(uint32_t address)
+{
+    if (address < APU_ADDRESS_BASE)
+        return NULL;
+    size_t offset = address - APU_ADDRESS_BASE;
+    pthread_mutex_lock(&heap_lock);
+    void *result = apu_live_offset(offset) ? heap_base + offset : NULL;
+    pthread_mutex_unlock(&heap_lock);
+    return result;
+}
+
 static int32_t PE_MS_ABI ApuCreateHeap(uint32_t first_size, uint32_t second_size)
 {
     size_t size = (size_t)first_size + second_size;
     void *base;
     int32_t status = 0;
 
-    if (size == 0)
+    if (size == 0 || size > (uint64_t)UINT32_MAX - APU_ADDRESS_BASE + 1)
         PATCH_RETURN_ERROR(ACP_INVALID_ARGUMENT);
 
     pthread_mutex_lock(&heap_lock);
@@ -230,7 +296,7 @@ static int32_t allocate_from_heap(void **out, uint32_t size, uint32_t alignment)
  */
 static int32_t PE_MS_ABI ApuAlloc(
     void **out,
-    void *optional_output,
+    uint32_t *optional_output,
     uint32_t size,
     uint32_t alignment,
     uint32_t mode)
@@ -242,7 +308,7 @@ static int32_t PE_MS_ABI ApuAlloc(
         "size=%#x alignment=%#x mode=%u",
         __builtin_return_address(0),
         (void *)out,
-        optional_output,
+        (void *)optional_output,
         size,
         alignment,
         mode
@@ -254,18 +320,23 @@ static int32_t PE_MS_ABI ApuAlloc(
         return ACP_INVALID_ARGUMENT;
     }
 
-    if (optional_output != NULL || (mode != 1 && mode != 2)) {
+    if (mode != 1 && mode != 2) {
         log_err(
             "ApuAlloc: unsupported mode=%u optional_output=%p",
             mode,
-            optional_output
+            (void *)optional_output
         );
         return ACP_NOT_IMPLEMENTED;
     }
 
     pthread_mutex_lock(&heap_lock);
 
+    *out = NULL;
+    if (optional_output)
+        *optional_output = 0;
     status = allocate_from_heap(out, size, alignment);
+    if (status == 0 && optional_output)
+        *optional_output = apu_map_virtual_locked(*out);
 
     if (status != 0) {
         log_err(
@@ -329,6 +400,11 @@ struct shape_contexts {
 _Static_assert(offsetof(struct shape_contexts, count) == 0x10, "count offset");
 _Static_assert(offsetof(struct shape_contexts, records) == 0x38, "records offset");
 
+/* Only the process-wide startup pool is supported. Track ownership rather
+ * than freeing an arbitrary pointer supplied by a teardown caller. */
+static struct shape_contexts *shape_owner;
+static void *shape_records;
+
 static int32_t PE_MS_ABI AcpHalAllocateShapeContexts(struct shape_contexts *pool)
 {
     void *records;
@@ -339,12 +415,40 @@ static int32_t PE_MS_ABI AcpHalAllocateShapeContexts(struct shape_contexts *pool
     if (pool->other_counts[0] || pool->other_counts[1] || pool->other_counts[2] || pool->other_counts[3] || pool->remaining_count)
         PATCH_RETURN_ERROR(ACP_NOT_IMPLEMENTED);
 
+    pthread_mutex_lock(&heap_lock);
+    if (shape_records) {
+        pthread_mutex_unlock(&heap_lock);
+        PATCH_RETURN_ERROR(ACP_UNEXPECTED);
+    }
     records = calloc(pool->count, 64);
-    if (records == NULL)
+    if (records == NULL) {
+        pthread_mutex_unlock(&heap_lock);
         PATCH_RETURN_ERROR(ACP_OUT_OF_MEMORY);
-
+    }
+    shape_owner = pool;
+    shape_records = records;
     pool->records = records;
+    pthread_mutex_unlock(&heap_lock);
     log_info("AcpHalAllocateShapeContexts: %u records of 64 bytes", pool->count);
+    return 0;
+}
+
+/* Teardown may pass an opaque HAL handle instead of the pool. Do not
+ * interpret that handle as a shape_contexts pointer. The tracked pool is
+ * the startup global and is expected to remain live through teardown. */
+static int32_t PE_MS_ABI AcpHalReleaseShapeContexts(void *context)
+{
+    pthread_mutex_lock(&heap_lock);
+    if (shape_records) {
+        if (shape_owner && shape_owner->records == shape_records)
+            shape_owner->records = NULL;
+        free(shape_records);
+        shape_records = NULL;
+        shape_owner = NULL;
+    }
+    pthread_mutex_unlock(&heap_lock);
+    log_info("AcpHalReleaseShapeContexts: context=%p", context);
+    (void)context;
     return 0;
 }
 
@@ -354,6 +458,10 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("AcpHal.dll", "ApuAlloc", ApuAlloc, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("AcpHal.dll", "ApuFree", ApuFree, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("AcpHal.dll", "AcpHalAllocateShapeContexts", AcpHalAllocateShapeContexts, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("AcpHal.dll", "AcpHalReleaseShapeContexts", AcpHalReleaseShapeContexts, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("AcpHal.dll", "ApuIsVirtualAddressValid", ApuIsVirtualAddressValid, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("AcpHal.dll", "ApuMapVirtualAddress", ApuMapVirtualAddress, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("AcpHal.dll", "ApuMapApuAddress", ApuMapApuAddress, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };
 

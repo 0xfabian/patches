@@ -318,9 +318,15 @@ static int32_t PE_MS_ABI configure_size(struct com_object *self, uint32_t bytes)
 #define DS_E_FAIL ((int32_t)0x80004005u)
 #define DS_E_NOTIMPL ((int32_t)0x80004001u)
 #define DS_E_ABORT ((int32_t)0x80004004u)
+#define DS_DESTINATION_PHYSICAL (UINT64_C(1) << 21)
 #define DS_SOURCE_MEMORY (UINT64_C(1) << 22)
 #define DS_ZLIB UINT64_C(1)
 #define DS_MAX_BUFFER (32u * 1024u * 1024u)
+#define DS_PHYSICAL_PAGE_SIZE ((size_t)0x10000)
+#define DS_SUPPORTED_OPTIONS (DS_ZLIB | DS_DESTINATION_PHYSICAL | DS_SOURCE_MEMORY)
+
+extern int xmem_write_physical_pages(const uintptr_t *pages, uint16_t page_offset,
+                                     const void *data, size_t size);
 
 static const uint8_t queue_iid[16] = {
     0x0c, 0xcb, 0x02, 0x3c, 0x50, 0xc0, 0x95, 0x41,
@@ -338,7 +344,10 @@ struct storage_queue_desc {
 
 struct storage_request {
     uint64_t options;
-    void *destination;
+    union {
+        void *destination;
+        const uintptr_t *destination_pages;
+    };
     uint16_t destination_page_offset;
     uint8_t reserved[6];
     uint32_t destination_size;
@@ -357,6 +366,8 @@ struct storage_request {
 _Static_assert(sizeof(struct storage_queue_desc) == 32, "queue desc size");
 _Static_assert(offsetof(struct storage_queue_desc, options) == 0x18, "queue options");
 _Static_assert(sizeof(struct storage_request) == 72, "request size");
+_Static_assert(offsetof(struct storage_request, destination_pages) == 0x8, "destination pages");
+_Static_assert(offsetof(struct storage_request, destination_page_offset) == 0x10, "destination page offset");
 _Static_assert(offsetof(struct storage_request, destination_size) == 0x18, "destination size");
 _Static_assert(offsetof(struct storage_request, source) == 0x20, "source");
 _Static_assert(offsetof(struct storage_request, source_size) == 0x30, "source size");
@@ -364,6 +375,8 @@ _Static_assert(offsetof(struct storage_request, source_size) == 0x30, "source si
 struct queue_entry {
     bool is_status;
     struct storage_request request;
+    uintptr_t *destination_pages;
+    int32_t request_error;
     struct storage_status_array *status;
     uint32_t index;
 };
@@ -408,10 +421,23 @@ done:
     return hr;
 }
 
+static int32_t write_destination(const struct storage_request *r, const void *data)
+{
+    if (r->options & DS_DESTINATION_PHYSICAL) {
+        if (xmem_write_physical_pages(r->destination_pages, r->destination_page_offset,
+                                     data, r->destination_size) != 0)
+            return DS_E_FAIL;
+    } else {
+        memcpy(r->destination, data, r->destination_size);
+    }
+
+    return S_OK;
+}
+
 static int32_t execute_request(const struct storage_queue *queue,
                                const struct storage_request *r)
 {
-    if (r->options & ~(DS_ZLIB | DS_SOURCE_MEMORY))
+    if (r->options & ~DS_SUPPORTED_OPTIONS)
         PATCH_RETURN_ERROR(DS_E_NOTIMPL);
     bool memory = (r->options & DS_SOURCE_MEMORY) != 0;
     bool compressed = (r->options & DS_ZLIB) != 0;
@@ -426,7 +452,7 @@ static int32_t execute_request(const struct storage_queue *queue,
     if (!memory && !r->source.file)
         PATCH_RETURN_ERROR(E_POINTER);
 
-    if (!compressed && memory) {
+    if (!compressed && memory && !(r->options & DS_DESTINATION_PHYSICAL)) {
         memmove(r->destination, r->source.memory, r->source_size);
         return S_OK;
     }
@@ -445,7 +471,7 @@ static int32_t execute_request(const struct storage_queue *queue,
         goto done;
 
     if (!compressed) {
-        memcpy(r->destination, input, r->source_size);
+        hr = write_destination(r, input);
         goto done;
     }
 
@@ -461,7 +487,7 @@ static int32_t execute_request(const struct storage_queue *queue,
                  z, (unsigned long)output_size, r->destination_size);
         hr = DS_E_FAIL;
     } else {
-        memcpy(r->destination, output, r->destination_size);
+        hr = write_destination(r, output);
     }
     free(output);
 done:
@@ -477,6 +503,31 @@ static void release_entry(struct queue_entry *entry)
                entry->request.source.file) {
         com_release(&entry->request.source.file->base);
     }
+    free(entry->destination_pages);
+}
+
+/* Snapshot at submission, not enqueue: the guest populates the PFN table
+ * after queueing requests and before issuing its page mappings and Submit. */
+static void snapshot_destination_pages(struct queue_entry *entry)
+{
+    const struct storage_request *request = &entry->request;
+    if (entry->is_status || entry->request_error != S_OK ||
+        !(request->options & DS_DESTINATION_PHYSICAL) ||
+        (request->options & ~DS_SUPPORTED_OPTIONS) ||
+        !request->destination_pages || !request->destination_size ||
+        request->destination_size > DS_MAX_BUFFER)
+        return;
+
+    size_t count = ((size_t)request->destination_size +
+                    request->destination_page_offset - 1) / DS_PHYSICAL_PAGE_SIZE + 1;
+    entry->destination_pages = malloc(count * sizeof(*entry->destination_pages));
+    if (!entry->destination_pages) {
+        entry->request_error = E_OUTOFMEMORY;
+        return;
+    }
+    memcpy(entry->destination_pages, request->destination_pages,
+           count * sizeof(*entry->destination_pages));
+    entry->request.destination_pages = entry->destination_pages;
 }
 
 /* Caller holds queue lock. */
@@ -484,6 +535,9 @@ static void submit_locked(struct storage_queue *queue)
 {
     log_info("DirectStorage::Submit: queue=%p entries=%zu",
              (void *)queue, queue->count);
+    for (size_t i = 0; i < queue->count; ++i)
+        snapshot_destination_pages(&queue->entries[i]);
+
     for (size_t i = 0; i < queue->count; ++i) {
         struct queue_entry *entry = &queue->entries[i];
         if (entry->is_status) {
@@ -497,7 +551,9 @@ static void submit_locked(struct storage_queue *queue)
                          entry->index, (unsigned)queue->batch_error);
             queue->batch_error = S_OK;
         } else {
-            int32_t hr = execute_request(queue, &entry->request);
+            int32_t hr = entry->request_error;
+            if (hr == S_OK)
+                hr = execute_request(queue, &entry->request);
             if (hr < 0)
                 PATCH_LOG(err, "DirectStorage read failed: queue=%p options=0x%llx offset=0x%llx src=%u dst=%u HRESULT=0x%08x",
                           (void *)queue, (unsigned long long)entry->request.options,
@@ -539,6 +595,8 @@ static __attribute__((sysv_abi, noipa)) void host_enqueue_request(
     pthread_mutex_lock(&queue->lock);
     struct queue_entry *entry = append_entry(queue);
     entry->request = *request;
+    /* The guest may assign physical pages after enqueue, before Submit.
+     * Keep the guest PFN list pointer until the queue is actually submitted. */
     if (!(request->options & DS_SOURCE_MEMORY) && request->source.file)
         com_add_ref(&request->source.file->base);
     log_info("DirectStorage::EnqueueRequest: queue=%p options=0x%llx "

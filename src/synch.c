@@ -1944,6 +1944,33 @@ static uint32_t PE_MS_ABI xsystem_release(void *self)
     return 1;
 }
 
+static int32_t PE_MS_ABI xsystem_get_console_id(
+    void *self,
+    size_t capacity,
+    char *buffer,
+    size_t *used)
+{
+    (void)self;
+
+    static const char id[] = "00000000.00000000.00000000.00000000.00";
+
+    if (used)
+        *used = 0;
+
+    if (!buffer)
+        PATCH_RETURN_ERROR((int32_t)0x80004003u);
+
+    if (capacity < sizeof(id))
+        PATCH_RETURN_WARN((int32_t)0x8007007au);
+
+    memcpy(buffer, id, sizeof(id));
+
+    if (used)
+        *used = sizeof(id);
+
+    return 0;
+}
+
 static int32_t PE_MS_ABI xsystem_get_sandbox_id(
     void *self,
     size_t capacity,
@@ -1975,7 +2002,7 @@ static const uintptr_t xsystem_vtable[] = {
     [0] = 0,                                  // QueryInterface
     [1] = (uintptr_t)xsystem_addref,           // AddRef
     [2] = (uintptr_t)xsystem_release,          // Release
-    [3] = 0,                                  // GetConsoleId
+    [3] = (uintptr_t)xsystem_get_console_id,   // GetConsoleId
     [4] = (uintptr_t)xsystem_get_sandbox_id,   // GetXboxLiveSandboxId
 };
 
