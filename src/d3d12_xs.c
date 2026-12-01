@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <errno.h>
 #include <unistd.h>
 #include <time.h>
 #include <sys/uio.h>
@@ -2303,6 +2305,12 @@ static void ui_snapshot_draw(const struct xbox_command_list *list,
     const void *indices, size_t index_bytes,
     const void *vertices, size_t vertex_bytes);
 
+static void shader_dump_draw(const struct xbox_command_list *list, const void *caller,
+                             const char *kind, uint32_t count, uint32_t instances,
+                             uint32_t first, int32_t base, uint32_t first_instance);
+static void ui_debug_capture_tint(struct xbox_command_list *list, uint32_t count,
+                                  uint32_t instances, uint32_t first, uint32_t first_instance);
+
 static bool yuv_debug_pipeline_supported(const void *pipeline);
 
 static void yuv_debug_record_draw(struct xbox_command_list *list, uint32_t vertices,
@@ -2340,6 +2348,8 @@ static void PE_MS_ABI command_list_draw_instanced(
     uint32_t first_vertex, uint32_t first_instance)
 {
     ++list->graphics.draw_count;
+    shader_dump_draw(list, __builtin_return_address(0), "draw", vertices, instances, first_vertex, 0, first_instance);
+    ui_debug_capture_tint(list, vertices, instances, first_vertex, first_instance);
     yuv_debug_record_draw(list, vertices, instances, first_vertex, first_instance);
     log_info("D3D12CommandList::DrawInstanced: caller=%p list=%p vertices=%u instances=%u first_vertex=%u first_instance=%u topology=%u pipeline=%p (discovery only)",
              __builtin_return_address(0), (void *)list, vertices, instances,
@@ -2514,6 +2524,7 @@ static void PE_MS_ABI command_list_draw_indexed_instanced(
     uint32_t first_index, int32_t base_vertex, uint32_t first_instance)
 {
     ++list->graphics.draw_count;
+    shader_dump_draw(list, __builtin_return_address(0), "indexed", indices, instances, first_index, base_vertex, first_instance);
     log_info("D3D12CommandList::DrawIndexedInstanced: caller=%p list=%p indices=%u instances=%u first_index=%u base_vertex=%d first_instance=%u topology=%u pipeline=%p (discovery only)",
              __builtin_return_address(0), (void *)list, indices, instances,
              first_index, base_vertex, first_instance, list->primitive_topology, list->pipeline_state);
@@ -2526,6 +2537,7 @@ static void PE_MS_ABI command_list_dispatch(
     struct xbox_command_list *list, uint32_t x, uint32_t y, uint32_t z)
 {
     ++list->graphics.dispatch_count;
+    shader_dump_draw(list, __builtin_return_address(0), "dispatch_xyz", x, y, z, 0, 0);
     log_info("D3D12CommandList::Dispatch: caller=%p list=%p groups=[%u,%u,%u] pipeline=%p (discovery only)",
              __builtin_return_address(0), (void *)list, x, y, z, list->pipeline_state);
 }
@@ -5412,6 +5424,183 @@ struct xbox_derived_pipeline_state {
     struct derived_pipeline_record records[];
 };
 
+/* Optional, per-process capture. No guest-facing object layout changes. */
+#define SHADER_DUMP_MAX_BLOB (16u * 1024u * 1024u)
+#define SHADER_DUMP_MAX_TRACE 200000u
+static pthread_once_t shader_dump_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t shader_dump_lock = PTHREAD_MUTEX_INITIALIZER;
+static char shader_dump_dir[128];
+static bool shader_dump_enabled, shader_dump_draws;
+static uint64_t shader_dump_serial;
+static FILE *shader_dump_trace;
+static unsigned shader_dump_trace_count;
+
+static uint64_t shader_blob_hash(const void *data, size_t size)
+{
+    const uint8_t *p = data;
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < size; ++i) {
+        h ^= p[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static void shader_dump_init(void)
+{
+    const char *value = getenv("LOADER_DUMP_SHADERS");
+    if (!value || strcmp(value, "1")) return;
+    if (mkdir("shader_dump", 0700) && errno != EEXIST) {
+        log_err("shader dump: cannot create shader_dump: %s", strerror(errno));
+        return;
+    }
+    snprintf(shader_dump_dir, sizeof(shader_dump_dir), "shader_dump/run-%ld-XXXXXX", (long)getpid());
+    if (!mkdtemp(shader_dump_dir)) {
+        log_err("shader dump: cannot create run directory: %s", strerror(errno));
+        return;
+    }
+    shader_dump_enabled = true;
+    value = getenv("LOADER_DUMP_SHADER_DRAWS");
+    shader_dump_draws = value && !strcmp(value, "1");
+    if (shader_dump_draws) {
+        char path[256];
+        snprintf(path, sizeof(path), "%s/draws.tsv", shader_dump_dir);
+        shader_dump_trace = fopen(path, "w");
+        if (shader_dump_trace) {
+            setvbuf(shader_dump_trace, NULL, _IOLBF, 0);
+            fputs("kind\tlist\tpso\tcaller\tcount\tinstances\tfirst\tbase\tfirst_instance\ttopology\tvb0\tvb_size\tstride\tib\tib_size\tib_format\troot0_kind\troot0_address\trtv0\tdepth\n", shader_dump_trace);
+            fflush(shader_dump_trace);
+        } else log_err("shader dump: cannot create draw trace: %s", strerror(errno));
+    }
+    log_info("shader dump: %s", shader_dump_dir);
+}
+
+static bool shader_dump_active(void)
+{
+    pthread_once(&shader_dump_once, shader_dump_init);
+    return shader_dump_enabled;
+}
+
+/* All callers pass an immutable, host-owned copy except the raw stream path. */
+static void shader_dump_blob(FILE *meta, const char *dir, const char *name,
+                             const void *data, size_t size)
+{
+    if (!size) { fprintf(meta, "%s size=0\n", name); return; }
+    if (!data || size > SHADER_DUMP_MAX_BLOB) {
+        fprintf(meta, "%s size=%zu skipped=null-or-size-limit\n", name, size);
+        return;
+    }
+    char path[384];
+    snprintf(path, sizeof(path), "%s/%s.bin", dir, name);
+    FILE *f = fopen(path, "wb");
+    bool ok = false;
+    if (f) {
+        ok = fwrite(data, 1, size, f) == size;
+        if (fclose(f)) ok = false;
+        if (!ok) unlink(path);
+    }
+    fprintf(meta, "%s size=%zu fnv1a64=%016llx %s\n", name, size,
+            (unsigned long long)shader_blob_hash(data, size), ok ? "saved" : "write-failed");
+    if (!ok) log_err("shader dump: failed writing %s", path);
+}
+
+static FILE *shader_dump_begin(char dir[256], const char *kind, const void *object,
+                               const void *caller)
+{
+    if (!shader_dump_active()) return NULL;
+    pthread_mutex_lock(&shader_dump_lock);
+    uint64_t serial = ++shader_dump_serial;
+    pthread_mutex_unlock(&shader_dump_lock);
+    snprintf(dir, 256, "%s/%08llu-%s-%p", shader_dump_dir,
+             (unsigned long long)serial, kind, object);
+    if (mkdir(dir, 0700)) {
+        log_err("shader dump: mkdir failed: %s", strerror(errno));
+        return NULL;
+    }
+    char path[320];
+    snprintf(path, sizeof(path), "%s/meta.txt", dir);
+    FILE *meta = fopen(path, "w");
+    if (!meta) { log_err("shader dump: metadata open failed: %s", strerror(errno)); return NULL; }
+    fprintf(meta, "kind=%s\nobject=%p\ncaller=%p\n", kind, object, caller);
+    return meta;
+}
+
+static void shader_dump_root(FILE *meta, const char *dir, const struct xbox_root_signature *root)
+{
+    fprintf(meta, "root=%p\n", (const void *)root);
+    if (root) shader_dump_blob(meta, dir, "root_signature", root->bytes, root->size);
+}
+
+/* CreatePipelineStateX has an unknown Xbox-specific stream layout. Save the
+ * exact stream and conservatively probe aligned {type,padding,pointer,size}
+ * candidates for PC-compatible shader subobjects. These are NOT verified
+ * subobject boundaries; the metadata explicitly labels them candidates. */
+static void shader_dump_stream(const void *object, const void *caller,
+                               const void *stream, size_t size)
+{
+    char dir[256];
+    FILE *meta = shader_dump_begin(dir, "stream", object, caller);
+    if (!meta) return;
+    fprintf(meta, "stream_address=%p\nstream_size=%zu\n", stream, size);
+    uint8_t *copy = size && size <= SHADER_DUMP_MAX_BLOB ? malloc(size) : NULL;
+    if (!copy || !page_mapping_read(copy, (uintptr_t)stream, size)) {
+        fputs("stream unavailable or over size limit\n", meta);
+        free(copy); fclose(meta); return;
+    }
+    shader_dump_blob(meta, dir, "stream", copy, size);
+    size_t budget = SHADER_DUMP_MAX_BLOB;
+    unsigned found = 0;
+    for (size_t i = 0; i + 24 <= size && found < 32; i += 8) {
+        uint32_t tag;
+        uint64_t address, length;
+        memcpy(&tag, copy+i, 4);
+        memcpy(&address, copy+i+8, 8);
+        memcpy(&length, copy+i+16, 8);
+        if (!((tag >= 1 && tag <= 6) || tag == 24 || tag == 25) ||
+            address < 4096 || length < 4 || length > budget ||
+            length > SHADER_DUMP_MAX_BLOB || address > UINT64_MAX-length) continue;
+        uint8_t *payload = malloc((size_t)length);
+        if (!payload) break;
+        if (page_mapping_read(payload, address, (size_t)length)) {
+            char label[64];
+            snprintf(label, sizeof(label), "candidate_tag%u_off%zx", tag, i);
+            fprintf(meta, "candidate offset=%#zx tag=%u address=%#llx (unverified)\n", i, tag, (unsigned long long)address);
+            shader_dump_blob(meta, dir, label, payload, (size_t)length);
+            budget -= (size_t)length;
+            ++found;
+        }
+        free(payload);
+    }
+    free(copy);
+    fclose(meta);
+}
+
+/* Optional bounded draw trace, independent of log_info being compiled out. */
+static void shader_dump_draw(const struct xbox_command_list *list, const void *caller,
+                             const char *kind, uint32_t count, uint32_t instances,
+                             uint32_t first, int32_t base, uint32_t first_instance)
+{
+    if (!shader_dump_active() || !shader_dump_draws || !shader_dump_trace) return;
+    pthread_mutex_lock(&shader_dump_lock);
+    if (shader_dump_trace_count < SHADER_DUMP_MAX_TRACE) {
+        const struct discovery_graphics_state *g = &list->graphics;
+        const struct discovery_buffer_view *vb = &g->vertex_buffers[0], *ib = &g->index_buffer;
+        const struct discovery_root_binding *root = !strcmp(kind, "dispatch_xyz") ? &g->compute[0] : &g->graphics[0];
+        fprintf(shader_dump_trace, "%s\t%p\t%p\t%p\t%u\t%u\t%u\t%d\t%u\t%u\t%#llx\t%u\t%u\t%#llx\t%u\t%u\t%u\t%#llx\t%#llx\t%#llx\n",
+                kind, (const void *)list, list->pipeline_state, caller, count, instances, first, base, first_instance, list->primitive_topology,
+                (unsigned long long)vb->address, vb->size, vb->stride_or_format,
+                (unsigned long long)ib->address, ib->size, ib->stride_or_format,
+                (unsigned)root->kind, (unsigned long long)root->address,
+                (unsigned long long)g->render_targets[0], (unsigned long long)g->depth_target);
+        ++shader_dump_trace_count;
+        if (!(shader_dump_trace_count & 63u) || shader_dump_trace_count == SHADER_DUMP_MAX_TRACE)
+            fflush(shader_dump_trace);
+        if (shader_dump_trace_count == SHADER_DUMP_MAX_TRACE)
+            log_info("shader dump: draw trace reached %u records", SHADER_DUMP_MAX_TRACE);
+    }
+    pthread_mutex_unlock(&shader_dump_lock);
+}
+
 static int32_t PE_MS_ABI device_create_pipeline_state_x(
     struct xbox_device *device,
     const struct pipeline_state_stream_desc *desc,
@@ -5451,6 +5640,7 @@ static int32_t PE_MS_ABI device_create_pipeline_state_x(
         PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     pipeline->stream_size = desc->size;
+    shader_dump_stream(pipeline, __builtin_return_address(0), desc->stream, desc->size);
 
     *out = pipeline;
 
@@ -5571,6 +5761,20 @@ static int32_t PE_MS_ABI device_deserialize_compute_pipeline_state_x(
         }
     }
 
+    if (shader_dump_active()) {
+        char dir[256];
+        FILE *meta = shader_dump_begin(dir, "compute", pipeline, __builtin_return_address(0));
+        if (meta) {
+            shader_dump_root(meta, dir, pipeline->root_signature);
+            for (unsigned i = 0; i < 4; ++i) {
+                char label[32];
+                snprintf(label, sizeof(label), "part%u", i);
+                shader_dump_blob(meta, dir, label, pipeline->parts[i].data, pipeline->parts[i].size);
+            }
+            fclose(meta);
+        }
+    }
+
     log_info(
         "D3D12Device::DeserializeComputePipelineStateX: "
         "caller=%p object=%p root=%p "
@@ -5664,6 +5868,18 @@ static int32_t PE_MS_ABI device_create_derived_pipeline_state_x(
 
     if (records_size)
         memcpy(pipeline->records, records, records_size);
+
+    if (shader_dump_active()) {
+        char dir[256];
+        FILE *meta = shader_dump_begin(dir, "derived", pipeline, __builtin_return_address(0));
+        if (meta) {
+            fprintf(meta, "original=%p\nrecord_count=%u\nrecord_stride=%zu\n", (void *)original, count, sizeof(*records));
+            shader_dump_blob(meta, dir, "records", pipeline->records, records_size);
+            for (uint32_t i = 0; i < count; ++i)
+                fprintf(meta, "record[%u].type=%u\n", i, pipeline->records[i].type);
+            fclose(meta);
+        }
+    }
 
     log_info(
         "D3D12Device::CreateDerivedPipelineStateX: "
@@ -5811,6 +6027,82 @@ out:
     pthread_mutex_unlock(&ui_snapshot_lock);
 }
 
+/* Resolve only the known host object types, never infer the type from size. */
+static const struct xbox_graphics_pipeline_state *ui_cpu_original_graphics(const void *p)
+{
+    for (unsigned depth = 0; p && depth < 16; ++depth) {
+        const struct com_object *object = p;
+        if (!object->name) return NULL;
+        if (!strcmp(object->name, "GraphicsPipelineStateX")) return p;
+        if (strcmp(object->name, "DerivedPipelineStateX")) return NULL;
+        p = ((const struct xbox_derived_pipeline_state *)p)->original;
+    }
+    return NULL;
+}
+
+/* Native shader pair identified from the uploaded menu parts, not stride.
+ * Hashes cover the complete serialized code parts, including headers. */
+enum ui_cpu_shader_id { UI_CPU_UNKNOWN, UI_CPU_TINT };
+static enum ui_cpu_shader_id ui_cpu_identify(const void *p)
+{
+    const struct xbox_graphics_pipeline_state *g = ui_cpu_original_graphics(p);
+    if (g && g->parts[2].size == 384 && g->parts[4].size == 320 &&
+        g->parts[2].data && g->parts[4].data &&
+        shader_blob_hash(g->parts[2].data, 384) == UINT64_C(0xc4ec50ad3da88a5a) &&
+        shader_blob_hash(g->parts[4].data, 320) == UINT64_C(0x66479e9f045dd1aa))
+        return UI_CPU_TINT;
+    return UI_CPU_UNKNOWN;
+}
+
+/* Experimental reference shader: VS passes clip-space XYZ + RGBA8;
+ * PS multiplies interpolated RGBA by float4 at CB + 0x20. The product
+ * can be moved to the vertices for a uniform tint. The existing preview
+ * still flattens render targets and assumes straight-alpha blending, so
+ * this path is opt-in until the original blend/target state is decoded. */
+static void ui_debug_capture_tint(struct xbox_command_list *list, uint32_t count,
+                                  uint32_t instances, uint32_t first, uint32_t first_instance)
+{
+    const char *enabled = getenv("LOADER_UI_TINT_PREVIEW");
+    if (!enabled || strcmp(enabled, "1") || list->closed || count != 3 ||
+        instances != 1 || first_instance || list->primitive_topology != 17 ||
+        ui_cpu_identify(list->pipeline_state) != UI_CPU_TINT) return;
+    const struct discovery_buffer_view *vb = &list->graphics.vertex_buffers[0];
+    const struct discovery_root_binding *root = &list->graphics.graphics[0];
+    struct { float x,y,z; uint32_t color; float u,v; } in[3];
+    if (vb->stride_or_format != 24 || (uint64_t)first+3 > vb->size/24 ||
+        vb->address > UINT64_MAX-(uint64_t)first*24 ||
+        root->kind != DISCOVERY_ROOT_TABLE || !root->address ||
+        !page_mapping_read(in, vb->address+(uint64_t)first*24, sizeof(in))) return;
+    uint64_t descriptor;
+    float tint[4];
+    if (!page_mapping_read(&descriptor, root->address, sizeof(descriptor))) return;
+    uint64_t cb = descriptor & UINT64_C(0xffffffffffff);
+    if (!cb || !page_mapping_read(tint, cb+0x20, sizeof(tint))) return;
+    for (unsigned c=0; c<4; ++c) if (!isfinite(tint[c])) return;
+    /* Only the observed axis-aligned three-corner rectangle; do not guess
+     * arbitrary Xbox topology-17 interpolation or clip-space semantics. */
+    if (in[0].x != in[1].x || in[1].y != in[2].y ||
+        in[0].x == in[2].x || in[0].y == in[1].y ||
+        in[0].z != in[1].z || in[1].z != in[2].z ||
+        in[0].color != in[1].color || in[1].color != in[2].color) return;
+    for (unsigned i=0; i<3; ++i)
+        if (!isfinite(in[i].x) || !isfinite(in[i].y) || !isfinite(in[i].z) ||
+            fabsf(in[i].x)>1.0f || fabsf(in[i].y)>1.0f) return;
+    if (!ui_debug_reserve(&list->ui_recorded, 6)) return;
+    float rgba[4];
+    for (unsigned c=0;c<4;++c)
+        rgba[c] = ui_shader_saturate(((in[0].color>>(8*c))&255u)/255.0f*tint[c]);
+    struct ui_debug_vertex v[4];
+    for (unsigned i=0;i<4;++i) {
+        float x=i==3?in[2].x:in[i].x, y=i==3?in[0].y:in[i].y;
+        v[i]=(struct ui_debug_vertex){.x=(x+1)*0.5f,.y=(1-y)*0.5f,
+            .r=rgba[0],.g=rgba[1],.b=rgba[2],.a=rgba[3]};
+    }
+    static const unsigned ids[6]={0,1,2,0,2,3};
+    for (unsigned i=0;i<6;++i)
+        list->ui_recorded.vertices[list->ui_recorded.count++]=v[ids[i]];
+}
+
 static bool yuv_debug_pipeline_supported(const void *p)
 {
     if (!p) return false;
@@ -5912,6 +6204,20 @@ static int32_t PE_MS_ABI device_deserialize_graphics_pipeline_state_x(
         if (length) {
             memcpy(cursor, desc->parts[i].data, length);
             cursor += length;
+        }
+    }
+
+    if (shader_dump_active()) {
+        char dir[256];
+        FILE *meta = shader_dump_begin(dir, "graphics", pipeline, __builtin_return_address(0));
+        if (meta) {
+            shader_dump_root(meta, dir, pipeline->root_signature);
+            for (unsigned i = 0; i < 6; ++i) {
+                char label[32];
+                snprintf(label, sizeof(label), "part%u", i);
+                shader_dump_blob(meta, dir, label, pipeline->parts[i].data, pipeline->parts[i].size);
+            }
+            fclose(meta);
         }
     }
 

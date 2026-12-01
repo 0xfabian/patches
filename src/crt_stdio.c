@@ -10,6 +10,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <wchar.h>
+#include <wctype.h>
 #include <log.h>
 
 #include <iat_patch.h>
@@ -587,6 +588,244 @@ static int wide_parse_decimal(const uint16_t **cursor)
     return value;
 }
 
+/* scanf counts UTF-16 code units, not Linux wchar_t characters.  Widen one
+ * code unit at a time for libc's numeric scanner; handle text outputs here. */
+static int wide_scan_set_contains(const uint16_t *first, const uint16_t *last,
+                                  uint16_t ch)
+{
+    int found = 0;
+    for (const uint16_t *p = first; p < last;) {
+        uint16_t lo = *p++;
+        if (p + 1 < last && *p == '-') {
+            uint16_t hi = p[1];
+            p += 2;
+            if (lo > hi) { uint16_t tmp = lo; lo = hi; hi = tmp; }
+            if (ch >= lo && ch <= hi) found = 1;
+        } else if (ch == lo) {
+            found = 1;
+        }
+    }
+    return found;
+}
+
+static int wide_scan_text_output(void *destination, const uint16_t *input,
+                                 size_t count, int wide, int terminate)
+{
+    if (wide) {
+        memcpy(destination, input, count * sizeof(*input));
+        if (terminate) ((uint16_t *)destination)[count] = 0;
+        return 0;
+    }
+
+    /* Use the host's current multibyte locale, as in the wide printf shim.
+     * Build in a temporary buffer so invalid encodings do not partially write. */
+    if (count > (SIZE_MAX - 1) / MB_CUR_MAX) return -1;
+    char *text = malloc(count * MB_CUR_MAX + 1);
+    if (!text) return -1;
+    mbstate_t state = {0};
+    size_t used = 0;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t cp = input[i];
+        if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < count &&
+            input[i + 1] >= 0xdc00 && input[i + 1] <= 0xdfff) {
+            cp = 0x10000 + ((cp - 0xd800) << 10) + (input[++i] - 0xdc00);
+        } else if (cp >= 0xd800 && cp <= 0xdfff) {
+            free(text);
+            return -1;
+        }
+        size_t n = wcrtomb(text + used, (wchar_t)cp, &state);
+        if (n == (size_t)-1) { free(text); return -1; }
+        used += n;
+    }
+    if (terminate) text[used++] = 0;
+    memcpy(destination, text, used);
+    free(text);
+    return 0;
+}
+
+static int32_t PE_MS_ABI runtime_stdio_common_vswscanf(
+    uint64_t options, const uint16_t *input, size_t input_count,
+    const uint16_t *format, void *locale, const uint64_t *arguments)
+{
+    /* 0x1 = secure scanf (extra size arguments), 0x2 = legacy wide specifiers. */
+    if (!input || !format || (options & ~UINT64_C(2)) || locale) {
+        log_err("vswscanf: invalid arguments or unsupported options/locale");
+        return -1;
+    }
+
+    char debug_format[512];
+    utf16_to_utf8(debug_format, sizeof(debug_format), format);
+    log_dbg("vswscanf: caller=%p options=0x%lx format=\"%s\" input_count=%zu",
+            __builtin_return_address(0), (unsigned long)options,
+            debug_format, input_count);
+
+    size_t size = 0;
+    while (size < input_count && input[size]) ++size;
+    if (size > INT32_MAX || size > SIZE_MAX / sizeof(wchar_t) - 1)
+        PATCH_RETURN_ERROR(-1);
+    wchar_t *native = malloc((size + 1) * sizeof(*native));
+    if (!native) PATCH_RETURN_ERROR(-1);
+    for (size_t i = 0; i < size; ++i) native[i] = input[i];
+    native[size] = 0;
+
+    const uint16_t *p = format;
+    size_t pos = 0, index = 0;
+    int result = 0, assigned = 0, completed = 0;
+
+    while (*p) {
+        if (iswspace((wint_t)*p)) {
+            do { ++p; } while (iswspace((wint_t)*p));
+            while (pos < size && iswspace((wint_t)input[pos])) ++pos;
+            continue;
+        }
+        if (*p != '%' || p[1] == '%') {
+            uint16_t literal = *p++;
+            if (literal == '%') ++p;
+            if (pos == size) goto input_failure;
+            if (input[pos] != literal) goto matching_failure;
+            ++pos;
+            continue;
+        }
+        ++p;
+        int suppress = *p == '*';
+        if (suppress) ++p;
+        int has_width = *p >= '0' && *p <= '9';
+        int width = wide_parse_decimal(&p);
+        if (width < 0 || (has_width && !width)) goto invalid_format;
+
+        char length = 0;
+        if (*p == 'h' && p[1] == 'h') { length = 'H'; p += 2; }
+        else if (*p == 'l' && p[1] == 'l') { length = 'q'; p += 2; }
+        else if (*p == 'I') {
+            ++p;
+            if (*p == '6' && p[1] == '4') { length = 'q'; p += 2; }
+            else if (*p == '3' && p[1] == '2') p += 2;
+            else length = 'q';
+        } else if (*p && *p < 128 && strchr("hlLjztwT", (int)*p)) {
+            length = (char)*p++;
+        }
+        if (!*p || *p > 127) goto invalid_format;
+        char conversion = (char)*p++;
+        void *destination = NULL;
+        if (!suppress) {
+            if (!arguments || !arguments[index]) goto invalid_format;
+            destination = (void *)(uintptr_t)arguments[index++];
+        }
+
+        if (strchr("sScC[", conversion)) {
+            int wide = (options & 2) && (conversion != 'S' && conversion != 'C');
+            if (length == 'h') wide = 0;
+            else if (length == 'l' || length == 'w' || length == 'T') wide = 1;
+            else if (length) goto invalid_format;
+            int character = conversion == 'c' || conversion == 'C';
+            const uint16_t *first = NULL, *last = NULL;
+            int invert = 0;
+            if (conversion == '[') {
+                if (*p == '^') { invert = 1; ++p; }
+                first = p;
+                if (*p == ']') ++p;
+                while (*p && *p != ']') ++p;
+                if (!*p) goto invalid_format;
+                last = p++;
+            } else if (!character) {
+                while (pos < size && iswspace((wint_t)input[pos])) ++pos;
+            }
+            if (pos == size) goto input_failure;
+            size_t limit = has_width ? (size_t)width : character ? 1 : size - pos;
+            size_t count = 0;
+            while (count < limit && count < size - pos) {
+                uint16_t ch = input[pos + count];
+                if (conversion == '[' && wide_scan_set_contains(first, last, ch) == invert) break;
+                if (!character && conversion != '[' && iswspace((wint_t)ch)) break;
+                ++count;
+            }
+            if (!count) goto matching_failure;
+            if (character && count != limit) goto input_failure;
+            if (!suppress && wide_scan_text_output(destination, input + pos,
+                                                   count, wide, !character) < 0)
+                goto matching_failure;
+            pos += count;
+            if (!suppress) ++assigned;
+            ++completed;
+            continue;
+        }
+
+        int integer = strchr("diuoxXn", conversion) != NULL;
+        int floating = strchr("fFeEgGaA", conversion) != NULL;
+        int pointer = conversion == 'p';
+        if (!integer && !floating && !pointer) goto invalid_format;
+        int is64 = length && strchr("qjzt", length) != NULL;
+        if (integer && length && !strchr("Hhlqjzt", length)) goto invalid_format;
+        if (floating && length && length != 'l' && length != 'L') goto invalid_format;
+        if (pointer && length) goto invalid_format;
+
+        if (conversion == 'n') {
+            if (has_width || suppress) goto invalid_format;
+            if (is64) { int64_t v = (int64_t)pos; memcpy(destination, &v, sizeof(v)); }
+            else if (length == 'H') { int8_t v = (int8_t)pos; memcpy(destination, &v, sizeof(v)); }
+            else if (length == 'h') { int16_t v = (int16_t)pos; memcpy(destination, &v, sizeof(v)); }
+            else { int32_t v = (int32_t)pos; memcpy(destination, &v, sizeof(v)); }
+            ++completed;
+            continue;
+        }
+
+        /* Use a single native numeric conversion, then %n to get the number
+         * of consumed UTF-16 units. Never pass a Windows long* to Linux %ld. */
+        wchar_t spec[32];
+        size_t n = 0;
+        spec[n++] = L'%';
+        if (has_width) {
+            int w = swprintf(spec + n, sizeof(spec)/sizeof(*spec) - n, L"%d", width);
+            if (w < 0) goto invalid_format;
+            n += (size_t)w;
+        }
+        if (integer) { spec[n++] = L'l'; spec[n++] = L'l'; }
+        if (floating && length) spec[n++] = L'l'; /* Windows long double is double. */
+        spec[n++] = (wchar_t)conversion;
+        spec[n++] = L'%'; spec[n++] = L'n'; spec[n] = 0;
+        int consumed = -1, rc;
+        union { long long s; unsigned long long u; float f; double d; void *ptr; } value;
+        if (pointer) rc = swscanf(native + pos, spec, &value.ptr, &consumed);
+        else if (floating && length) rc = swscanf(native + pos, spec, &value.d, &consumed);
+        else if (floating) rc = swscanf(native + pos, spec, &value.f, &consumed);
+        else if (conversion == 'd' || conversion == 'i')
+            rc = swscanf(native + pos, spec, &value.s, &consumed);
+        else rc = swscanf(native + pos, spec, &value.u, &consumed);
+        if (rc == EOF) goto input_failure;
+        if (rc != 1 || consumed <= 0 || (size_t)consumed > size - pos) goto matching_failure;
+        if (!suppress) {
+            if (pointer) memcpy(destination, &value.ptr, sizeof(value.ptr));
+            else if (floating) {
+                if (length) memcpy(destination, &value.d, sizeof(value.d));
+                else memcpy(destination, &value.f, sizeof(value.f));
+            } else {
+                uint64_t bits = conversion == 'd' || conversion == 'i' ?
+                    (uint64_t)value.s : (uint64_t)value.u;
+                if (is64) memcpy(destination, &bits, sizeof(bits));
+                else if (length == 'H') { uint8_t v = (uint8_t)bits; memcpy(destination, &v, sizeof(v)); }
+                else if (length == 'h') { uint16_t v = (uint16_t)bits; memcpy(destination, &v, sizeof(v)); }
+                else { uint32_t v = (uint32_t)bits; memcpy(destination, &v, sizeof(v)); }
+            }
+            ++assigned;
+        }
+        pos += (size_t)consumed;
+        ++completed;
+    }
+matching_failure:
+    result = assigned;
+    goto done;
+input_failure:
+    result = completed ? assigned : EOF;
+    goto done;
+invalid_format:
+    log_err("vswscanf: unsupported format or arguments at offset=%zu", (size_t)(p - format));
+    result = -1;
+done:
+    free(native);
+    log_dbg("vswscanf: result=%d", result);
+    return result;
+}
+
 static int32_t PE_MS_ABI runtime_stdio_common_vswprintf_s(
     uint64_t options, uint16_t *buffer, size_t buffer_count,
     const uint16_t *format, void *locale, const uint64_t *arguments)
@@ -863,6 +1102,7 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswprintf", runtime_stdio_common_vswprintf_s, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswprintf_s", runtime_stdio_common_vswprintf_s, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsscanf", runtime_stdio_common_vsscanf, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswscanf", runtime_stdio_common_vswscanf, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsprintf_s", runtime_stdio_common_vsprintf_s, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };

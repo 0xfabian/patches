@@ -623,6 +623,68 @@ static int *PE_MS_ABI crt_errno(void)
     return &errno;
 }
 
+/* Microsoft AMD64 _JUMP_BUFFER, not the host libc jmp_buf. */
+struct __attribute__((aligned(16))) guest_jump_buffer {
+    uint64_t frame, rbx, rsp, rbp, rsi, rdi;
+    uint64_t r12, r13, r14, r15, rip;
+    uint32_t mxcsr;
+    uint16_t fpcsr, spare;
+    uint8_t xmm[10][16];
+};
+
+_Static_assert(sizeof(struct guest_jump_buffer) == 0x100, "jmp_buf ABI");
+_Static_assert(offsetof(struct guest_jump_buffer, rsp) == 0x10, "RSP ABI");
+_Static_assert(offsetof(struct guest_jump_buffer, rip) == 0x50, "RIP ABI");
+_Static_assert(offsetof(struct guest_jump_buffer, mxcsr) == 0x58, "MXCSR ABI");
+_Static_assert(offsetof(struct guest_jump_buffer, fpcsr) == 0x5c, "FPCSR ABI");
+_Static_assert(offsetof(struct guest_jump_buffer, xmm) == 0x60, "XMM ABI");
+
+/* No compiler prologue, wrapper, or logging call may change the saved state.
+ * The observed guest caller explicitly passes its frame in RDX.
+ * This saves context only; Windows SEH-aware longjmp is a separate operation.
+ */
+extern int32_t PE_MS_ABI runtime_intrinsic_setjmp(
+    struct guest_jump_buffer *buffer, void *frame) __attribute__((returns_twice));
+
+__asm__(
+    ".pushsection .text\n"
+    ".p2align 4\n"
+    ".globl runtime_intrinsic_setjmp\n"
+    ".hidden runtime_intrinsic_setjmp\n"
+    ".type runtime_intrinsic_setjmp, @function\n"
+    "runtime_intrinsic_setjmp:\n"
+    "movq %rdx, 0x00(%rcx)\n"
+    "movq %rbx, 0x08(%rcx)\n"
+    "leaq 8(%rsp), %rax\n"
+    "movq %rax, 0x10(%rcx)\n"
+    "movq %rbp, 0x18(%rcx)\n"
+    "movq %rsi, 0x20(%rcx)\n"
+    "movq %rdi, 0x28(%rcx)\n"
+    "movq %r12, 0x30(%rcx)\n"
+    "movq %r13, 0x38(%rcx)\n"
+    "movq %r14, 0x40(%rcx)\n"
+    "movq %r15, 0x48(%rcx)\n"
+    "movq (%rsp), %rax\n"
+    "movq %rax, 0x50(%rcx)\n"
+    "stmxcsr 0x58(%rcx)\n"
+    "fnstcw 0x5c(%rcx)\n"
+    "movw $0, 0x5e(%rcx)\n"
+    "movdqu %xmm6, 0x60(%rcx)\n"
+    "movdqu %xmm7, 0x70(%rcx)\n"
+    "movdqu %xmm8, 0x80(%rcx)\n"
+    "movdqu %xmm9, 0x90(%rcx)\n"
+    "movdqu %xmm10, 0xa0(%rcx)\n"
+    "movdqu %xmm11, 0xb0(%rcx)\n"
+    "movdqu %xmm12, 0xc0(%rcx)\n"
+    "movdqu %xmm13, 0xd0(%rcx)\n"
+    "movdqu %xmm14, 0xe0(%rcx)\n"
+    "movdqu %xmm15, 0xf0(%rcx)\n"
+    "xorl %eax, %eax\n"
+    "ret\n"
+    ".size runtime_intrinsic_setjmp, .-runtime_intrinsic_setjmp\n"
+    ".popsection\n"
+);
+
 static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm_e", _initterm_e, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm", _initterm, IAT_PATCH_FULL),
@@ -655,6 +717,7 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_set_errno", crt_set_errno, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_get_errno", crt_get_errno, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-crt-runtime-l1-1-0.dll", "_errno", crt_errno, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("VCRUNTIME140.dll", "__intrinsic_setjmp", runtime_intrinsic_setjmp, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };
 

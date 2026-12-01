@@ -24,6 +24,16 @@ static struct xbox_bvh_builder *PE_MS_ABI xbox_bvh_construct(struct xbox_bvh_bui
     return self;
 }
 
+/* Discovery-only setting: no Morton-code generation or GPU build yet. */
+static void PE_MS_ABI xbox_bvh_set_64bit_morton_codes(
+    struct xbox_bvh_builder *self, bool enabled)
+{
+    log_dbg("XboxBvhBuilder::Set64BitMortonCodes: caller=%p object=%p enabled=%u (discovery stub)",
+            __builtin_return_address(0), (void *)self, (unsigned)enabled);
+    (void)self;
+    (void)enabled;
+}
+
 /* Public DXR x64 ABI, also observed in the Xbox prebuild wrapper.
  * All addresses in the geometry payload are GPU VAs, NOT CPU pointers. */
 struct bvh_inputs {
@@ -249,6 +259,7 @@ fail:
 static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("XboxBvhBuilder.dll", "??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z", xbox_bvh_construct, IAT_PATCH_STUB),
     IAT_PATCH_EXPORT("XboxBvhBuilder.dll", "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z", xbox_bvh_get_prebuild_info, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("XboxBvhBuilder.dll", "?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z", xbox_bvh_set_64bit_morton_codes, IAT_PATCH_STUB),
     IAT_PATCH_EXPORT_END,
 };
 
