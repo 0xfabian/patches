@@ -54,8 +54,8 @@ window.so: CPPFLAGS += $(shell pkg-config --cflags sdl3)
 window.so: LDLIBS += $(shell pkg-config --libs sdl3)
 
 # D3D12 graphics backend
-d3d12_xs.so: CPPFLAGS += $(shell pkg-config --cflags libvkd3d libvkd3d-utils | sed 's/-I/-isystem /g')
-d3d12_xs.so: LDLIBS += $(shell pkg-config --libs libvkd3d libvkd3d-utils vulkan) -ldl
+d3d12_xs.so: CPPFLAGS += $(shell pkg-config --cflags vulkan)
+d3d12_xs.so: LDLIBS += $(shell pkg-config --libs vulkan) -ldl
 
 crt_stdio.so crt_time.so: CFLAGS += -Wno-format-nonliteral
 
@@ -74,22 +74,18 @@ bink2scarlett.so: LDLIBS += \
     -Wl,--end-group \
     -lm -lz -pthread -ldl
 
-# PC replacement shaders: compile to DXBC SM5, not Xbox machine code.
-VKD3D_COMPILER ?= vkd3d-compiler
+# Direct SPIR-V compilation. No DXBC/DXIL or vkd3d dependency.
+GLSLANG ?= glslangValidator
 PYTHON ?= python3
-build/replacement_vs.dxbc: shaders/replacement.hlsl
+build/replacement_vs.spv: shaders/replacement.vert shaders/replacement_common.glsl
 	mkdir -p build
-	$(VKD3D_COMPILER) -x hlsl -b dxbc-tpf -p vs_5_0 -e vs_main -o $@ $<
-build/replacement_ps.dxbc: shaders/replacement.hlsl
+	$(GLSLANG) -V --target-env vulkan1.3 -Ishaders -o $@ $<
+build/replacement_ps.spv: shaders/replacement.frag shaders/replacement_common.glsl
 	mkdir -p build
-	$(VKD3D_COMPILER) -x hlsl -b dxbc-tpf -p ps_5_0 -e ps_main -o $@ $<
-build/replacement_shaders.h: build/replacement_vs.dxbc build/replacement_ps.dxbc
-	$(PYTHON) -c 'from pathlib import Path; print("\n".join("static const unsigned char replacement_"+s+"[]={"+",".join(str(x) for x in Path("build/replacement_"+s+".dxbc").read_bytes())+"};" for s in ("vs","ps")))' > $@.tmp
+	$(GLSLANG) -V --target-env vulkan1.3 -Ishaders -o $@ $<
+build/replacement_shaders.h: build/replacement_vs.spv build/replacement_ps.spv
+	$(PYTHON) -c 'from pathlib import Path; import struct; print("\n".join("static const uint32_t replacement_"+s+"[]={"+",".join(hex(x[0]) for x in struct.iter_unpack("<I",Path("build/replacement_"+s+".spv").read_bytes()))+"};" for s in ("vs","ps")))' > $@.tmp
 	mv $@.tmp $@
-d3d12_xs.so: src/d3d12_xs.c src/native_gpu.c src/native_gpu.h src/native_xbox.inc build/replacement_shaders.h ../loader/include/iat_patch.h ../loader/include/pe_abi.h ../loader/include/host.h
-	$(CC) $(CPPFLAGS) -Ibuild $(CFLAGS) $(LDFLAGS) -o $@ src/d3d12_xs.c src/native_gpu.c $(LDLIBS)
+d3d12_xs.so: src/d3d12_xs.c src/root_signature.inc build/replacement_shaders.h ../loader/include/iat_patch.h ../loader/include/pe_abi.h ../loader/include/host.h
+	$(CC) $(CPPFLAGS) -Ibuild $(CFLAGS) $(LDFLAGS) -o $@ src/d3d12_xs.c $(LDLIBS)
 
-.PHONY: gpu-smoke
-gpu-smoke: build/gpu-smoke
-build/gpu-smoke: tests/gpu_smoke.c src/native_gpu.c src/native_gpu.h build/replacement_shaders.h
-	$(CC) $(CFLAGS) -DNG_TEST -Isrc -Ibuild $(shell pkg-config --cflags libvkd3d libvkd3d-utils | sed 's/-I/-isystem /g') -o $@ tests/gpu_smoke.c src/native_gpu.c $(shell pkg-config --libs libvkd3d libvkd3d-utils vulkan) -ldl -lm -pthread

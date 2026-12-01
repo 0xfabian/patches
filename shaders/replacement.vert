@@ -1,0 +1,124 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "replacement_common.glsl"
+
+layout(location = 0) out vec4 color;
+layout(location = 1) out vec4 uvCoverage;
+layout(location = 2) out vec4 addColor;
+layout(location = 3) out vec4 mulColor;
+
+struct Vary {
+    vec4 pos;
+    vec4 color;
+    vec4 uvCoverage;
+    vec4 add;
+    vec4 mul;
+};
+
+Vary rawVertex(uint id)
+{
+    Vary outputVertex = Vary(vec4(0, 0, 0, 1), vec4(1), vec4(0, 0, 1, 1),
+                             vec4(0), vec4(1));
+    uint address = id * params.stride;
+    uint mode = params.mode;
+
+    if (mode == 12) {
+        vec2 uv = vec2((id << 1) & 2u, id & 2u);
+        outputVertex.pos = vec4(uv * vec2(2, -2) + vec2(-1, 1), 0, 1);
+        outputVertex.uvCoverage.xy = uv;
+        return outputVertex;
+    }
+
+    if (mode == 10) {
+        outputVertex.pos = vec4(vl3(params.posOffset + id * params.posStride), 1);
+        outputVertex.color = vl4(params.colorOffset);
+        return outputVertex;
+    }
+
+    if (mode == 2 || mode == 3) {
+        uint attributes = vl(address + 4);
+        uint offset = mode == 2 ? ((attributes >> 16) & 255u) * 64u : 0u;
+        if (offset + 64 > params.cbBytes) {
+            outputVertex.pos = vec4(2, 2, 0, 1);
+            return outputVertex;
+        }
+
+        vec2 position = vl2(address + 8);
+        outputVertex.color = rgba(vl(address));
+        outputVertex.uvCoverage.z = float(attributes >> 24) / 255.0;
+        outputVertex.add = cb(offset);
+        outputVertex.mul = cb(offset + 16);
+        vec4 rowX = cb(offset + 32);
+        vec4 rowY = cb(offset + 48);
+        outputVertex.pos = vec4(dot(position, rowX.xy) + rowX.w,
+                                dot(position, rowY.xy) + rowY.w, 0, 1);
+        return outputVertex;
+    }
+
+    if (mode == 4 || mode == 5 || mode == 6) {
+        vec2 position = vl2(address + (mode == 5 ? 12u : 4u));
+        vec4 rowX = cb(32);
+        vec4 rowY = cb(48);
+        outputVertex.pos = vec4(dot(position, rowX.xy) + rowX.w,
+                                dot(position, rowY.xy) + rowY.w, 0, 1);
+        outputVertex.add = cb(0);
+        outputVertex.mul = cb(16);
+        if (mode == 5) {
+            outputVertex.color = sat(rgba(vl(address)) * outputVertex.mul + outputVertex.add);
+            outputVertex.uvCoverage.xy = vl2(address + 4);
+        } else {
+            outputVertex.uvCoverage.z = float(vl(address) >> 24) / 255.0;
+            vec4 rowU = cb(64);
+            vec4 rowV = cb(80);
+            outputVertex.uvCoverage.xy = vec2(dot(position, rowU.xy) + rowU.w,
+                                              dot(position, rowV.xy) + rowV.w);
+        }
+        return outputVertex;
+    }
+
+    vec3 position = vl3(address);
+    outputVertex.color = rgba(vl(address + 12));
+    outputVertex.uvCoverage.xy = vl2(address + 16);
+    if (mode == 7 || mode == 8 || mode == 9)
+        outputVertex.pos = transform(transform(vec4(position, 1), 0), 64);
+    else
+        outputVertex.pos = vec4(position, 1);
+    if (mode == 1)
+        outputVertex.color = sat(outputVertex.color * cb(0));
+    if (mode == 11)
+        outputVertex.add = cb(0);
+    return outputVertex;
+}
+
+void main()
+{
+    uint id = uint(gl_VertexIndex);
+    Vary outputVertex;
+    if (params.rectangle != 0) {
+        // Xbox RECTLIST supplies three corners; reconstruct the fourth on GPU.
+        uint first = params.firstVertex;
+        if (id == 0)
+            outputVertex = rawVertex(first + 1);
+        else if (id == 1)
+            outputVertex = rawVertex(first);
+        else if (id == 2)
+            outputVertex = rawVertex(first + 2);
+        else {
+            Vary a = rawVertex(first);
+            Vary b = rawVertex(first + 1);
+            Vary c = rawVertex(first + 2);
+            a.pos = a.pos + c.pos - b.pos;
+            a.color = a.color + c.color - b.color;
+            a.uvCoverage = a.uvCoverage + c.uvCoverage - b.uvCoverage;
+            outputVertex = a;
+        }
+    } else {
+        outputVertex = rawVertex(id);
+    }
+    gl_Position = outputVertex.pos;
+    gl_PointSize = 1;
+    color = outputVertex.color;
+    uvCoverage = outputVertex.uvCoverage;
+    addColor = outputVertex.add;
+    mulColor = outputVertex.mul;
+}

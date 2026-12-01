@@ -15,10 +15,116 @@
 #include <sys/uio.h>
 #include <pthread.h>
 #include <math.h>
-#include "native_gpu.h"
+#include <vulkan/vulkan.h>
+#include <limits.h>
+#include <dlfcn.h>
+#include "replacement_shaders.h"
 
-#include <vkd3d.h>
-#include <vkd3d_utils.h>
+/* All interfaces here are host ABI. Guest VAs are NEVER native GPU VAs. */
+struct xbox_command_queue;
+struct vulkan_command_segment;
+struct vulkan_image_backing;
+/* va is an opaque nonzero token for a mapped upload slice, not a GPU VA. */
+struct vulkan_upload_slice {
+    uint64_t va;
+    uint32_t size;
+    void *cpu;
+};
+struct vulkan_rect {
+    int32_t left, top, right, bottom;
+};
+struct vulkan_viewport {
+    float x, y, w, h, minz, maxz;
+};
+struct vulkan_image_desc {
+    uint64_t address;
+    uint32_t width, height, format, flags;
+    uint16_t levels, layers;
+    uint32_t samples;
+};
+typedef bool (*guest_memory_read_fn)(void *, uint64_t, void *, size_t);
+/* Native instance is shared across queues. WSI extension list from SDL. */
+static bool vulkan_initialize(void);
+static void queue_destroy_vulkan_state(struct xbox_command_queue *);
+static bool queue_wait_vulkan(struct xbox_command_queue *);
+/* Each segment owns its VkCommandPool and VkCommandBuffer until its fence signals. */
+static struct vulkan_command_segment *command_segment_create(unsigned type);
+static void command_segment_retain(struct vulkan_command_segment *);
+static void command_segment_release(struct vulkan_command_segment *);
+static bool command_segment_close(struct vulkan_command_segment *);
+static bool queue_submit_segment(struct xbox_command_queue *, struct vulkan_command_segment *);
+static struct vulkan_upload_slice command_segment_upload(struct vulkan_command_segment *, size_t);
+static struct vulkan_upload_slice command_segment_upload_guest(
+    struct vulkan_command_segment *, void *, guest_memory_read_fn, uint64_t, size_t);
+static bool command_segment_defer_read(
+    struct vulkan_command_segment *, void *, guest_memory_read_fn, uint64_t, void *, size_t);
+static struct vulkan_image_backing *image_backing_create(const struct vulkan_image_desc *);
+static void image_backing_retain(struct vulkan_image_backing *);
+static void image_backing_release(struct vulkan_image_backing *);
+/* Returns persistent texture version; guest DXGI format maps to VkFormat (including BC). */
+static struct vulkan_image_backing *command_segment_texture(struct vulkan_command_segment *,
+                                                            const struct vulkan_image_desc *,
+                                                            const void *,
+                                                            size_t,
+                                                            size_t);
+static struct vulkan_image_backing *
+command_segment_dynamic_texture(struct vulkan_command_segment *,
+                                const struct vulkan_image_desc *,
+                                void *,
+                                guest_memory_read_fn,
+                                uint64_t,
+                                size_t);
+/* Texture selector mapping in D3D12 encoding (0x1688 = identity). */
+struct vulkan_sampled_image {
+    struct vulkan_image_backing *image;
+    unsigned mapping;
+};
+/* Temporary draw bindings, consumed immediately by vkCmdDraw*. Never queued as frame data. */
+struct vulkan_draw_parameters {
+    struct vulkan_image_backing *target;
+    struct vulkan_image_backing *depth;
+    struct vulkan_sampled_image textures[3];
+    struct vulkan_upload_slice vb, ib, constants;
+    struct vulkan_viewport viewport;
+    struct vulkan_rect scissor;
+    unsigned mode, blend, topology, stride, cb_bytes;
+    unsigned count, instances, first, first_instance, index_format;
+    int32_t base;
+    bool indexed, rect;
+    bool video_linearize; /* encoded video -> linear scene; replacement mode 9 */
+    float video_gamma;
+    unsigned position_offset, position_stride, color_offset;
+};
+static bool vulkan_record_draw(struct vulkan_command_segment *,
+                               const struct vulkan_draw_parameters *);
+static bool command_segment_clear_color(struct vulkan_command_segment *,
+                                        struct vulkan_image_backing *,
+                                        const float[4],
+                                        unsigned,
+                                        const struct vulkan_rect *);
+static bool command_segment_clear_depth(struct vulkan_command_segment *,
+                                        struct vulkan_image_backing *,
+                                        unsigned,
+                                        float,
+                                        uint8_t,
+                                        unsigned,
+                                        const struct vulkan_rect *);
+static bool command_segment_copy_image(struct vulkan_command_segment *,
+                                       struct vulkan_image_backing *,
+                                       struct vulkan_image_backing *);
+static bool queue_present_vulkan(struct xbox_command_queue *, struct vulkan_image_backing *);
+
+/* Guest HRESULT constants; no native D3D12 headers or runtime needed. */
+#ifndef S_OK
+#define S_OK ((int32_t)0)
+#define E_FAIL ((int32_t)0x80004005)
+#define E_POINTER ((int32_t)0x80004003)
+#define E_NOINTERFACE ((int32_t)0x80004002)
+#define E_OUTOFMEMORY ((int32_t)0x8007000e)
+#define E_INVALIDARG ((int32_t)0x80070057)
+#define E_NOTIMPL ((int32_t)0x80004001)
+#define E_ACCESSDENIED ((int32_t)0x80070005)
+#endif
 
 #include <iat_patch.h>
 #include <host.h>
@@ -34,36 +140,148 @@ _Static_assert(sizeof(uintptr_t) == SENTINEL_STRIDE, "x86-64 guest required");
 /* GUIDs use the Windows in-memory byte order. */
 static const uint8_t unknown_iid[16] = {[8] = 0xc0, [15] = 0x46};
 static const uint8_t object_iid[16] = {
-    0x8f, 0xc2, 0xfe, 0xc4, 0x66, 0x79, 0x95, 0x4e,
-    0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8,
+    0x8f,
+    0xc2,
+    0xfe,
+    0xc4,
+    0x66,
+    0x79,
+    0x95,
+    0x4e,
+    0x9f,
+    0x94,
+    0xf4,
+    0x31,
+    0xcb,
+    0x56,
+    0xc3,
+    0xb8,
 };
 static const uint8_t child_iid[16] = {
-    0x4b, 0xb9, 0x5d, 0x90, 0x0c, 0xa0, 0x40, 0x41,
-    0x9d, 0xf5, 0x2b, 0x64, 0xca, 0x9e, 0xa3, 0x57,
+    0x4b,
+    0xb9,
+    0x5d,
+    0x90,
+    0x0c,
+    0xa0,
+    0x40,
+    0x41,
+    0x9d,
+    0xf5,
+    0x2b,
+    0x64,
+    0xca,
+    0x9e,
+    0xa3,
+    0x57,
 };
 static const uint8_t pageable_iid[16] = {
-    0xfb, 0x58, 0xee, 0x63, 0x68, 0x12, 0x35, 0x48,
-    0x86, 0xda, 0xf0, 0x08, 0xce, 0x62, 0xf0, 0xd6,
+    0xfb,
+    0x58,
+    0xee,
+    0x63,
+    0x68,
+    0x12,
+    0x35,
+    0x48,
+    0x86,
+    0xda,
+    0xf0,
+    0x08,
+    0xce,
+    0x62,
+    0xf0,
+    0xd6,
 };
 static const uint8_t device_base_iid[16] = {
-    0xf1, 0x19, 0x98, 0x18, 0xb6, 0x1d, 0x57, 0x4b,
-    0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7,
+    0xf1,
+    0x19,
+    0x98,
+    0x18,
+    0xb6,
+    0x1d,
+    0x57,
+    0x4b,
+    0xbe,
+    0x54,
+    0x18,
+    0x21,
+    0x33,
+    0x9b,
+    0x85,
+    0xf7,
 };
 static const uint8_t device_iid[16] = {
-    0x44, 0xc3, 0x05, 0x54, 0x57, 0xd4, 0x4e, 0x44,
-    0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39,
+    0x44,
+    0xc3,
+    0x05,
+    0x54,
+    0x57,
+    0xd4,
+    0x4e,
+    0x44,
+    0xb4,
+    0xdd,
+    0x23,
+    0x66,
+    0xe4,
+    0x5a,
+    0xee,
+    0x39,
 };
 static const uint8_t queue_iid[16] = {
-    0xa6, 0x70, 0xc8, 0x0e, 0x7e, 0x5d, 0x22, 0x4c,
-    0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed,
+    0xa6,
+    0x70,
+    0xc8,
+    0x0e,
+    0x7e,
+    0x5d,
+    0x22,
+    0x4c,
+    0x8c,
+    0xfc,
+    0x5b,
+    0xaa,
+    0xe0,
+    0x76,
+    0x16,
+    0xed,
 };
 static const uint8_t fence_iid[16] = {
-    0xcf, 0x3d, 0x75, 0x0a, 0xd8, 0xc4, 0x91, 0x4b,
-    0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76,
+    0xcf,
+    0x3d,
+    0x75,
+    0x0a,
+    0xd8,
+    0xc4,
+    0x91,
+    0x4b,
+    0xad,
+    0xf6,
+    0xbe,
+    0x5a,
+    0x60,
+    0xd9,
+    0x5a,
+    0x76,
 };
 static const uint8_t allocator_iid[16] = {
-    0xe4, 0xde, 0x02, 0x61, 0x59, 0xaf, 0x09, 0x4b,
-    0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24,
+    0xe4,
+    0xde,
+    0x02,
+    0x61,
+    0x59,
+    0xaf,
+    0x09,
+    0x4b,
+    0xb9,
+    0x99,
+    0xb4,
+    0x4d,
+    0x73,
+    0xf0,
+    0x9b,
+    0x24,
 };
 
 static bool iid_equal(const void *a, const void *b)
@@ -73,20 +291,28 @@ static bool iid_equal(const void *a, const void *b)
 
 static void log_iid(const char *name, const uint8_t *iid)
 {
-    log_info(
-        "%s: IID="
-        "%02x%02x%02x%02x-"
-        "%02x%02x-%02x%02x-"
-        "%02x%02x-"
-        "%02x%02x%02x%02x%02x%02x",
-        name,
-        iid[3], iid[2], iid[1], iid[0],
-        iid[5], iid[4],
-        iid[7], iid[6],
-        iid[8], iid[9],
-        iid[10], iid[11], iid[12],
-        iid[13], iid[14], iid[15]
-    );
+    log_info("%s: IID="
+             "%02x%02x%02x%02x-"
+             "%02x%02x-%02x%02x-"
+             "%02x%02x-"
+             "%02x%02x%02x%02x%02x%02x",
+             name,
+             iid[3],
+             iid[2],
+             iid[1],
+             iid[0],
+             iid[5],
+             iid[4],
+             iid[7],
+             iid[6],
+             iid[8],
+             iid[9],
+             iid[10],
+             iid[11],
+             iid[12],
+             iid[13],
+             iid[14],
+             iid[15]);
 }
 
 /* Common guest-facing COM prefix. All objects are allocated in the child. */
@@ -108,8 +334,7 @@ struct com_object {
     uintptr_t *debug_expected_methods;
 };
 
-_Static_assert(offsetof(struct com_object, refs) == 0x600,
-               "Host metadata overlaps guest object");
+_Static_assert(offsetof(struct com_object, refs) == 0x600, "Host metadata overlaps guest object");
 
 struct xbox_page_pool {
     uint64_t address;
@@ -123,6 +348,9 @@ struct xbox_device {
     struct xbox_page_mapping *mappings;
     size_t mapping_count;
     size_t mapping_capacity;
+    struct vulkan_device_context *vulkan;
+    pthread_mutex_t resource_lock;
+    struct xbox_resource *resources;
 };
 
 _Static_assert(offsetof(struct com_object, methods) == 0, "COM vtable offset");
@@ -133,151 +361,352 @@ _Static_assert(offsetof(struct xbox_device, base) == 0, "COM base offset");
 static bool com_permissive(void)
 {
     const char *v = getenv("LOADER_D3D12_PERMISSIVE");
-    if (!v) v = getenv("LOADER_D3D12_LIST_PERMISSIVE");
+    if (!v)
+        v = getenv("LOADER_D3D12_LIST_PERMISSIVE");
     return v && strcmp(v, "1") == 0;
 }
 
-#define COM_STUB(n) \
-static uintptr_t PE_MS_ABI com_stub_##n(struct com_object *object) \
-{ \
-    unsigned count = atomic_fetch_add_explicit(&object->fallback_hits[n], 1, memory_order_relaxed) + 1; \
-    if (count <= 4 || (count && !(count & (count - 1)))) \
-        log_warn("D3D12 unsupported COM: interface=%s slot=%u offset=0x%x caller=%p object=%p hits=%u; skipped", \
-                 object->name, (unsigned)n, (unsigned)(n * SENTINEL_STRIDE), __builtin_return_address(0), (void *)object, count); \
-    return 0; \
-}
-COM_STUB(0) COM_STUB(1) COM_STUB(2) COM_STUB(3) COM_STUB(4) COM_STUB(5) COM_STUB(6) COM_STUB(7)
-COM_STUB(8) COM_STUB(9) COM_STUB(10) COM_STUB(11) COM_STUB(12) COM_STUB(13) COM_STUB(14) COM_STUB(15)
-COM_STUB(16) COM_STUB(17) COM_STUB(18) COM_STUB(19) COM_STUB(20) COM_STUB(21) COM_STUB(22) COM_STUB(23)
-COM_STUB(24) COM_STUB(25) COM_STUB(26) COM_STUB(27) COM_STUB(28) COM_STUB(29) COM_STUB(30) COM_STUB(31)
-COM_STUB(32) COM_STUB(33) COM_STUB(34) COM_STUB(35) COM_STUB(36) COM_STUB(37) COM_STUB(38) COM_STUB(39)
-COM_STUB(40) COM_STUB(41) COM_STUB(42) COM_STUB(43) COM_STUB(44) COM_STUB(45) COM_STUB(46) COM_STUB(47)
-COM_STUB(48) COM_STUB(49) COM_STUB(50) COM_STUB(51) COM_STUB(52) COM_STUB(53) COM_STUB(54) COM_STUB(55)
-COM_STUB(56) COM_STUB(57) COM_STUB(58) COM_STUB(59) COM_STUB(60) COM_STUB(61) COM_STUB(62) COM_STUB(63)
-COM_STUB(64) COM_STUB(65) COM_STUB(66) COM_STUB(67) COM_STUB(68) COM_STUB(69) COM_STUB(70) COM_STUB(71)
-COM_STUB(72) COM_STUB(73) COM_STUB(74) COM_STUB(75) COM_STUB(76) COM_STUB(77) COM_STUB(78) COM_STUB(79)
-COM_STUB(80) COM_STUB(81) COM_STUB(82) COM_STUB(83) COM_STUB(84) COM_STUB(85) COM_STUB(86) COM_STUB(87)
-COM_STUB(88) COM_STUB(89) COM_STUB(90) COM_STUB(91) COM_STUB(92) COM_STUB(93) COM_STUB(94) COM_STUB(95)
-COM_STUB(96) COM_STUB(97) COM_STUB(98) COM_STUB(99) COM_STUB(100) COM_STUB(101) COM_STUB(102) COM_STUB(103)
-COM_STUB(104) COM_STUB(105) COM_STUB(106) COM_STUB(107) COM_STUB(108) COM_STUB(109) COM_STUB(110) COM_STUB(111)
-COM_STUB(112) COM_STUB(113) COM_STUB(114) COM_STUB(115) COM_STUB(116) COM_STUB(117) COM_STUB(118) COM_STUB(119)
-COM_STUB(120) COM_STUB(121) COM_STUB(122) COM_STUB(123) COM_STUB(124) COM_STUB(125) COM_STUB(126) COM_STUB(127)
-COM_STUB(128) COM_STUB(129) COM_STUB(130) COM_STUB(131) COM_STUB(132) COM_STUB(133) COM_STUB(134) COM_STUB(135)
-COM_STUB(136) COM_STUB(137) COM_STUB(138) COM_STUB(139) COM_STUB(140) COM_STUB(141) COM_STUB(142) COM_STUB(143)
-COM_STUB(144) COM_STUB(145) COM_STUB(146) COM_STUB(147) COM_STUB(148) COM_STUB(149) COM_STUB(150) COM_STUB(151)
-COM_STUB(152) COM_STUB(153) COM_STUB(154) COM_STUB(155) COM_STUB(156) COM_STUB(157) COM_STUB(158) COM_STUB(159)
-COM_STUB(160) COM_STUB(161) COM_STUB(162) COM_STUB(163) COM_STUB(164) COM_STUB(165) COM_STUB(166) COM_STUB(167)
-COM_STUB(168) COM_STUB(169) COM_STUB(170) COM_STUB(171) COM_STUB(172) COM_STUB(173) COM_STUB(174) COM_STUB(175)
-COM_STUB(176) COM_STUB(177) COM_STUB(178) COM_STUB(179) COM_STUB(180) COM_STUB(181) COM_STUB(182) COM_STUB(183)
-COM_STUB(184) COM_STUB(185) COM_STUB(186) COM_STUB(187) COM_STUB(188) COM_STUB(189) COM_STUB(190) COM_STUB(191)
-COM_STUB(192) COM_STUB(193) COM_STUB(194) COM_STUB(195) COM_STUB(196) COM_STUB(197) COM_STUB(198) COM_STUB(199)
-COM_STUB(200) COM_STUB(201) COM_STUB(202) COM_STUB(203) COM_STUB(204) COM_STUB(205) COM_STUB(206) COM_STUB(207)
-COM_STUB(208) COM_STUB(209) COM_STUB(210) COM_STUB(211) COM_STUB(212) COM_STUB(213) COM_STUB(214) COM_STUB(215)
-COM_STUB(216) COM_STUB(217) COM_STUB(218) COM_STUB(219) COM_STUB(220) COM_STUB(221) COM_STUB(222) COM_STUB(223)
-COM_STUB(224) COM_STUB(225) COM_STUB(226) COM_STUB(227) COM_STUB(228) COM_STUB(229) COM_STUB(230) COM_STUB(231)
-COM_STUB(232) COM_STUB(233) COM_STUB(234) COM_STUB(235) COM_STUB(236) COM_STUB(237) COM_STUB(238) COM_STUB(239)
-COM_STUB(240) COM_STUB(241) COM_STUB(242) COM_STUB(243) COM_STUB(244) COM_STUB(245) COM_STUB(246) COM_STUB(247)
-COM_STUB(248) COM_STUB(249) COM_STUB(250) COM_STUB(251) COM_STUB(252) COM_STUB(253) COM_STUB(254) COM_STUB(255)
-COM_STUB(256) COM_STUB(257) COM_STUB(258) COM_STUB(259) COM_STUB(260) COM_STUB(261) COM_STUB(262) COM_STUB(263)
-COM_STUB(264) COM_STUB(265) COM_STUB(266) COM_STUB(267) COM_STUB(268) COM_STUB(269) COM_STUB(270) COM_STUB(271)
-COM_STUB(272) COM_STUB(273) COM_STUB(274) COM_STUB(275) COM_STUB(276) COM_STUB(277) COM_STUB(278) COM_STUB(279)
-COM_STUB(280) COM_STUB(281) COM_STUB(282) COM_STUB(283) COM_STUB(284) COM_STUB(285) COM_STUB(286) COM_STUB(287)
-COM_STUB(288) COM_STUB(289) COM_STUB(290) COM_STUB(291) COM_STUB(292) COM_STUB(293) COM_STUB(294) COM_STUB(295)
-COM_STUB(296) COM_STUB(297) COM_STUB(298) COM_STUB(299) COM_STUB(300) COM_STUB(301) COM_STUB(302) COM_STUB(303)
-COM_STUB(304) COM_STUB(305) COM_STUB(306) COM_STUB(307) COM_STUB(308) COM_STUB(309) COM_STUB(310) COM_STUB(311)
-COM_STUB(312) COM_STUB(313) COM_STUB(314) COM_STUB(315) COM_STUB(316) COM_STUB(317) COM_STUB(318) COM_STUB(319)
-COM_STUB(320) COM_STUB(321) COM_STUB(322) COM_STUB(323) COM_STUB(324) COM_STUB(325) COM_STUB(326) COM_STUB(327)
-COM_STUB(328) COM_STUB(329) COM_STUB(330) COM_STUB(331) COM_STUB(332) COM_STUB(333) COM_STUB(334) COM_STUB(335)
-COM_STUB(336) COM_STUB(337) COM_STUB(338) COM_STUB(339) COM_STUB(340) COM_STUB(341) COM_STUB(342) COM_STUB(343)
-COM_STUB(344) COM_STUB(345) COM_STUB(346) COM_STUB(347) COM_STUB(348) COM_STUB(349) COM_STUB(350) COM_STUB(351)
-COM_STUB(352) COM_STUB(353) COM_STUB(354) COM_STUB(355) COM_STUB(356) COM_STUB(357) COM_STUB(358) COM_STUB(359)
-COM_STUB(360) COM_STUB(361) COM_STUB(362) COM_STUB(363) COM_STUB(364) COM_STUB(365) COM_STUB(366) COM_STUB(367)
-COM_STUB(368) COM_STUB(369) COM_STUB(370) COM_STUB(371) COM_STUB(372) COM_STUB(373) COM_STUB(374) COM_STUB(375)
-COM_STUB(376) COM_STUB(377) COM_STUB(378) COM_STUB(379) COM_STUB(380) COM_STUB(381) COM_STUB(382) COM_STUB(383)
-COM_STUB(384) COM_STUB(385) COM_STUB(386) COM_STUB(387) COM_STUB(388) COM_STUB(389) COM_STUB(390) COM_STUB(391)
-COM_STUB(392) COM_STUB(393) COM_STUB(394) COM_STUB(395) COM_STUB(396) COM_STUB(397) COM_STUB(398) COM_STUB(399)
-COM_STUB(400) COM_STUB(401) COM_STUB(402) COM_STUB(403) COM_STUB(404) COM_STUB(405) COM_STUB(406) COM_STUB(407)
-COM_STUB(408) COM_STUB(409) COM_STUB(410) COM_STUB(411) COM_STUB(412) COM_STUB(413) COM_STUB(414) COM_STUB(415)
-COM_STUB(416) COM_STUB(417) COM_STUB(418) COM_STUB(419) COM_STUB(420) COM_STUB(421) COM_STUB(422) COM_STUB(423)
-COM_STUB(424) COM_STUB(425) COM_STUB(426) COM_STUB(427) COM_STUB(428) COM_STUB(429) COM_STUB(430) COM_STUB(431)
-COM_STUB(432) COM_STUB(433) COM_STUB(434) COM_STUB(435) COM_STUB(436) COM_STUB(437) COM_STUB(438) COM_STUB(439)
-COM_STUB(440) COM_STUB(441) COM_STUB(442) COM_STUB(443) COM_STUB(444) COM_STUB(445) COM_STUB(446) COM_STUB(447)
-COM_STUB(448) COM_STUB(449) COM_STUB(450) COM_STUB(451) COM_STUB(452) COM_STUB(453) COM_STUB(454) COM_STUB(455)
-COM_STUB(456) COM_STUB(457) COM_STUB(458) COM_STUB(459) COM_STUB(460) COM_STUB(461) COM_STUB(462) COM_STUB(463)
-COM_STUB(464) COM_STUB(465) COM_STUB(466) COM_STUB(467) COM_STUB(468) COM_STUB(469) COM_STUB(470) COM_STUB(471)
-COM_STUB(472) COM_STUB(473) COM_STUB(474) COM_STUB(475) COM_STUB(476) COM_STUB(477) COM_STUB(478) COM_STUB(479)
-COM_STUB(480) COM_STUB(481) COM_STUB(482) COM_STUB(483) COM_STUB(484) COM_STUB(485) COM_STUB(486) COM_STUB(487)
-COM_STUB(488) COM_STUB(489) COM_STUB(490) COM_STUB(491) COM_STUB(492) COM_STUB(493) COM_STUB(494) COM_STUB(495)
-COM_STUB(496) COM_STUB(497) COM_STUB(498) COM_STUB(499) COM_STUB(500) COM_STUB(501) COM_STUB(502) COM_STUB(503)
-COM_STUB(504) COM_STUB(505) COM_STUB(506) COM_STUB(507) COM_STUB(508) COM_STUB(509) COM_STUB(510) COM_STUB(511)
+#define COM_STUB(n)                                                                                \
+    static uintptr_t PE_MS_ABI com_stub_##n(struct com_object *object)                             \
+    {                                                                                              \
+        unsigned count =                                                                           \
+            atomic_fetch_add_explicit(&object->fallback_hits[n], 1, memory_order_relaxed) + 1;     \
+        if (count <= 4 || (count && !(count & (count - 1))))                                       \
+            log_warn("D3D12 unsupported COM: interface=%s slot=%u offset=0x%x caller=%p "          \
+                     "object=%p hits=%u; skipped",                                                 \
+                     object->name,                                                                 \
+                     (unsigned)n,                                                                  \
+                     (unsigned)(n * SENTINEL_STRIDE),                                              \
+                     __builtin_return_address(0),                                                  \
+                     (void *)object,                                                               \
+                     count);                                                                       \
+        return 0;                                                                                  \
+    }
+COM_STUB(0)
+COM_STUB(1)
+COM_STUB(2) COM_STUB(3) COM_STUB(4) COM_STUB(5) COM_STUB(6) COM_STUB(7) COM_STUB(8) COM_STUB(
+    9) COM_STUB(10) COM_STUB(11) COM_STUB(12) COM_STUB(13) COM_STUB(14) COM_STUB(15) COM_STUB(16)
+    COM_STUB(17) COM_STUB(18) COM_STUB(19) COM_STUB(20) COM_STUB(21) COM_STUB(22) COM_STUB(
+        23) COM_STUB(24) COM_STUB(25) COM_STUB(26) COM_STUB(27) COM_STUB(28) COM_STUB(29)
+        COM_STUB(30) COM_STUB(31) COM_STUB(32) COM_STUB(33) COM_STUB(34) COM_STUB(35) COM_STUB(
+            36) COM_STUB(37) COM_STUB(38) COM_STUB(39) COM_STUB(40) COM_STUB(41) COM_STUB(42)
+            COM_STUB(43) COM_STUB(44) COM_STUB(45) COM_STUB(46) COM_STUB(47) COM_STUB(48) COM_STUB(
+                49) COM_STUB(50) COM_STUB(51) COM_STUB(52) COM_STUB(53)
+                COM_STUB(54) COM_STUB(55) COM_STUB(56) COM_STUB(
+                    57) COM_STUB(58) COM_STUB(59) COM_STUB(60) COM_STUB(61)
+                    COM_STUB(62) COM_STUB(63) COM_STUB(64) COM_STUB(
+                        65) COM_STUB(66) COM_STUB(67) COM_STUB(68) COM_STUB(69)
+                        COM_STUB(70) COM_STUB(71) COM_STUB(72) COM_STUB(
+                            73) COM_STUB(74) COM_STUB(75) COM_STUB(76) COM_STUB(77)
+                            COM_STUB(78) COM_STUB(79) COM_STUB(80) COM_STUB(
+                                81) COM_STUB(82) COM_STUB(83) COM_STUB(84) COM_STUB(85)
+                                COM_STUB(86) COM_STUB(87) COM_STUB(88) COM_STUB(
+                                    89) COM_STUB(90) COM_STUB(91) COM_STUB(92) COM_STUB(93)
+                                    COM_STUB(94) COM_STUB(95) COM_STUB(96) COM_STUB(
+                                        97) COM_STUB(98) COM_STUB(99) COM_STUB(100) COM_STUB(101)
+                                        COM_STUB(102) COM_STUB(
+                                            103) COM_STUB(104) COM_STUB(105)
+                                            COM_STUB(106) COM_STUB(
+                                                107) COM_STUB(108) COM_STUB(109)
+                                                COM_STUB(110) COM_STUB(
+                                                    111) COM_STUB(112) COM_STUB(113)
+                                                    COM_STUB(114) COM_STUB(
+                                                        115) COM_STUB(116) COM_STUB(117)
+                                                        COM_STUB(118) COM_STUB(
+                                                            119) COM_STUB(120) COM_STUB(121)
+                                                            COM_STUB(122) COM_STUB(
+                                                                123) COM_STUB(124) COM_STUB(125)
+                                                                COM_STUB(126) COM_STUB(
+                                                                    127) COM_STUB(128) COM_STUB(129)
+                                                                    COM_STUB(130) COM_STUB(131) COM_STUB(
+                                                                        132) COM_STUB(133) COM_STUB(134)
+                                                                        COM_STUB(135) COM_STUB(136) COM_STUB(137) COM_STUB(
+                                                                            138) COM_STUB(139) COM_STUB(140)
+                                                                            COM_STUB(141) COM_STUB(
+                                                                                142) COM_STUB(143) COM_STUB(144)
+                                                                                COM_STUB(145) COM_STUB(
+                                                                                    146) COM_STUB(147) COM_STUB(148)
+                                                                                    COM_STUB(149) COM_STUB(
+                                                                                        150) COM_STUB(151) COM_STUB(152)
+                                                                                        COM_STUB(153) COM_STUB(
+                                                                                            154) COM_STUB(155) COM_STUB(156)
+                                                                                            COM_STUB(157) COM_STUB(
+                                                                                                158) COM_STUB(159)
+                                                                                                COM_STUB(160) COM_STUB(
+                                                                                                    161) COM_STUB(162)
+                                                                                                    COM_STUB(163) COM_STUB(
+                                                                                                        164) COM_STUB(165)
+                                                                                                        COM_STUB(166) COM_STUB(
+                                                                                                            167)
+                                                                                                            COM_STUB(
+                                                                                                                168)
+                                                                                                                COM_STUB(
+                                                                                                                    169)
+                                                                                                                    COM_STUB(
+                                                                                                                        170)
+                                                                                                                        COM_STUB(
+                                                                                                                            171)
+                                                                                                                            COM_STUB(172) COM_STUB(173) COM_STUB(174) COM_STUB(175) COM_STUB(176) COM_STUB(177) COM_STUB(178) COM_STUB(179) COM_STUB(180) COM_STUB(181) COM_STUB(182) COM_STUB(183) COM_STUB(184) COM_STUB(185) COM_STUB(186) COM_STUB(187) COM_STUB(188) COM_STUB(189) COM_STUB(190) COM_STUB(191) COM_STUB(192) COM_STUB(193) COM_STUB(194) COM_STUB(195) COM_STUB(196) COM_STUB(197) COM_STUB(198) COM_STUB(199) COM_STUB(200) COM_STUB(201) COM_STUB(202) COM_STUB(203) COM_STUB(204) COM_STUB(205) COM_STUB(206) COM_STUB(207) COM_STUB(208) COM_STUB(209) COM_STUB(210) COM_STUB(211) COM_STUB(
+                                                                                                                                212) COM_STUB(213) COM_STUB(214) COM_STUB(215) COM_STUB(216) COM_STUB(217) COM_STUB(218) COM_STUB(219) COM_STUB(220) COM_STUB(221) COM_STUB(222) COM_STUB(223) COM_STUB(224)
+                                                                                                                                COM_STUB(225) COM_STUB(
+                                                                                                                                    226) COM_STUB(227) COM_STUB(228) COM_STUB(229) COM_STUB(230) COM_STUB(231) COM_STUB(232) COM_STUB(233) COM_STUB(234)
+                                                                                                                                    COM_STUB(235) COM_STUB(236) COM_STUB(
+                                                                                                                                        237) COM_STUB(238)
+                                                                                                                                        COM_STUB(239) COM_STUB(240) COM_STUB(241) COM_STUB(242) COM_STUB(243) COM_STUB(244) COM_STUB(245) COM_STUB(246) COM_STUB(247) COM_STUB(248) COM_STUB(249) COM_STUB(250) COM_STUB(251) COM_STUB(252) COM_STUB(253) COM_STUB(254) COM_STUB(255) COM_STUB(256) COM_STUB(257) COM_STUB(258) COM_STUB(259) COM_STUB(260) COM_STUB(261) COM_STUB(262) COM_STUB(263) COM_STUB(264) COM_STUB(265) COM_STUB(266) COM_STUB(267) COM_STUB(268) COM_STUB(269) COM_STUB(270) COM_STUB(271) COM_STUB(272) COM_STUB(273) COM_STUB(274) COM_STUB(275) COM_STUB(276) COM_STUB(277) COM_STUB(278) COM_STUB(279) COM_STUB(280) COM_STUB(281) COM_STUB(282) COM_STUB(283) COM_STUB(284) COM_STUB(285) COM_STUB(286) COM_STUB(287) COM_STUB(288) COM_STUB(289) COM_STUB(290) COM_STUB(291) COM_STUB(292) COM_STUB(293) COM_STUB(294) COM_STUB(295) COM_STUB(296) COM_STUB(297) COM_STUB(298) COM_STUB(299) COM_STUB(300) COM_STUB(301) COM_STUB(
+                                                                                                                                            302) COM_STUB(303) COM_STUB(304) COM_STUB(305) COM_STUB(306) COM_STUB(307) COM_STUB(308) COM_STUB(309) COM_STUB(310) COM_STUB(311) COM_STUB(312)
+                                                                                                                                            COM_STUB(313) COM_STUB(
+                                                                                                                                                314) COM_STUB(315)
+                                                                                                                                                COM_STUB(316) COM_STUB(
+                                                                                                                                                    317)
+                                                                                                                                                    COM_STUB(
+                                                                                                                                                        318)
+                                                                                                                                                        COM_STUB(
+                                                                                                                                                            319) COM_STUB(320) COM_STUB(321) COM_STUB(322) COM_STUB(323) COM_STUB(324) COM_STUB(325) COM_STUB(326) COM_STUB(327) COM_STUB(328) COM_STUB(329) COM_STUB(330) COM_STUB(331) COM_STUB(332) COM_STUB(333) COM_STUB(334) COM_STUB(335) COM_STUB(336) COM_STUB(337) COM_STUB(338)
+                                                                                                                                                            COM_STUB(
+                                                                                                                                                                339)
+                                                                                                                                                                COM_STUB(
+                                                                                                                                                                    340)
+                                                                                                                                                                    COM_STUB(
+                                                                                                                                                                        341)
+                                                                                                                                                                        COM_STUB(
+                                                                                                                                                                            342)
+                                                                                                                                                                            COM_STUB(343) COM_STUB(
+                                                                                                                                                                                344)
+                                                                                                                                                                                COM_STUB(
+                                                                                                                                                                                    345) COM_STUB(346) COM_STUB(347) COM_STUB(348) COM_STUB(349) COM_STUB(350) COM_STUB(351)
+                                                                                                                                                                                    COM_STUB(352) COM_STUB(
+                                                                                                                                                                                        353)
+                                                                                                                                                                                        COM_STUB(
+                                                                                                                                                                                            354)
+                                                                                                                                                                                            COM_STUB(355) COM_STUB(356) COM_STUB(357) COM_STUB(358) COM_STUB(
+                                                                                                                                                                                                359)
+                                                                                                                                                                                                COM_STUB(
+                                                                                                                                                                                                    360)
+                                                                                                                                                                                                    COM_STUB(
+                                                                                                                                                                                                        361)
+                                                                                                                                                                                                        COM_STUB(
+                                                                                                                                                                                                            362)
+                                                                                                                                                                                                            COM_STUB(
+                                                                                                                                                                                                                363)
+                                                                                                                                                                                                                COM_STUB(364) COM_STUB(365) COM_STUB(366) COM_STUB(367) COM_STUB(368)
+                                                                                                                                                                                                                    COM_STUB(369) COM_STUB(370) COM_STUB(371) COM_STUB(372) COM_STUB(373) COM_STUB(374) COM_STUB(375)
+                                                                                                                                                                                                                        COM_STUB(376) COM_STUB(377) COM_STUB(378) COM_STUB(379) COM_STUB(380) COM_STUB(381) COM_STUB(382) COM_STUB(383) COM_STUB(384) COM_STUB(385) COM_STUB(386) COM_STUB(
+                                                                                                                                                                                                                            387)
+                                                                                                                                                                                                                            COM_STUB(388) COM_STUB(389) COM_STUB(390) COM_STUB(391) COM_STUB(392) COM_STUB(393) COM_STUB(394) COM_STUB(395) COM_STUB(396) COM_STUB(
+                                                                                                                                                                                                                                397) COM_STUB(398)
+                                                                                                                                                                                                                                COM_STUB(
+                                                                                                                                                                                                                                    399) COM_STUB(400) COM_STUB(401) COM_STUB(402) COM_STUB(403) COM_STUB(404)
+                                                                                                                                                                                                                                    COM_STUB(405) COM_STUB(
+                                                                                                                                                                                                                                        406)
+                                                                                                                                                                                                                                        COM_STUB(
+                                                                                                                                                                                                                                            407) COM_STUB(408) COM_STUB(409) COM_STUB(410)
+                                                                                                                                                                                                                                            COM_STUB(411) COM_STUB(412) COM_STUB(413) COM_STUB(414) COM_STUB(415) COM_STUB(416)
+                                                                                                                                                                                                                                                COM_STUB(
+                                                                                                                                                                                                                                                    417)
+                                                                                                                                                                                                                                                    COM_STUB(
+                                                                                                                                                                                                                                                        418)
+                                                                                                                                                                                                                                                        COM_STUB(419) COM_STUB(420) COM_STUB(421) COM_STUB(422) COM_STUB(
+                                                                                                                                                                                                                                                            423) COM_STUB(424)
+                                                                                                                                                                                                                                                            COM_STUB(
+                                                                                                                                                                                                                                                                425) COM_STUB(426) COM_STUB(427) COM_STUB(428)
+                                                                                                                                                                                                                                                                COM_STUB(
+                                                                                                                                                                                                                                                                    429)
+                                                                                                                                                                                                                                                                    COM_STUB(
+                                                                                                                                                                                                                                                                        430) COM_STUB(431) COM_STUB(432) COM_STUB(433) COM_STUB(434) COM_STUB(435) COM_STUB(436) COM_STUB(437) COM_STUB(438) COM_STUB(439) COM_STUB(440) COM_STUB(441) COM_STUB(442) COM_STUB(443) COM_STUB(444) COM_STUB(445)
+                                                                                                                                                                                                                                                                        COM_STUB(
+                                                                                                                                                                                                                                                                            446) COM_STUB(447) COM_STUB(448) COM_STUB(449) COM_STUB(450) COM_STUB(451) COM_STUB(452) COM_STUB(453) COM_STUB(454) COM_STUB(455) COM_STUB(456) COM_STUB(457) COM_STUB(458) COM_STUB(459) COM_STUB(460) COM_STUB(461) COM_STUB(462) COM_STUB(463) COM_STUB(464) COM_STUB(465) COM_STUB(466) COM_STUB(467) COM_STUB(468)
+                                                                                                                                                                                                                                                                            COM_STUB(469) COM_STUB(
+                                                                                                                                                                                                                                                                                470)
+                                                                                                                                                                                                                                                                                COM_STUB(471) COM_STUB(472) COM_STUB(473)
+                                                                                                                                                                                                                                                                                    COM_STUB(474) COM_STUB(475) COM_STUB(476) COM_STUB(477) COM_STUB(478)
+                                                                                                                                                                                                                                                                                        COM_STUB(
+                                                                                                                                                                                                                                                                                            479)
+                                                                                                                                                                                                                                                                                            COM_STUB(
+                                                                                                                                                                                                                                                                                                480)
+                                                                                                                                                                                                                                                                                                COM_STUB(481) COM_STUB(482) COM_STUB(483) COM_STUB(
+                                                                                                                                                                                                                                                                                                    484) COM_STUB(485) COM_STUB(486) COM_STUB(487) COM_STUB(488)
+                                                                                                                                                                                                                                                                                                    COM_STUB(489) COM_STUB(
+                                                                                                                                                                                                                                                                                                        490)
+                                                                                                                                                                                                                                                                                                        COM_STUB(491) COM_STUB(492) COM_STUB(493) COM_STUB(494) COM_STUB(495) COM_STUB(496) COM_STUB(497) COM_STUB(
+                                                                                                                                                                                                                                                                                                            498) COM_STUB(499) COM_STUB(500) COM_STUB(501) COM_STUB(502) COM_STUB(503)
+                                                                                                                                                                                                                                                                                                            COM_STUB(504) COM_STUB(505) COM_STUB(506)
+                                                                                                                                                                                                                                                                                                                COM_STUB(507) COM_STUB(508) COM_STUB(509) COM_STUB(510) COM_STUB(
+                                                                                                                                                                                                                                                                                                                    511)
 #undef COM_STUB
-static const uintptr_t com_stubs[COM_SLOT_COUNT] = {
-    (uintptr_t)com_stub_0, (uintptr_t)com_stub_1, (uintptr_t)com_stub_2, (uintptr_t)com_stub_3, (uintptr_t)com_stub_4, (uintptr_t)com_stub_5, (uintptr_t)com_stub_6, (uintptr_t)com_stub_7,
-    (uintptr_t)com_stub_8, (uintptr_t)com_stub_9, (uintptr_t)com_stub_10, (uintptr_t)com_stub_11, (uintptr_t)com_stub_12, (uintptr_t)com_stub_13, (uintptr_t)com_stub_14, (uintptr_t)com_stub_15,
-    (uintptr_t)com_stub_16, (uintptr_t)com_stub_17, (uintptr_t)com_stub_18, (uintptr_t)com_stub_19, (uintptr_t)com_stub_20, (uintptr_t)com_stub_21, (uintptr_t)com_stub_22, (uintptr_t)com_stub_23,
-    (uintptr_t)com_stub_24, (uintptr_t)com_stub_25, (uintptr_t)com_stub_26, (uintptr_t)com_stub_27, (uintptr_t)com_stub_28, (uintptr_t)com_stub_29, (uintptr_t)com_stub_30, (uintptr_t)com_stub_31,
-    (uintptr_t)com_stub_32, (uintptr_t)com_stub_33, (uintptr_t)com_stub_34, (uintptr_t)com_stub_35, (uintptr_t)com_stub_36, (uintptr_t)com_stub_37, (uintptr_t)com_stub_38, (uintptr_t)com_stub_39,
-    (uintptr_t)com_stub_40, (uintptr_t)com_stub_41, (uintptr_t)com_stub_42, (uintptr_t)com_stub_43, (uintptr_t)com_stub_44, (uintptr_t)com_stub_45, (uintptr_t)com_stub_46, (uintptr_t)com_stub_47,
-    (uintptr_t)com_stub_48, (uintptr_t)com_stub_49, (uintptr_t)com_stub_50, (uintptr_t)com_stub_51, (uintptr_t)com_stub_52, (uintptr_t)com_stub_53, (uintptr_t)com_stub_54, (uintptr_t)com_stub_55,
-    (uintptr_t)com_stub_56, (uintptr_t)com_stub_57, (uintptr_t)com_stub_58, (uintptr_t)com_stub_59, (uintptr_t)com_stub_60, (uintptr_t)com_stub_61, (uintptr_t)com_stub_62, (uintptr_t)com_stub_63,
-    (uintptr_t)com_stub_64, (uintptr_t)com_stub_65, (uintptr_t)com_stub_66, (uintptr_t)com_stub_67, (uintptr_t)com_stub_68, (uintptr_t)com_stub_69, (uintptr_t)com_stub_70, (uintptr_t)com_stub_71,
-    (uintptr_t)com_stub_72, (uintptr_t)com_stub_73, (uintptr_t)com_stub_74, (uintptr_t)com_stub_75, (uintptr_t)com_stub_76, (uintptr_t)com_stub_77, (uintptr_t)com_stub_78, (uintptr_t)com_stub_79,
-    (uintptr_t)com_stub_80, (uintptr_t)com_stub_81, (uintptr_t)com_stub_82, (uintptr_t)com_stub_83, (uintptr_t)com_stub_84, (uintptr_t)com_stub_85, (uintptr_t)com_stub_86, (uintptr_t)com_stub_87,
-    (uintptr_t)com_stub_88, (uintptr_t)com_stub_89, (uintptr_t)com_stub_90, (uintptr_t)com_stub_91, (uintptr_t)com_stub_92, (uintptr_t)com_stub_93, (uintptr_t)com_stub_94, (uintptr_t)com_stub_95,
-    (uintptr_t)com_stub_96, (uintptr_t)com_stub_97, (uintptr_t)com_stub_98, (uintptr_t)com_stub_99, (uintptr_t)com_stub_100, (uintptr_t)com_stub_101, (uintptr_t)com_stub_102, (uintptr_t)com_stub_103,
-    (uintptr_t)com_stub_104, (uintptr_t)com_stub_105, (uintptr_t)com_stub_106, (uintptr_t)com_stub_107, (uintptr_t)com_stub_108, (uintptr_t)com_stub_109, (uintptr_t)com_stub_110, (uintptr_t)com_stub_111,
-    (uintptr_t)com_stub_112, (uintptr_t)com_stub_113, (uintptr_t)com_stub_114, (uintptr_t)com_stub_115, (uintptr_t)com_stub_116, (uintptr_t)com_stub_117, (uintptr_t)com_stub_118, (uintptr_t)com_stub_119,
-    (uintptr_t)com_stub_120, (uintptr_t)com_stub_121, (uintptr_t)com_stub_122, (uintptr_t)com_stub_123, (uintptr_t)com_stub_124, (uintptr_t)com_stub_125, (uintptr_t)com_stub_126, (uintptr_t)com_stub_127,
-    (uintptr_t)com_stub_128, (uintptr_t)com_stub_129, (uintptr_t)com_stub_130, (uintptr_t)com_stub_131, (uintptr_t)com_stub_132, (uintptr_t)com_stub_133, (uintptr_t)com_stub_134, (uintptr_t)com_stub_135,
-    (uintptr_t)com_stub_136, (uintptr_t)com_stub_137, (uintptr_t)com_stub_138, (uintptr_t)com_stub_139, (uintptr_t)com_stub_140, (uintptr_t)com_stub_141, (uintptr_t)com_stub_142, (uintptr_t)com_stub_143,
-    (uintptr_t)com_stub_144, (uintptr_t)com_stub_145, (uintptr_t)com_stub_146, (uintptr_t)com_stub_147, (uintptr_t)com_stub_148, (uintptr_t)com_stub_149, (uintptr_t)com_stub_150, (uintptr_t)com_stub_151,
-    (uintptr_t)com_stub_152, (uintptr_t)com_stub_153, (uintptr_t)com_stub_154, (uintptr_t)com_stub_155, (uintptr_t)com_stub_156, (uintptr_t)com_stub_157, (uintptr_t)com_stub_158, (uintptr_t)com_stub_159,
-    (uintptr_t)com_stub_160, (uintptr_t)com_stub_161, (uintptr_t)com_stub_162, (uintptr_t)com_stub_163, (uintptr_t)com_stub_164, (uintptr_t)com_stub_165, (uintptr_t)com_stub_166, (uintptr_t)com_stub_167,
-    (uintptr_t)com_stub_168, (uintptr_t)com_stub_169, (uintptr_t)com_stub_170, (uintptr_t)com_stub_171, (uintptr_t)com_stub_172, (uintptr_t)com_stub_173, (uintptr_t)com_stub_174, (uintptr_t)com_stub_175,
-    (uintptr_t)com_stub_176, (uintptr_t)com_stub_177, (uintptr_t)com_stub_178, (uintptr_t)com_stub_179, (uintptr_t)com_stub_180, (uintptr_t)com_stub_181, (uintptr_t)com_stub_182, (uintptr_t)com_stub_183,
-    (uintptr_t)com_stub_184, (uintptr_t)com_stub_185, (uintptr_t)com_stub_186, (uintptr_t)com_stub_187, (uintptr_t)com_stub_188, (uintptr_t)com_stub_189, (uintptr_t)com_stub_190, (uintptr_t)com_stub_191,
-    (uintptr_t)com_stub_192, (uintptr_t)com_stub_193, (uintptr_t)com_stub_194, (uintptr_t)com_stub_195, (uintptr_t)com_stub_196, (uintptr_t)com_stub_197, (uintptr_t)com_stub_198, (uintptr_t)com_stub_199,
-    (uintptr_t)com_stub_200, (uintptr_t)com_stub_201, (uintptr_t)com_stub_202, (uintptr_t)com_stub_203, (uintptr_t)com_stub_204, (uintptr_t)com_stub_205, (uintptr_t)com_stub_206, (uintptr_t)com_stub_207,
-    (uintptr_t)com_stub_208, (uintptr_t)com_stub_209, (uintptr_t)com_stub_210, (uintptr_t)com_stub_211, (uintptr_t)com_stub_212, (uintptr_t)com_stub_213, (uintptr_t)com_stub_214, (uintptr_t)com_stub_215,
-    (uintptr_t)com_stub_216, (uintptr_t)com_stub_217, (uintptr_t)com_stub_218, (uintptr_t)com_stub_219, (uintptr_t)com_stub_220, (uintptr_t)com_stub_221, (uintptr_t)com_stub_222, (uintptr_t)com_stub_223,
-    (uintptr_t)com_stub_224, (uintptr_t)com_stub_225, (uintptr_t)com_stub_226, (uintptr_t)com_stub_227, (uintptr_t)com_stub_228, (uintptr_t)com_stub_229, (uintptr_t)com_stub_230, (uintptr_t)com_stub_231,
-    (uintptr_t)com_stub_232, (uintptr_t)com_stub_233, (uintptr_t)com_stub_234, (uintptr_t)com_stub_235, (uintptr_t)com_stub_236, (uintptr_t)com_stub_237, (uintptr_t)com_stub_238, (uintptr_t)com_stub_239,
-    (uintptr_t)com_stub_240, (uintptr_t)com_stub_241, (uintptr_t)com_stub_242, (uintptr_t)com_stub_243, (uintptr_t)com_stub_244, (uintptr_t)com_stub_245, (uintptr_t)com_stub_246, (uintptr_t)com_stub_247,
-    (uintptr_t)com_stub_248, (uintptr_t)com_stub_249, (uintptr_t)com_stub_250, (uintptr_t)com_stub_251, (uintptr_t)com_stub_252, (uintptr_t)com_stub_253, (uintptr_t)com_stub_254, (uintptr_t)com_stub_255,
-    (uintptr_t)com_stub_256, (uintptr_t)com_stub_257, (uintptr_t)com_stub_258, (uintptr_t)com_stub_259, (uintptr_t)com_stub_260, (uintptr_t)com_stub_261, (uintptr_t)com_stub_262, (uintptr_t)com_stub_263,
-    (uintptr_t)com_stub_264, (uintptr_t)com_stub_265, (uintptr_t)com_stub_266, (uintptr_t)com_stub_267, (uintptr_t)com_stub_268, (uintptr_t)com_stub_269, (uintptr_t)com_stub_270, (uintptr_t)com_stub_271,
-    (uintptr_t)com_stub_272, (uintptr_t)com_stub_273, (uintptr_t)com_stub_274, (uintptr_t)com_stub_275, (uintptr_t)com_stub_276, (uintptr_t)com_stub_277, (uintptr_t)com_stub_278, (uintptr_t)com_stub_279,
-    (uintptr_t)com_stub_280, (uintptr_t)com_stub_281, (uintptr_t)com_stub_282, (uintptr_t)com_stub_283, (uintptr_t)com_stub_284, (uintptr_t)com_stub_285, (uintptr_t)com_stub_286, (uintptr_t)com_stub_287,
-    (uintptr_t)com_stub_288, (uintptr_t)com_stub_289, (uintptr_t)com_stub_290, (uintptr_t)com_stub_291, (uintptr_t)com_stub_292, (uintptr_t)com_stub_293, (uintptr_t)com_stub_294, (uintptr_t)com_stub_295,
-    (uintptr_t)com_stub_296, (uintptr_t)com_stub_297, (uintptr_t)com_stub_298, (uintptr_t)com_stub_299, (uintptr_t)com_stub_300, (uintptr_t)com_stub_301, (uintptr_t)com_stub_302, (uintptr_t)com_stub_303,
-    (uintptr_t)com_stub_304, (uintptr_t)com_stub_305, (uintptr_t)com_stub_306, (uintptr_t)com_stub_307, (uintptr_t)com_stub_308, (uintptr_t)com_stub_309, (uintptr_t)com_stub_310, (uintptr_t)com_stub_311,
-    (uintptr_t)com_stub_312, (uintptr_t)com_stub_313, (uintptr_t)com_stub_314, (uintptr_t)com_stub_315, (uintptr_t)com_stub_316, (uintptr_t)com_stub_317, (uintptr_t)com_stub_318, (uintptr_t)com_stub_319,
-    (uintptr_t)com_stub_320, (uintptr_t)com_stub_321, (uintptr_t)com_stub_322, (uintptr_t)com_stub_323, (uintptr_t)com_stub_324, (uintptr_t)com_stub_325, (uintptr_t)com_stub_326, (uintptr_t)com_stub_327,
-    (uintptr_t)com_stub_328, (uintptr_t)com_stub_329, (uintptr_t)com_stub_330, (uintptr_t)com_stub_331, (uintptr_t)com_stub_332, (uintptr_t)com_stub_333, (uintptr_t)com_stub_334, (uintptr_t)com_stub_335,
-    (uintptr_t)com_stub_336, (uintptr_t)com_stub_337, (uintptr_t)com_stub_338, (uintptr_t)com_stub_339, (uintptr_t)com_stub_340, (uintptr_t)com_stub_341, (uintptr_t)com_stub_342, (uintptr_t)com_stub_343,
-    (uintptr_t)com_stub_344, (uintptr_t)com_stub_345, (uintptr_t)com_stub_346, (uintptr_t)com_stub_347, (uintptr_t)com_stub_348, (uintptr_t)com_stub_349, (uintptr_t)com_stub_350, (uintptr_t)com_stub_351,
-    (uintptr_t)com_stub_352, (uintptr_t)com_stub_353, (uintptr_t)com_stub_354, (uintptr_t)com_stub_355, (uintptr_t)com_stub_356, (uintptr_t)com_stub_357, (uintptr_t)com_stub_358, (uintptr_t)com_stub_359,
-    (uintptr_t)com_stub_360, (uintptr_t)com_stub_361, (uintptr_t)com_stub_362, (uintptr_t)com_stub_363, (uintptr_t)com_stub_364, (uintptr_t)com_stub_365, (uintptr_t)com_stub_366, (uintptr_t)com_stub_367,
-    (uintptr_t)com_stub_368, (uintptr_t)com_stub_369, (uintptr_t)com_stub_370, (uintptr_t)com_stub_371, (uintptr_t)com_stub_372, (uintptr_t)com_stub_373, (uintptr_t)com_stub_374, (uintptr_t)com_stub_375,
-    (uintptr_t)com_stub_376, (uintptr_t)com_stub_377, (uintptr_t)com_stub_378, (uintptr_t)com_stub_379, (uintptr_t)com_stub_380, (uintptr_t)com_stub_381, (uintptr_t)com_stub_382, (uintptr_t)com_stub_383,
-    (uintptr_t)com_stub_384, (uintptr_t)com_stub_385, (uintptr_t)com_stub_386, (uintptr_t)com_stub_387, (uintptr_t)com_stub_388, (uintptr_t)com_stub_389, (uintptr_t)com_stub_390, (uintptr_t)com_stub_391,
-    (uintptr_t)com_stub_392, (uintptr_t)com_stub_393, (uintptr_t)com_stub_394, (uintptr_t)com_stub_395, (uintptr_t)com_stub_396, (uintptr_t)com_stub_397, (uintptr_t)com_stub_398, (uintptr_t)com_stub_399,
-    (uintptr_t)com_stub_400, (uintptr_t)com_stub_401, (uintptr_t)com_stub_402, (uintptr_t)com_stub_403, (uintptr_t)com_stub_404, (uintptr_t)com_stub_405, (uintptr_t)com_stub_406, (uintptr_t)com_stub_407,
-    (uintptr_t)com_stub_408, (uintptr_t)com_stub_409, (uintptr_t)com_stub_410, (uintptr_t)com_stub_411, (uintptr_t)com_stub_412, (uintptr_t)com_stub_413, (uintptr_t)com_stub_414, (uintptr_t)com_stub_415,
-    (uintptr_t)com_stub_416, (uintptr_t)com_stub_417, (uintptr_t)com_stub_418, (uintptr_t)com_stub_419, (uintptr_t)com_stub_420, (uintptr_t)com_stub_421, (uintptr_t)com_stub_422, (uintptr_t)com_stub_423,
-    (uintptr_t)com_stub_424, (uintptr_t)com_stub_425, (uintptr_t)com_stub_426, (uintptr_t)com_stub_427, (uintptr_t)com_stub_428, (uintptr_t)com_stub_429, (uintptr_t)com_stub_430, (uintptr_t)com_stub_431,
-    (uintptr_t)com_stub_432, (uintptr_t)com_stub_433, (uintptr_t)com_stub_434, (uintptr_t)com_stub_435, (uintptr_t)com_stub_436, (uintptr_t)com_stub_437, (uintptr_t)com_stub_438, (uintptr_t)com_stub_439,
-    (uintptr_t)com_stub_440, (uintptr_t)com_stub_441, (uintptr_t)com_stub_442, (uintptr_t)com_stub_443, (uintptr_t)com_stub_444, (uintptr_t)com_stub_445, (uintptr_t)com_stub_446, (uintptr_t)com_stub_447,
-    (uintptr_t)com_stub_448, (uintptr_t)com_stub_449, (uintptr_t)com_stub_450, (uintptr_t)com_stub_451, (uintptr_t)com_stub_452, (uintptr_t)com_stub_453, (uintptr_t)com_stub_454, (uintptr_t)com_stub_455,
-    (uintptr_t)com_stub_456, (uintptr_t)com_stub_457, (uintptr_t)com_stub_458, (uintptr_t)com_stub_459, (uintptr_t)com_stub_460, (uintptr_t)com_stub_461, (uintptr_t)com_stub_462, (uintptr_t)com_stub_463,
-    (uintptr_t)com_stub_464, (uintptr_t)com_stub_465, (uintptr_t)com_stub_466, (uintptr_t)com_stub_467, (uintptr_t)com_stub_468, (uintptr_t)com_stub_469, (uintptr_t)com_stub_470, (uintptr_t)com_stub_471,
-    (uintptr_t)com_stub_472, (uintptr_t)com_stub_473, (uintptr_t)com_stub_474, (uintptr_t)com_stub_475, (uintptr_t)com_stub_476, (uintptr_t)com_stub_477, (uintptr_t)com_stub_478, (uintptr_t)com_stub_479,
-    (uintptr_t)com_stub_480, (uintptr_t)com_stub_481, (uintptr_t)com_stub_482, (uintptr_t)com_stub_483, (uintptr_t)com_stub_484, (uintptr_t)com_stub_485, (uintptr_t)com_stub_486, (uintptr_t)com_stub_487,
-    (uintptr_t)com_stub_488, (uintptr_t)com_stub_489, (uintptr_t)com_stub_490, (uintptr_t)com_stub_491, (uintptr_t)com_stub_492, (uintptr_t)com_stub_493, (uintptr_t)com_stub_494, (uintptr_t)com_stub_495,
-    (uintptr_t)com_stub_496, (uintptr_t)com_stub_497, (uintptr_t)com_stub_498, (uintptr_t)com_stub_499, (uintptr_t)com_stub_500, (uintptr_t)com_stub_501, (uintptr_t)com_stub_502, (uintptr_t)com_stub_503,
-    (uintptr_t)com_stub_504, (uintptr_t)com_stub_505, (uintptr_t)com_stub_506, (uintptr_t)com_stub_507, (uintptr_t)com_stub_508, (uintptr_t)com_stub_509, (uintptr_t)com_stub_510, (uintptr_t)com_stub_511,
+                                                                                                                                                                                                                                                                                                                    static const
+    uintptr_t com_stubs[COM_SLOT_COUNT] = {
+        (uintptr_t)com_stub_0,   (uintptr_t)com_stub_1,   (uintptr_t)com_stub_2,
+        (uintptr_t)com_stub_3,   (uintptr_t)com_stub_4,   (uintptr_t)com_stub_5,
+        (uintptr_t)com_stub_6,   (uintptr_t)com_stub_7,   (uintptr_t)com_stub_8,
+        (uintptr_t)com_stub_9,   (uintptr_t)com_stub_10,  (uintptr_t)com_stub_11,
+        (uintptr_t)com_stub_12,  (uintptr_t)com_stub_13,  (uintptr_t)com_stub_14,
+        (uintptr_t)com_stub_15,  (uintptr_t)com_stub_16,  (uintptr_t)com_stub_17,
+        (uintptr_t)com_stub_18,  (uintptr_t)com_stub_19,  (uintptr_t)com_stub_20,
+        (uintptr_t)com_stub_21,  (uintptr_t)com_stub_22,  (uintptr_t)com_stub_23,
+        (uintptr_t)com_stub_24,  (uintptr_t)com_stub_25,  (uintptr_t)com_stub_26,
+        (uintptr_t)com_stub_27,  (uintptr_t)com_stub_28,  (uintptr_t)com_stub_29,
+        (uintptr_t)com_stub_30,  (uintptr_t)com_stub_31,  (uintptr_t)com_stub_32,
+        (uintptr_t)com_stub_33,  (uintptr_t)com_stub_34,  (uintptr_t)com_stub_35,
+        (uintptr_t)com_stub_36,  (uintptr_t)com_stub_37,  (uintptr_t)com_stub_38,
+        (uintptr_t)com_stub_39,  (uintptr_t)com_stub_40,  (uintptr_t)com_stub_41,
+        (uintptr_t)com_stub_42,  (uintptr_t)com_stub_43,  (uintptr_t)com_stub_44,
+        (uintptr_t)com_stub_45,  (uintptr_t)com_stub_46,  (uintptr_t)com_stub_47,
+        (uintptr_t)com_stub_48,  (uintptr_t)com_stub_49,  (uintptr_t)com_stub_50,
+        (uintptr_t)com_stub_51,  (uintptr_t)com_stub_52,  (uintptr_t)com_stub_53,
+        (uintptr_t)com_stub_54,  (uintptr_t)com_stub_55,  (uintptr_t)com_stub_56,
+        (uintptr_t)com_stub_57,  (uintptr_t)com_stub_58,  (uintptr_t)com_stub_59,
+        (uintptr_t)com_stub_60,  (uintptr_t)com_stub_61,  (uintptr_t)com_stub_62,
+        (uintptr_t)com_stub_63,  (uintptr_t)com_stub_64,  (uintptr_t)com_stub_65,
+        (uintptr_t)com_stub_66,  (uintptr_t)com_stub_67,  (uintptr_t)com_stub_68,
+        (uintptr_t)com_stub_69,  (uintptr_t)com_stub_70,  (uintptr_t)com_stub_71,
+        (uintptr_t)com_stub_72,  (uintptr_t)com_stub_73,  (uintptr_t)com_stub_74,
+        (uintptr_t)com_stub_75,  (uintptr_t)com_stub_76,  (uintptr_t)com_stub_77,
+        (uintptr_t)com_stub_78,  (uintptr_t)com_stub_79,  (uintptr_t)com_stub_80,
+        (uintptr_t)com_stub_81,  (uintptr_t)com_stub_82,  (uintptr_t)com_stub_83,
+        (uintptr_t)com_stub_84,  (uintptr_t)com_stub_85,  (uintptr_t)com_stub_86,
+        (uintptr_t)com_stub_87,  (uintptr_t)com_stub_88,  (uintptr_t)com_stub_89,
+        (uintptr_t)com_stub_90,  (uintptr_t)com_stub_91,  (uintptr_t)com_stub_92,
+        (uintptr_t)com_stub_93,  (uintptr_t)com_stub_94,  (uintptr_t)com_stub_95,
+        (uintptr_t)com_stub_96,  (uintptr_t)com_stub_97,  (uintptr_t)com_stub_98,
+        (uintptr_t)com_stub_99,  (uintptr_t)com_stub_100, (uintptr_t)com_stub_101,
+        (uintptr_t)com_stub_102, (uintptr_t)com_stub_103, (uintptr_t)com_stub_104,
+        (uintptr_t)com_stub_105, (uintptr_t)com_stub_106, (uintptr_t)com_stub_107,
+        (uintptr_t)com_stub_108, (uintptr_t)com_stub_109, (uintptr_t)com_stub_110,
+        (uintptr_t)com_stub_111, (uintptr_t)com_stub_112, (uintptr_t)com_stub_113,
+        (uintptr_t)com_stub_114, (uintptr_t)com_stub_115, (uintptr_t)com_stub_116,
+        (uintptr_t)com_stub_117, (uintptr_t)com_stub_118, (uintptr_t)com_stub_119,
+        (uintptr_t)com_stub_120, (uintptr_t)com_stub_121, (uintptr_t)com_stub_122,
+        (uintptr_t)com_stub_123, (uintptr_t)com_stub_124, (uintptr_t)com_stub_125,
+        (uintptr_t)com_stub_126, (uintptr_t)com_stub_127, (uintptr_t)com_stub_128,
+        (uintptr_t)com_stub_129, (uintptr_t)com_stub_130, (uintptr_t)com_stub_131,
+        (uintptr_t)com_stub_132, (uintptr_t)com_stub_133, (uintptr_t)com_stub_134,
+        (uintptr_t)com_stub_135, (uintptr_t)com_stub_136, (uintptr_t)com_stub_137,
+        (uintptr_t)com_stub_138, (uintptr_t)com_stub_139, (uintptr_t)com_stub_140,
+        (uintptr_t)com_stub_141, (uintptr_t)com_stub_142, (uintptr_t)com_stub_143,
+        (uintptr_t)com_stub_144, (uintptr_t)com_stub_145, (uintptr_t)com_stub_146,
+        (uintptr_t)com_stub_147, (uintptr_t)com_stub_148, (uintptr_t)com_stub_149,
+        (uintptr_t)com_stub_150, (uintptr_t)com_stub_151, (uintptr_t)com_stub_152,
+        (uintptr_t)com_stub_153, (uintptr_t)com_stub_154, (uintptr_t)com_stub_155,
+        (uintptr_t)com_stub_156, (uintptr_t)com_stub_157, (uintptr_t)com_stub_158,
+        (uintptr_t)com_stub_159, (uintptr_t)com_stub_160, (uintptr_t)com_stub_161,
+        (uintptr_t)com_stub_162, (uintptr_t)com_stub_163, (uintptr_t)com_stub_164,
+        (uintptr_t)com_stub_165, (uintptr_t)com_stub_166, (uintptr_t)com_stub_167,
+        (uintptr_t)com_stub_168, (uintptr_t)com_stub_169, (uintptr_t)com_stub_170,
+        (uintptr_t)com_stub_171, (uintptr_t)com_stub_172, (uintptr_t)com_stub_173,
+        (uintptr_t)com_stub_174, (uintptr_t)com_stub_175, (uintptr_t)com_stub_176,
+        (uintptr_t)com_stub_177, (uintptr_t)com_stub_178, (uintptr_t)com_stub_179,
+        (uintptr_t)com_stub_180, (uintptr_t)com_stub_181, (uintptr_t)com_stub_182,
+        (uintptr_t)com_stub_183, (uintptr_t)com_stub_184, (uintptr_t)com_stub_185,
+        (uintptr_t)com_stub_186, (uintptr_t)com_stub_187, (uintptr_t)com_stub_188,
+        (uintptr_t)com_stub_189, (uintptr_t)com_stub_190, (uintptr_t)com_stub_191,
+        (uintptr_t)com_stub_192, (uintptr_t)com_stub_193, (uintptr_t)com_stub_194,
+        (uintptr_t)com_stub_195, (uintptr_t)com_stub_196, (uintptr_t)com_stub_197,
+        (uintptr_t)com_stub_198, (uintptr_t)com_stub_199, (uintptr_t)com_stub_200,
+        (uintptr_t)com_stub_201, (uintptr_t)com_stub_202, (uintptr_t)com_stub_203,
+        (uintptr_t)com_stub_204, (uintptr_t)com_stub_205, (uintptr_t)com_stub_206,
+        (uintptr_t)com_stub_207, (uintptr_t)com_stub_208, (uintptr_t)com_stub_209,
+        (uintptr_t)com_stub_210, (uintptr_t)com_stub_211, (uintptr_t)com_stub_212,
+        (uintptr_t)com_stub_213, (uintptr_t)com_stub_214, (uintptr_t)com_stub_215,
+        (uintptr_t)com_stub_216, (uintptr_t)com_stub_217, (uintptr_t)com_stub_218,
+        (uintptr_t)com_stub_219, (uintptr_t)com_stub_220, (uintptr_t)com_stub_221,
+        (uintptr_t)com_stub_222, (uintptr_t)com_stub_223, (uintptr_t)com_stub_224,
+        (uintptr_t)com_stub_225, (uintptr_t)com_stub_226, (uintptr_t)com_stub_227,
+        (uintptr_t)com_stub_228, (uintptr_t)com_stub_229, (uintptr_t)com_stub_230,
+        (uintptr_t)com_stub_231, (uintptr_t)com_stub_232, (uintptr_t)com_stub_233,
+        (uintptr_t)com_stub_234, (uintptr_t)com_stub_235, (uintptr_t)com_stub_236,
+        (uintptr_t)com_stub_237, (uintptr_t)com_stub_238, (uintptr_t)com_stub_239,
+        (uintptr_t)com_stub_240, (uintptr_t)com_stub_241, (uintptr_t)com_stub_242,
+        (uintptr_t)com_stub_243, (uintptr_t)com_stub_244, (uintptr_t)com_stub_245,
+        (uintptr_t)com_stub_246, (uintptr_t)com_stub_247, (uintptr_t)com_stub_248,
+        (uintptr_t)com_stub_249, (uintptr_t)com_stub_250, (uintptr_t)com_stub_251,
+        (uintptr_t)com_stub_252, (uintptr_t)com_stub_253, (uintptr_t)com_stub_254,
+        (uintptr_t)com_stub_255, (uintptr_t)com_stub_256, (uintptr_t)com_stub_257,
+        (uintptr_t)com_stub_258, (uintptr_t)com_stub_259, (uintptr_t)com_stub_260,
+        (uintptr_t)com_stub_261, (uintptr_t)com_stub_262, (uintptr_t)com_stub_263,
+        (uintptr_t)com_stub_264, (uintptr_t)com_stub_265, (uintptr_t)com_stub_266,
+        (uintptr_t)com_stub_267, (uintptr_t)com_stub_268, (uintptr_t)com_stub_269,
+        (uintptr_t)com_stub_270, (uintptr_t)com_stub_271, (uintptr_t)com_stub_272,
+        (uintptr_t)com_stub_273, (uintptr_t)com_stub_274, (uintptr_t)com_stub_275,
+        (uintptr_t)com_stub_276, (uintptr_t)com_stub_277, (uintptr_t)com_stub_278,
+        (uintptr_t)com_stub_279, (uintptr_t)com_stub_280, (uintptr_t)com_stub_281,
+        (uintptr_t)com_stub_282, (uintptr_t)com_stub_283, (uintptr_t)com_stub_284,
+        (uintptr_t)com_stub_285, (uintptr_t)com_stub_286, (uintptr_t)com_stub_287,
+        (uintptr_t)com_stub_288, (uintptr_t)com_stub_289, (uintptr_t)com_stub_290,
+        (uintptr_t)com_stub_291, (uintptr_t)com_stub_292, (uintptr_t)com_stub_293,
+        (uintptr_t)com_stub_294, (uintptr_t)com_stub_295, (uintptr_t)com_stub_296,
+        (uintptr_t)com_stub_297, (uintptr_t)com_stub_298, (uintptr_t)com_stub_299,
+        (uintptr_t)com_stub_300, (uintptr_t)com_stub_301, (uintptr_t)com_stub_302,
+        (uintptr_t)com_stub_303, (uintptr_t)com_stub_304, (uintptr_t)com_stub_305,
+        (uintptr_t)com_stub_306, (uintptr_t)com_stub_307, (uintptr_t)com_stub_308,
+        (uintptr_t)com_stub_309, (uintptr_t)com_stub_310, (uintptr_t)com_stub_311,
+        (uintptr_t)com_stub_312, (uintptr_t)com_stub_313, (uintptr_t)com_stub_314,
+        (uintptr_t)com_stub_315, (uintptr_t)com_stub_316, (uintptr_t)com_stub_317,
+        (uintptr_t)com_stub_318, (uintptr_t)com_stub_319, (uintptr_t)com_stub_320,
+        (uintptr_t)com_stub_321, (uintptr_t)com_stub_322, (uintptr_t)com_stub_323,
+        (uintptr_t)com_stub_324, (uintptr_t)com_stub_325, (uintptr_t)com_stub_326,
+        (uintptr_t)com_stub_327, (uintptr_t)com_stub_328, (uintptr_t)com_stub_329,
+        (uintptr_t)com_stub_330, (uintptr_t)com_stub_331, (uintptr_t)com_stub_332,
+        (uintptr_t)com_stub_333, (uintptr_t)com_stub_334, (uintptr_t)com_stub_335,
+        (uintptr_t)com_stub_336, (uintptr_t)com_stub_337, (uintptr_t)com_stub_338,
+        (uintptr_t)com_stub_339, (uintptr_t)com_stub_340, (uintptr_t)com_stub_341,
+        (uintptr_t)com_stub_342, (uintptr_t)com_stub_343, (uintptr_t)com_stub_344,
+        (uintptr_t)com_stub_345, (uintptr_t)com_stub_346, (uintptr_t)com_stub_347,
+        (uintptr_t)com_stub_348, (uintptr_t)com_stub_349, (uintptr_t)com_stub_350,
+        (uintptr_t)com_stub_351, (uintptr_t)com_stub_352, (uintptr_t)com_stub_353,
+        (uintptr_t)com_stub_354, (uintptr_t)com_stub_355, (uintptr_t)com_stub_356,
+        (uintptr_t)com_stub_357, (uintptr_t)com_stub_358, (uintptr_t)com_stub_359,
+        (uintptr_t)com_stub_360, (uintptr_t)com_stub_361, (uintptr_t)com_stub_362,
+        (uintptr_t)com_stub_363, (uintptr_t)com_stub_364, (uintptr_t)com_stub_365,
+        (uintptr_t)com_stub_366, (uintptr_t)com_stub_367, (uintptr_t)com_stub_368,
+        (uintptr_t)com_stub_369, (uintptr_t)com_stub_370, (uintptr_t)com_stub_371,
+        (uintptr_t)com_stub_372, (uintptr_t)com_stub_373, (uintptr_t)com_stub_374,
+        (uintptr_t)com_stub_375, (uintptr_t)com_stub_376, (uintptr_t)com_stub_377,
+        (uintptr_t)com_stub_378, (uintptr_t)com_stub_379, (uintptr_t)com_stub_380,
+        (uintptr_t)com_stub_381, (uintptr_t)com_stub_382, (uintptr_t)com_stub_383,
+        (uintptr_t)com_stub_384, (uintptr_t)com_stub_385, (uintptr_t)com_stub_386,
+        (uintptr_t)com_stub_387, (uintptr_t)com_stub_388, (uintptr_t)com_stub_389,
+        (uintptr_t)com_stub_390, (uintptr_t)com_stub_391, (uintptr_t)com_stub_392,
+        (uintptr_t)com_stub_393, (uintptr_t)com_stub_394, (uintptr_t)com_stub_395,
+        (uintptr_t)com_stub_396, (uintptr_t)com_stub_397, (uintptr_t)com_stub_398,
+        (uintptr_t)com_stub_399, (uintptr_t)com_stub_400, (uintptr_t)com_stub_401,
+        (uintptr_t)com_stub_402, (uintptr_t)com_stub_403, (uintptr_t)com_stub_404,
+        (uintptr_t)com_stub_405, (uintptr_t)com_stub_406, (uintptr_t)com_stub_407,
+        (uintptr_t)com_stub_408, (uintptr_t)com_stub_409, (uintptr_t)com_stub_410,
+        (uintptr_t)com_stub_411, (uintptr_t)com_stub_412, (uintptr_t)com_stub_413,
+        (uintptr_t)com_stub_414, (uintptr_t)com_stub_415, (uintptr_t)com_stub_416,
+        (uintptr_t)com_stub_417, (uintptr_t)com_stub_418, (uintptr_t)com_stub_419,
+        (uintptr_t)com_stub_420, (uintptr_t)com_stub_421, (uintptr_t)com_stub_422,
+        (uintptr_t)com_stub_423, (uintptr_t)com_stub_424, (uintptr_t)com_stub_425,
+        (uintptr_t)com_stub_426, (uintptr_t)com_stub_427, (uintptr_t)com_stub_428,
+        (uintptr_t)com_stub_429, (uintptr_t)com_stub_430, (uintptr_t)com_stub_431,
+        (uintptr_t)com_stub_432, (uintptr_t)com_stub_433, (uintptr_t)com_stub_434,
+        (uintptr_t)com_stub_435, (uintptr_t)com_stub_436, (uintptr_t)com_stub_437,
+        (uintptr_t)com_stub_438, (uintptr_t)com_stub_439, (uintptr_t)com_stub_440,
+        (uintptr_t)com_stub_441, (uintptr_t)com_stub_442, (uintptr_t)com_stub_443,
+        (uintptr_t)com_stub_444, (uintptr_t)com_stub_445, (uintptr_t)com_stub_446,
+        (uintptr_t)com_stub_447, (uintptr_t)com_stub_448, (uintptr_t)com_stub_449,
+        (uintptr_t)com_stub_450, (uintptr_t)com_stub_451, (uintptr_t)com_stub_452,
+        (uintptr_t)com_stub_453, (uintptr_t)com_stub_454, (uintptr_t)com_stub_455,
+        (uintptr_t)com_stub_456, (uintptr_t)com_stub_457, (uintptr_t)com_stub_458,
+        (uintptr_t)com_stub_459, (uintptr_t)com_stub_460, (uintptr_t)com_stub_461,
+        (uintptr_t)com_stub_462, (uintptr_t)com_stub_463, (uintptr_t)com_stub_464,
+        (uintptr_t)com_stub_465, (uintptr_t)com_stub_466, (uintptr_t)com_stub_467,
+        (uintptr_t)com_stub_468, (uintptr_t)com_stub_469, (uintptr_t)com_stub_470,
+        (uintptr_t)com_stub_471, (uintptr_t)com_stub_472, (uintptr_t)com_stub_473,
+        (uintptr_t)com_stub_474, (uintptr_t)com_stub_475, (uintptr_t)com_stub_476,
+        (uintptr_t)com_stub_477, (uintptr_t)com_stub_478, (uintptr_t)com_stub_479,
+        (uintptr_t)com_stub_480, (uintptr_t)com_stub_481, (uintptr_t)com_stub_482,
+        (uintptr_t)com_stub_483, (uintptr_t)com_stub_484, (uintptr_t)com_stub_485,
+        (uintptr_t)com_stub_486, (uintptr_t)com_stub_487, (uintptr_t)com_stub_488,
+        (uintptr_t)com_stub_489, (uintptr_t)com_stub_490, (uintptr_t)com_stub_491,
+        (uintptr_t)com_stub_492, (uintptr_t)com_stub_493, (uintptr_t)com_stub_494,
+        (uintptr_t)com_stub_495, (uintptr_t)com_stub_496, (uintptr_t)com_stub_497,
+        (uintptr_t)com_stub_498, (uintptr_t)com_stub_499, (uintptr_t)com_stub_500,
+        (uintptr_t)com_stub_501, (uintptr_t)com_stub_502, (uintptr_t)com_stub_503,
+        (uintptr_t)com_stub_504, (uintptr_t)com_stub_505, (uintptr_t)com_stub_506,
+        (uintptr_t)com_stub_507, (uintptr_t)com_stub_508, (uintptr_t)com_stub_509,
+        (uintptr_t)com_stub_510, (uintptr_t)com_stub_511,
 };
-
 
 static uint32_t PE_MS_ABI com_add_ref(struct com_object *object)
 {
@@ -286,8 +715,7 @@ static uint32_t PE_MS_ABI com_add_ref(struct com_object *object)
 
 static uint32_t PE_MS_ABI com_release(struct com_object *object)
 {
-    unsigned refs = atomic_fetch_sub_explicit(&object->refs, 1,
-                                              memory_order_acq_rel) - 1;
+    unsigned refs = atomic_fetch_sub_explicit(&object->refs, 1, memory_order_acq_rel) - 1;
     if (refs == 0) {
         struct com_object *parent = object->parent;
         log_dbg("D3D12 %s destroyed: object=%p", object->name, (void *)object);
@@ -305,16 +733,13 @@ static uint32_t PE_MS_ABI com_release(struct com_object *object)
     return refs;
 }
 
-static int32_t PE_MS_ABI com_query(struct com_object *object,
-                                   const void *iid, void **out)
+static int32_t PE_MS_ABI com_query(struct com_object *object, const void *iid, void **out)
 {
     if (out == NULL)
         PATCH_RETURN_ERROR(E_POINTER);
     *out = NULL;
-    if (!iid_equal(iid, object->iid) &&
-        !iid_equal(iid, unknown_iid) &&
-        !iid_equal(iid, object_iid) &&
-        !(object->parent != NULL && iid_equal(iid, child_iid)) &&
+    if (!iid_equal(iid, object->iid) && !iid_equal(iid, unknown_iid) &&
+        !iid_equal(iid, object_iid) && !(object->parent != NULL && iid_equal(iid, child_iid)) &&
         !(object->pageable && iid_equal(iid, pageable_iid)) &&
         !(object->parent == NULL && iid_equal(iid, device_base_iid))) {
         if (iid != NULL)
@@ -326,21 +751,19 @@ static int32_t PE_MS_ABI com_query(struct com_object *object,
     return S_OK;
 }
 
-static int32_t PE_MS_ABI com_get_device(struct com_object *object,
-                                        const void *iid, void **out)
+static int32_t PE_MS_ABI com_get_device(struct com_object *object, const void *iid, void **out)
 {
     return com_query(object->parent, iid, out);
 }
 
-static void com_set_method(struct com_object *object, size_t slot,
-                           iat_patch_target method)
+static void com_set_method(struct com_object *object, size_t slot, iat_patch_target method)
 {
     if (slot >= COM_SLOT_COUNT || method == NULL)
         PATCH_ABORT();
     object->methods[slot] = (uintptr_t)method;
 }
 
-#define COM_METHOD(object, slot, function) \
+#define COM_METHOD(object, slot, function)                                                         \
     com_set_method((object), (slot), (iat_patch_target)(function))
 
 /*
@@ -351,7 +774,10 @@ static void com_set_method(struct com_object *object, size_t slot,
 static void *com_map_sentinels(struct com_object *object)
 {
     char name[80];
-    int n = snprintf(name, sizeof(name), "com:%s:%lx:%lx", object->name,
+    int n = snprintf(name,
+                     sizeof(name),
+                     "com:%s:%lx:%lx",
+                     object->name,
                      (unsigned long)(uintptr_t)object,
                      (unsigned long)(uintptr_t)object->methods);
     if (n > 0 && (size_t)n < sizeof(name)) {
@@ -359,22 +785,22 @@ static void *com_map_sentinels(struct com_object *object)
         if (fd >= 0) {
             void *mapping = MAP_FAILED;
             if (ftruncate(fd, (off_t)object->mapping_size) == 0)
-                mapping = mmap(NULL, object->mapping_size, PROT_NONE,
-                               MAP_PRIVATE, fd, 0);
+                mapping = mmap(NULL, object->mapping_size, PROT_NONE, MAP_PRIVATE, fd, 0);
             close(fd);
             if (mapping != MAP_FAILED)
                 return mapping;
         }
     }
     log_err("D3D12 %s: named sentinel mapping unavailable", object->name);
-    return mmap(NULL, object->mapping_size, PROT_NONE,
-                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return mmap(NULL, object->mapping_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 }
 
-static struct com_object *com_create_internal(size_t size, const char *name,
-                                     const uint8_t iid[16],
-                                     struct com_object *parent, bool pageable,
-                                     bool isolate)
+static struct com_object *com_create_internal(size_t size,
+                                              const char *name,
+                                              const uint8_t iid[16],
+                                              struct com_object *parent,
+                                              bool pageable,
+                                              bool isolate)
 {
     struct com_object *object;
     if (isolate) {
@@ -382,8 +808,7 @@ static struct com_object *com_create_internal(size_t size, const char *name,
         if (page_size <= 0 || size > SIZE_MAX - (size_t)page_size + 1)
             return NULL;
         size_t length = ((size + (size_t)page_size - 1) / (size_t)page_size) * (size_t)page_size;
-        object = mmap(NULL, length, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        object = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (object == MAP_FAILED)
             return NULL;
         object->debug_object_mapping_size = length;
@@ -417,8 +842,8 @@ static struct com_object *com_create_internal(size_t size, const char *name,
     bool permissive = com_permissive();
     for (size_t i = 0; i < COM_SLOT_COUNT; ++i) {
         atomic_init(&object->fallback_hits[i], 0);
-        object->methods[i] = permissive ? com_stubs[i] :
-            (uintptr_t)object->sentinels + i * SENTINEL_STRIDE;
+        object->methods[i] =
+            permissive ? com_stubs[i] : (uintptr_t)object->sentinels + i * SENTINEL_STRIDE;
     }
 
     COM_METHOD(object, 0, com_query);
@@ -440,9 +865,8 @@ fail_object:
     return NULL;
 }
 
-static struct com_object *com_create(size_t size, const char *name,
-                                     const uint8_t iid[16],
-                                     struct com_object *parent, bool pageable)
+static struct com_object *com_create(
+    size_t size, const char *name, const uint8_t iid[16], struct com_object *parent, bool pageable)
 {
     return com_create_internal(size, name, iid, parent, pageable, false);
 }
@@ -450,8 +874,12 @@ static struct com_object *com_create(size_t size, const char *name,
 static void com_log_created(const struct com_object *object)
 {
     log_info("D3D12 %s created: object=%p vtable=%p sentinels=%p stride=%d slots=%d",
-             object->name, (const void *)object, (void *)object->methods,
-             object->sentinels, SENTINEL_STRIDE, COM_SLOT_COUNT);
+             object->name,
+             (const void *)object,
+             (void *)object->methods,
+             object->sentinels,
+             SENTINEL_STRIDE,
+             COM_SLOT_COUNT);
 }
 
 struct d3d12_heap_properties {
@@ -462,42 +890,38 @@ struct d3d12_heap_properties {
     uint32_t visible_node_mask;
 };
 
-_Static_assert(sizeof(struct d3d12_heap_properties) == 20,
-               "Invalid D3D12_HEAP_PROPERTIES layout");
+_Static_assert(sizeof(struct d3d12_heap_properties) == 20, "Invalid D3D12_HEAP_PROPERTIES layout");
 
 static struct d3d12_heap_properties *PE_MS_ABI
-device_get_custom_heap_properties(
-    struct d3d12_heap_properties *out,
-    struct xbox_device *device,
-    uint32_t node_mask,
-    uint32_t heap_type)
+device_get_custom_heap_properties(struct d3d12_heap_properties *out,
+                                  struct xbox_device *device,
+                                  uint32_t node_mask,
+                                  uint32_t heap_type)
 {
-    log_info(
-        "D3D12Device::GetCustomHeapProperties: "
-        "caller=%p device=%p node_mask=0x%x heap_type=%u",
-        __builtin_return_address(0),
-        (void *)device,
-        node_mask,
-        heap_type
-    );
+    log_info("D3D12Device::GetCustomHeapProperties: "
+             "caller=%p device=%p node_mask=0x%x heap_type=%u",
+             __builtin_return_address(0),
+             (void *)device,
+             node_mask,
+             heap_type);
 
     *out = (struct d3d12_heap_properties){
-        .type = 4,                    /* CUSTOM */
-        .memory_pool_preference = 1,  /* L0 */
+        .type = 4,                   /* CUSTOM */
+        .memory_pool_preference = 1, /* L0 */
         .creation_node_mask = node_mask ? node_mask : 1,
         .visible_node_mask = node_mask ? node_mask : 1,
     };
 
     switch (heap_type) {
-    case 1: /* DEFAULT */
+    case 1:                         /* DEFAULT */
         out->cpu_page_property = 1; /* NOT_AVAILABLE */
         break;
 
-    case 2: /* UPLOAD */
+    case 2:                         /* UPLOAD */
         out->cpu_page_property = 2; /* WRITE_COMBINE */
         break;
 
-    case 3: /* READBACK */
+    case 3:                         /* READBACK */
         out->cpu_page_property = 3; /* WRITE_BACK */
         break;
 
@@ -525,7 +949,7 @@ struct d3d12_command_queue_desc_x {
 _Static_assert(sizeof(struct d3d12_command_queue_desc) == 16, "Queue descriptor layout");
 _Static_assert(sizeof(struct d3d12_command_queue_desc_x) == 32, "Xbox queue descriptor layout");
 
-/* Host-side preview data; never exposed as a guest resource. */
+/* Pending queue jobs retain native image backing until presentation. */
 struct xbox_fence;
 struct queue_submission_list;
 enum queue_job_kind { QUEUE_JOB_EXECUTE, QUEUE_JOB_SIGNAL, QUEUE_JOB_PRESENT };
@@ -538,32 +962,2021 @@ struct queue_job {
     uint64_t token, present_address, fence_value;
     struct xbox_fence *fence;
     bool has_plane;
-    struct ng_image *present_image;
+    struct vulkan_image_backing *present_image;
 };
 
 struct xbox_command_queue {
     struct com_object base;
     struct d3d12_command_queue_desc_x desc;
     bool is_extended;
-    struct ng_queue *native;
+    VkQueue vulkan_queue;
+    unsigned in_flight_count;
+    struct in_flight *in_flight_head;
+    struct in_flight *in_flight_tail;
     pthread_mutex_t work_lock;
     pthread_cond_t work_ready;
     pthread_t worker;
-    struct queue_job *work_head,*work_tail;
-    size_t work_count,work_bytes;
+    struct queue_job *work_head, *work_tail;
+    size_t work_count, work_bytes;
     bool work_stop;
 };
 
+/* Vulkan resource allocation, command recording and presentation. */
+#define UPLOAD_CHUNK (2u * 1024u * 1024u)
+#define MAX_IMAGE_BYTES (128u * 1024u * 1024u)
+#define CACHE_SLOTS 96u
+#define CACHE_BYTES (192u * 1024u * 1024u)
+#define SETS 256u
+static bool vulkan_check_result(VkResult r, const char *op)
+{
+    if (r != VK_SUCCESS) {
+        fprintf(stderr, "[native] %s: VkResult=%d\n", op, (int)r);
+        return false;
+    }
+    return true;
+}
+#define VK(x) vulkan_check_result((x), #x)
+extern bool guest_window_vulkan_extensions(const char *const **, uint32_t *) __attribute__((weak));
+extern bool guest_window_vulkan_surface(VkInstance, VkSurfaceKHR *, uint32_t *, uint32_t *)
+    __attribute__((weak));
+static bool (*window_extensions)(const char *const **, uint32_t *);
+static bool (*window_surface)(VkInstance, VkSurfaceKHR *, uint32_t *, uint32_t *);
+/* One physical Vulkan device per loader process. Guest device wrappers share
+ * this context; queue and command-list lifetime is tracked separately. */
+struct vulkan_device_context {
+    VkInstance instance;
+    VkPhysicalDevice physical_device;
+    VkDevice device;
+    VkQueue graphics_queue;
+    uint32_t graphics_family;
+    VkPhysicalDeviceMemoryProperties memory_properties;
+    VkPhysicalDeviceProperties physical_properties;
+    VkDescriptorSetLayout replacement_set_layout;
+    VkPipelineLayout replacement_pipeline_layout;
+    VkShaderModule replacement_vertex_module;
+    VkShaderModule replacement_fragment_module;
+    VkPipelineCache pipeline_cache;
+    VkSampler linear_sampler;
+    VkSampler nearest_sampler;
+};
+static struct vulkan_device_context vulkan;
+static bool init_failed;
+static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER,
+                       cache_lock = PTHREAD_MUTEX_INITIALIZER, pso_lock = PTHREAD_MUTEX_INITIALIZER,
+                       present_lock = PTHREAD_MUTEX_INITIALIZER,
+                       queue_lock = PTHREAD_MUTEX_INITIALIZER,
+                       pool_lock = PTHREAD_MUTEX_INITIALIZER, view_lock = PTHREAD_MUTEX_INITIALIZER;
+struct pso_entry {
+    VkFormat rt, ds;
+    unsigned blend, top, samples;
+    VkPipeline pso;
+    struct pso_entry *next;
+};
+static struct pso_entry *psos;
+struct view_entry {
+    unsigned mapping;
+    VkImageView view;
+    struct view_entry *next;
+};
+struct vulkan_image_backing {
+    atomic_uint refs;
+    struct vulkan_image_desc desc;
+    VkImage image;
+    VkDeviceMemory memory;
+    VkImageView attachment;
+    VkFormat format;
+    VkImageAspectFlags aspect;
+    bool swap, linear_filter;
+    VkCommandPool init_pool;
+    VkFence init_fence;
+    struct view_entry *views;
+};
+struct upload_page {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    unsigned char *cpu;
+    size_t used, size;
+    struct upload_page *next;
+};
+struct pending_read {
+    void *ctx;
+    guest_memory_read_fn read;
+    uint64_t va;
+    void *dest;
+    size_t bytes, rows, source_pitch, dest_pitch;
+    struct pending_read *next;
+};
+struct uploaded_range {
+    void *ctx;
+    guest_memory_read_fn read;
+    uint64_t va;
+    size_t bytes;
+    struct vulkan_upload_slice buffer;
+    struct uploaded_range *next;
+};
+struct descriptor_page {
+    VkDescriptorPool pool;
+    unsigned used;
+    struct descriptor_page *next;
+};
+struct image_ref {
+    struct vulkan_image_backing *image;
+    struct image_ref *next;
+};
+struct tex_entry {
+    struct vulkan_image_backing *image;
+    unsigned char *raw;
+    size_t bytes, pitch;
+    uint64_t stamp;
+    struct vulkan_command_segment *creator;
+};
+static struct tex_entry textures[CACHE_SLOTS];
+static size_t texture_bytes;
+static uint64_t cache_clock;
+struct vulkan_command_segment {
+    atomic_uint refs;
+    unsigned type;
+    bool closed, work, submitted, complete;
+    VkCommandPool pool;
+    VkCommandBuffer command_buffer;
+    struct vulkan_image_backing *active_target, *active_depth;
+    struct upload_page *uploads;
+    struct pending_read *reads;
+    struct uploaded_range *ranges;
+    struct descriptor_page *descriptors;
+    struct image_ref *images;
+};
+struct in_flight {
+    struct vulkan_command_segment *record;
+    VkFence fence;
+    struct in_flight *next;
+};
+static struct upload_page *upload_pool;
+static struct descriptor_page *descriptor_pool;
+static size_t pooled_bytes;
+static unsigned pooled_descriptors;
+static struct vulkan_image_backing *dummy_texture;
+static void command_segment_end_rendering(struct vulkan_command_segment *segment)
+{
+    if (segment->active_target) {
+        vkCmdEndRendering(segment->command_buffer);
+        segment->active_target = NULL;
+        segment->active_depth = NULL;
+    }
+}
+static bool queue_type_supported(unsigned t)
+{
+    return t == 0 || t == 2 || t == 3;
+}
+static void queue_destroy_presentation(struct xbox_command_queue *q);
+static bool vulkan_begin_command_buffer(VkCommandPool *pool, VkCommandBuffer *cmd)
+{
+    VkCommandPoolCreateInfo p = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                 .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+                                 .queueFamilyIndex = vulkan.graphics_family};
+    if (!VK(vkCreateCommandPool(vulkan.device, &p, NULL, pool)))
+        return false;
+    VkCommandBufferAllocateInfo a = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                     .commandPool = *pool,
+                                     .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                     .commandBufferCount = 1};
+    if (!VK(vkAllocateCommandBuffers(vulkan.device, &a, cmd)))
+        return false;
+    VkCommandBufferBeginInfo b = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                  .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    return VK(vkBeginCommandBuffer(*cmd, &b));
+}
+static bool vulkan_submit_command_buffer(VkQueue target_queue,
+                                         VkCommandBuffer cmd,
+                                         VkFence fence,
+                                         VkSemaphore signal)
+{
+    VkSubmitInfo s = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                      .commandBufferCount = 1,
+                      .pCommandBuffers = &cmd,
+                      .signalSemaphoreCount = signal ? 1 : 0,
+                      .pSignalSemaphores = signal ? &signal : NULL};
+    pthread_mutex_lock(&queue_lock);
+    bool ok = VK(vkQueueSubmit(target_queue, 1, &s, fence));
+    pthread_mutex_unlock(&queue_lock);
+    return ok;
+}
+static bool
+vulkan_allocate_memory(VkMemoryRequirements req, VkMemoryPropertyFlags flags, VkDeviceMemory *out)
+{
+    for (unsigned i = 0; i < vulkan.memory_properties.memoryTypeCount; i++)
+        if ((req.memoryTypeBits & (1u << i)) &&
+            (vulkan.memory_properties.memoryTypes[i].propertyFlags & flags) == flags) {
+            VkMemoryAllocateInfo a = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                      .allocationSize = req.size,
+                                      .memoryTypeIndex = i};
+            return VK(vkAllocateMemory(vulkan.device, &a, NULL, out));
+        }
+    return false;
+}
+static void upload_destroy(struct upload_page *p)
+{
+    if (p->cpu)
+        vkUnmapMemory(vulkan.device, p->memory);
+    if (p->buffer)
+        vkDestroyBuffer(vulkan.device, p->buffer, NULL);
+    if (p->memory)
+        vkFreeMemory(vulkan.device, p->memory, NULL);
+    free(p);
+}
+static struct upload_page *upload_new(size_t n)
+{
+    struct upload_page *p = calloc(1, sizeof(*p));
+    if (!p)
+        return NULL;
+    p->size = n;
+    VkBufferCreateInfo b = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = n,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VkMemoryRequirements req;
+    if (!VK(vkCreateBuffer(vulkan.device, &b, NULL, &p->buffer)))
+        goto fail;
+    vkGetBufferMemoryRequirements(vulkan.device, p->buffer, &req);
+    if (!vulkan_allocate_memory(req,
+                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                &p->memory) ||
+        !VK(vkBindBufferMemory(vulkan.device, p->buffer, p->memory, 0)) ||
+        !VK(vkMapMemory(vulkan.device, p->memory, 0, n, 0, (void **)&p->cpu)))
+        goto fail;
+    return p;
+fail:
+    upload_destroy(p);
+    return NULL;
+}
+static void upload_put(struct upload_page *p)
+{
+    pthread_mutex_lock(&pool_lock);
+    if (p->size <= UPLOAD_CHUNK && pooled_bytes + p->size <= 64u * 1024u * 1024u) {
+        p->used = 0;
+        p->next = upload_pool;
+        upload_pool = p;
+        pooled_bytes += p->size;
+        p = NULL;
+    }
+    pthread_mutex_unlock(&pool_lock);
+    if (p)
+        upload_destroy(p);
+}
+static struct upload_page *upload_get(size_t n)
+{
+    pthread_mutex_lock(&pool_lock);
+    struct upload_page *p = NULL;
+    if (n <= UPLOAD_CHUNK && upload_pool) {
+        p = upload_pool;
+        upload_pool = p->next;
+        pooled_bytes -= p->size;
+        p->next = NULL;
+    }
+    pthread_mutex_unlock(&pool_lock);
+    return p ? p : upload_new(n > UPLOAD_CHUNK ? n : UPLOAD_CHUNK);
+}
+static void descriptor_put(struct descriptor_page *p)
+{
+    pthread_mutex_lock(&pool_lock);
+    if (pooled_descriptors < 64 && vkResetDescriptorPool(vulkan.device, p->pool, 0) == VK_SUCCESS) {
+        p->used = 0;
+        p->next = descriptor_pool;
+        descriptor_pool = p;
+        pooled_descriptors++;
+        p = NULL;
+    }
+    pthread_mutex_unlock(&pool_lock);
+    if (p) {
+        vkDestroyDescriptorPool(vulkan.device, p->pool, NULL);
+        free(p);
+    }
+}
+static struct descriptor_page *descriptor_get(void)
+{
+    pthread_mutex_lock(&pool_lock);
+    struct descriptor_page *p = descriptor_pool;
+    if (p) {
+        descriptor_pool = p->next;
+        p->next = NULL;
+        pooled_descriptors--;
+    }
+    pthread_mutex_unlock(&pool_lock);
+    if (p)
+        return p;
+    p = calloc(1, sizeof(*p));
+    if (!p)
+        return NULL;
+    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * SETS},
+                                    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * SETS}};
+    VkDescriptorPoolCreateInfo c = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                    .maxSets = SETS,
+                                    .poolSizeCount = 2,
+                                    .pPoolSizes = sizes};
+    if (!VK(vkCreateDescriptorPool(vulkan.device, &c, NULL, &p->pool))) {
+        free(p);
+        return NULL;
+    }
+    return p;
+}
+static VkFormat vulkan_format_from_dxgi(unsigned f)
+{
+    switch (f) {
+    case 2:
+        return VK_FORMAT_R32G32B32A32_SFLOAT;
+    case 10:
+        return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case 11:
+        return VK_FORMAT_R16G16B16A16_UNORM;
+    case 16:
+        return VK_FORMAT_R32G32_SFLOAT;
+    case 24:
+        return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case 26:
+        return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    case 28:
+        return VK_FORMAT_R8G8B8A8_UNORM;
+    case 29:
+        return VK_FORMAT_R8G8B8A8_SRGB;
+    case 34:
+        return VK_FORMAT_R16G16_SFLOAT;
+    case 35:
+        return VK_FORMAT_R16G16_UNORM;
+    case 40:
+        return VK_FORMAT_D32_SFLOAT;
+    case 41:
+        return VK_FORMAT_R32_SFLOAT;
+    case 42:
+        return VK_FORMAT_R32_UINT;
+    case 45:
+        return VK_FORMAT_D24_UNORM_S8_UINT;
+    case 49:
+        return VK_FORMAT_R8G8_UNORM;
+    case 54:
+        return VK_FORMAT_R16_SFLOAT;
+    case 55:
+        return VK_FORMAT_D16_UNORM;
+    case 56:
+        return VK_FORMAT_R16_UNORM;
+    case 57:
+        return VK_FORMAT_R16_UINT;
+    case 58:
+        return VK_FORMAT_R16_SNORM;
+    case 61:
+    case 65:
+        return VK_FORMAT_R8_UNORM;
+    case 71:
+        return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+    case 72:
+        return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+    case 74:
+        return VK_FORMAT_BC2_UNORM_BLOCK;
+    case 75:
+        return VK_FORMAT_BC2_SRGB_BLOCK;
+    case 77:
+        return VK_FORMAT_BC3_UNORM_BLOCK;
+    case 78:
+        return VK_FORMAT_BC3_SRGB_BLOCK;
+    case 80:
+        return VK_FORMAT_BC4_UNORM_BLOCK;
+    case 81:
+        return VK_FORMAT_BC4_SNORM_BLOCK;
+    case 83:
+        return VK_FORMAT_BC5_UNORM_BLOCK;
+    case 84:
+        return VK_FORMAT_BC5_SNORM_BLOCK;
+    case 87:
+        return VK_FORMAT_B8G8R8A8_UNORM;
+    case 91:
+        return VK_FORMAT_B8G8R8A8_SRGB;
+    case 95:
+        return VK_FORMAT_BC6H_UFLOAT_BLOCK;
+    case 96:
+        return VK_FORMAT_BC6H_SFLOAT_BLOCK;
+    case 98:
+        return VK_FORMAT_BC7_UNORM_BLOCK;
+    case 99:
+        return VK_FORMAT_BC7_SRGB_BLOCK;
+    default:
+        return VK_FORMAT_UNDEFINED;
+    }
+}
+static bool vulkan_format_is_srgb(VkFormat f)
+{
+    switch (f) {
+    case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+    case VK_FORMAT_BC2_SRGB_BLOCK:
+    case VK_FORMAT_BC3_SRGB_BLOCK:
+    case VK_FORMAT_BC7_SRGB_BLOCK:
+        return true;
+    default:
+        return false;
+    }
+}
+static unsigned dxgi_format_block_bytes(unsigned f, bool *bc)
+{
+    *bc = false;
+    switch (f) {
+    case 71:
+    case 72:
+    case 80:
+    case 81:
+        *bc = true;
+        return 8;
+    case 74:
+    case 75:
+    case 77:
+    case 78:
+    case 83:
+    case 84:
+    case 95:
+    case 96:
+    case 98:
+    case 99:
+        *bc = true;
+        return 16;
+    case 61:
+    case 65:
+        return 1;
+    case 49:
+    case 54:
+    case 56:
+    case 57:
+    case 58:
+        return 2;
+    case 2:
+        return 16;
+    case 10:
+    case 11:
+    case 16:
+        return 8;
+    default:
+        return 4;
+    }
+}
+static VkImageSubresourceRange image_backing_subresource_range(const struct vulkan_image_backing *i)
+{
+    return (VkImageSubresourceRange){
+        i->aspect, 0, i->desc.levels ? i->desc.levels : 1, 0, i->desc.layers ? i->desc.layers : 1};
+}
+static void vulkan_image_barrier(VkCommandBuffer c,
+                                 struct vulkan_image_backing *i,
+                                 VkImageLayout old,
+                                 VkImageLayout new)
+{
+    VkImageMemoryBarrier b = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = old == VK_IMAGE_LAYOUT_UNDEFINED || old == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+                             ? 0
+                             : VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+        .dstAccessMask = new == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+                             ? 0
+                             : VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+        .oldLayout = old,
+        .newLayout = new,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = i->image,
+        .subresourceRange = image_backing_subresource_range(i)};
+    vkCmdPipelineBarrier(c,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         0,
+                         0,
+                         NULL,
+                         0,
+                         NULL,
+                         1,
+                         &b);
+}
+static void vulkan_memory_barrier(VkCommandBuffer c)
+{
+    VkMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                         .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    vkCmdPipelineBarrier(c,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         0,
+                         1,
+                         &b,
+                         0,
+                         NULL,
+                         0,
+                         NULL);
+}
+static VkImageView image_backing_create_view(struct vulkan_image_backing *i, VkComponentMapping m)
+{
+    VkImageView v = VK_NULL_HANDLE;
+    VkImageViewCreateInfo c = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                               .image = i->image,
+                               .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                               .format = i->format,
+                               .components = m,
+                               .subresourceRange = {i->aspect, 0, 1, 0, 1}};
+    if (!VK(vkCreateImageView(vulkan.device, &c, NULL, &v)))
+        return VK_NULL_HANDLE;
+    return v;
+}
+static bool image_initialize(struct vulkan_image_backing *i, bool clear)
+{
+    VkCommandBuffer cmd;
+    if (!vulkan_begin_command_buffer(&i->init_pool, &cmd))
+        return false;
+    vulkan_image_barrier(cmd, i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    if (clear) {
+        VkClearColorValue c = {{0, 0, 0, 0}};
+        VkImageSubresourceRange rr = image_backing_subresource_range(i);
+        vkCmdClearColorImage(cmd, i->image, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &rr);
+    }
+    if (!VK(vkEndCommandBuffer(cmd)))
+        return false;
+    VkFenceCreateInfo f = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence;
+    if (!VK(vkCreateFence(vulkan.device, &f, NULL, &fence)))
+        return false;
+    if (!vulkan_submit_command_buffer(vulkan.graphics_queue, cmd, fence, VK_NULL_HANDLE)) {
+        vkDestroyFence(vulkan.device, fence, NULL);
+        return false;
+    }
+    i->init_fence = fence;
+    return true;
+}
+static struct vulkan_image_backing *
+image_backing_create(const struct vulkan_image_desc *description)
+{
+    if (!vulkan.device || !description || !description->width || !description->height ||
+        description->width > vulkan.physical_properties.limits.maxImageDimension2D ||
+        description->height > vulkan.physical_properties.limits.maxImageDimension2D ||
+        description->layers > 1)
+        return NULL;
+    VkFormat f = vulkan_format_from_dxgi(description->format);
+    if (!f)
+        return NULL;
+    struct vulkan_image_backing *i = calloc(1, sizeof(*i));
+    if (!i)
+        return NULL;
+    atomic_init(&i->refs, 1);
+    i->desc = *description;
+    i->format = f;
+    VkFormatProperties fp;
+    vkGetPhysicalDeviceFormatProperties(vulkan.physical_device, f, &fp);
+    i->linear_filter =
+        (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+    i->aspect = description->flags & 2 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    if (f == VK_FORMAT_D24_UNORM_S8_UINT)
+        i->aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    VkImageUsageFlags use = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (description->flags & 2)
+        use |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    else {
+        use |= VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (description->flags & 1)
+            use |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    }
+    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .imageType = VK_IMAGE_TYPE_2D,
+                            .format = f,
+                            .extent = {description->width, description->height, 1},
+                            .mipLevels = description->levels ? description->levels : 1,
+                            .arrayLayers = 1,
+                            .samples =
+                                description->samples ? description->samples : VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = use,
+                            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    VkImageFormatProperties ip;
+    if (vkGetPhysicalDeviceImageFormatProperties(
+            vulkan.physical_device, f, ci.imageType, ci.tiling, use, 0, &ip) != VK_SUCCESS ||
+        !(ip.sampleCounts & ci.samples) || ci.mipLevels > ip.maxMipLevels ||
+        description->width > ip.maxExtent.width || description->height > ip.maxExtent.height)
+        goto fail;
+    VkMemoryRequirements req;
+    if (!VK(vkCreateImage(vulkan.device, &ci, NULL, &i->image)))
+        goto fail;
+    vkGetImageMemoryRequirements(vulkan.device, i->image, &req);
+    if (!vulkan_allocate_memory(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &i->memory) ||
+        !VK(vkBindImageMemory(vulkan.device, i->image, i->memory, 0)))
+        goto fail;
+    if (description->flags & 3) {
+        i->attachment = image_backing_create_view(i, (VkComponentMapping){0, 0, 0, 0});
+        if (!i->attachment)
+            goto fail;
+    }
+    if (!image_initialize(i, description->address == UINT64_MAX))
+        goto fail;
+    return i;
+fail:
+    image_backing_release(i);
+    return NULL;
+}
+static void image_backing_retain(struct vulkan_image_backing *i)
+{
+    if (i)
+        atomic_fetch_add_explicit(&i->refs, 1, memory_order_relaxed);
+}
+static void image_backing_release(struct vulkan_image_backing *i)
+{
+    if (!i || atomic_fetch_sub_explicit(&i->refs, 1, memory_order_acq_rel) != 1)
+        return;
+    if (i->init_fence) {
+        vkWaitForFences(vulkan.device, 1, &i->init_fence, VK_TRUE, UINT64_MAX);
+        vkDestroyFence(vulkan.device, i->init_fence, NULL);
+    }
+    if (i->init_pool)
+        vkDestroyCommandPool(vulkan.device, i->init_pool, NULL);
+    while (i->views) {
+        struct view_entry *v = i->views;
+        i->views = v->next;
+        vkDestroyImageView(vulkan.device, v->view, NULL);
+        free(v);
+    }
+    if (i->attachment)
+        vkDestroyImageView(vulkan.device, i->attachment, NULL);
+    if (i->image && !i->swap)
+        vkDestroyImage(vulkan.device, i->image, NULL);
+    if (i->memory)
+        vkFreeMemory(vulkan.device, i->memory, NULL);
+    free(i);
+}
+static VkImageView sample_view(struct vulkan_image_backing *i, unsigned map)
+{
+    if (!i)
+        i = dummy_texture;
+    if (!i || i->aspect != VK_IMAGE_ASPECT_COLOR_BIT || i->format == VK_FORMAT_R32_UINT ||
+        i->format == VK_FORMAT_R16_UINT)
+        return VK_NULL_HANDLE;
+    if (!map)
+        map = 0x1688;
+    pthread_mutex_lock(&view_lock);
+    for (struct view_entry *v = i->views; v; v = v->next)
+        if (v->mapping == map) {
+            pthread_mutex_unlock(&view_lock);
+            return v->view;
+        }
+    VkComponentSwizzle s[4];
+    static const VkComponentSwizzle sw[] = {VK_COMPONENT_SWIZZLE_R,
+                                            VK_COMPONENT_SWIZZLE_G,
+                                            VK_COMPONENT_SWIZZLE_B,
+                                            VK_COMPONENT_SWIZZLE_A,
+                                            VK_COMPONENT_SWIZZLE_ZERO,
+                                            VK_COMPONENT_SWIZZLE_ONE};
+    for (unsigned k = 0; k < 4; k++) {
+        unsigned m = (map >> (k * 3)) & 7;
+        s[k] = m < 6 ? sw[m] : VK_COMPONENT_SWIZZLE_ZERO;
+    }
+    if (i->desc.format == 65) {
+        for (unsigned k = 0; k < 4; k++) {
+            unsigned m = (map >> (k * 3)) & 7;
+            if (m < 3)
+                s[k] = VK_COMPONENT_SWIZZLE_ZERO;
+            else if (m == 3)
+                s[k] = VK_COMPONENT_SWIZZLE_R;
+        }
+    }
+    struct view_entry *v = calloc(1, sizeof(*v));
+    VkImageView ret = VK_NULL_HANDLE;
+    if (v) {
+        ret = image_backing_create_view(i, (VkComponentMapping){s[0], s[1], s[2], s[3]});
+        if (ret) {
+            v->view = ret;
+            v->mapping = map;
+            v->next = i->views;
+            i->views = v;
+        } else
+            free(v);
+    }
+    pthread_mutex_unlock(&view_lock);
+    return ret;
+}
+static bool vulkan_create_replacement_layout(void)
+{
+    VkDescriptorSetLayoutBinding b[5] = {0};
+    for (unsigned i = 0; i < 5; i++) {
+        b[i].binding = i;
+        b[i].descriptorCount = 1;
+        b[i].descriptorType =
+            i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b[i].stageFlags = i < 3 ? VK_SHADER_STAGE_FRAGMENT_BIT
+                                : VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo sl = {.sType =
+                                              VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                          .bindingCount = 5,
+                                          .pBindings = b};
+    if (!VK(vkCreateDescriptorSetLayout(vulkan.device, &sl, NULL, &vulkan.replacement_set_layout)))
+        return false;
+    VkPushConstantRange pc = {.stageFlags =
+                                  VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                              .offset = 0,
+                              .size = 48};
+    VkPipelineLayoutCreateInfo pl = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                     .setLayoutCount = 1,
+                                     .pSetLayouts = &vulkan.replacement_set_layout,
+                                     .pushConstantRangeCount = 1,
+                                     .pPushConstantRanges = &pc};
+    if (!VK(vkCreatePipelineLayout(vulkan.device, &pl, NULL, &vulkan.replacement_pipeline_layout)))
+        return false;
+    VkShaderModuleCreateInfo sm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                   .codeSize = sizeof(replacement_vs),
+                                   .pCode = replacement_vs};
+    if (!VK(vkCreateShaderModule(vulkan.device, &sm, NULL, &vulkan.replacement_vertex_module)))
+        return false;
+    sm.codeSize = sizeof(replacement_ps);
+    sm.pCode = replacement_ps;
+    if (!VK(vkCreateShaderModule(vulkan.device, &sm, NULL, &vulkan.replacement_fragment_module)))
+        return false;
+    VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                              .magFilter = VK_FILTER_LINEAR,
+                              .minFilter = VK_FILTER_LINEAR,
+                              .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+                              .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                              .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                              .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                              .maxLod = 0};
+    VkPipelineCacheCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    if (!VK(vkCreateSampler(vulkan.device, &si, NULL, &vulkan.linear_sampler)))
+        return false;
+    si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+    si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    return VK(vkCreateSampler(vulkan.device, &si, NULL, &vulkan.nearest_sampler)) &&
+           VK(vkCreatePipelineCache(vulkan.device, &pi, NULL, &vulkan.pipeline_cache));
+}
+static bool vulkan_initialize(void)
+{
+    pthread_mutex_lock(&init_lock);
+    if (vulkan.device || init_failed) {
+        bool ok = vulkan.device && !init_failed;
+        pthread_mutex_unlock(&init_lock);
+        return ok;
+    }
+    window_extensions = guest_window_vulkan_extensions;
+    window_surface = guest_window_vulkan_surface;
+    if (!window_extensions) {
+        void *p = dlsym(RTLD_DEFAULT, "guest_window_vulkan_extensions");
+        memcpy(&window_extensions, &p, sizeof(p));
+    }
+    if (!window_surface) {
+        void *p = dlsym(RTLD_DEFAULT, "guest_window_vulkan_surface");
+        memcpy(&window_surface, &p, sizeof(p));
+    }
+    const char *const *ext = NULL;
+    uint32_t n = 0;
+    if (!window_extensions || !window_extensions(&ext, &n))
+        goto fail;
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                             .pApplicationName = "loader",
+                             .apiVersion = VK_API_VERSION_1_3};
+    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                               .pApplicationInfo = &app,
+                               .enabledExtensionCount = n,
+                               .ppEnabledExtensionNames = ext};
+    if (!VK(vkCreateInstance(&ci, NULL, &vulkan.instance)))
+        goto fail;
+    if (!VK(vkEnumeratePhysicalDevices(vulkan.instance, &n, NULL)) || !n)
+        goto fail;
+    VkPhysicalDevice *devices = calloc(n, sizeof(*devices));
+    if (!devices)
+        goto fail;
+    if (!VK(vkEnumeratePhysicalDevices(vulkan.instance, &n, devices))) {
+        free(devices);
+        goto fail;
+    }
+    int best = -1;
+    for (unsigned i = 0; i < n; i++) {
+        VkPhysicalDeviceProperties pr;
+        vkGetPhysicalDeviceProperties(devices[i], &pr);
+        if (pr.apiVersion < VK_API_VERSION_1_3)
+            continue;
+        VkPhysicalDeviceVulkan13Features f13 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceFeatures2 f = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                       .pNext = &f13};
+        vkGetPhysicalDeviceFeatures2(devices[i], &f);
+        if (!f13.dynamicRendering)
+            continue;
+        uint32_t qn = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &qn, NULL);
+        VkQueueFamilyProperties *qp = calloc(qn, sizeof(*qp));
+        if (!qp)
+            continue;
+        vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &qn, qp);
+        for (unsigned j = 0; j < qn; j++)
+            if (qp[j].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+                int score = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 1;
+                if (score > best) {
+                    best = score;
+                    vulkan.physical_device = devices[i];
+                    vulkan.graphics_family = j;
+                    vulkan.physical_properties = pr;
+                }
+                break;
+            }
+        free(qp);
+    }
+    free(devices);
+    if (!vulkan.physical_device)
+        goto fail;
+    vkGetPhysicalDeviceMemoryProperties(vulkan.physical_device, &vulkan.memory_properties);
+    VkPhysicalDeviceFeatures supported;
+    vkGetPhysicalDeviceFeatures(vulkan.physical_device, &supported);
+    VkPhysicalDeviceFeatures features = {.textureCompressionBC = supported.textureCompressionBC,
+                                         .robustBufferAccess = supported.robustBufferAccess};
+    float priority = 1;
+    VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                                  .queueFamilyIndex = vulkan.graphics_family,
+                                  .queueCount = 1,
+                                  .pQueuePriorities = &priority};
+    VkPhysicalDeviceVulkan13Features f13 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        .dynamicRendering = VK_TRUE};
+    const char *de[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    VkDeviceCreateInfo dc = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                             .pNext = &f13,
+                             .queueCreateInfoCount = 1,
+                             .pQueueCreateInfos = &qi,
+                             .enabledExtensionCount = 1,
+                             .ppEnabledExtensionNames = de,
+                             .pEnabledFeatures = &features};
+    if (!VK(vkCreateDevice(vulkan.physical_device, &dc, NULL, &vulkan.device)))
+        goto fail;
+    vkGetDeviceQueue(vulkan.device, vulkan.graphics_family, 0, &vulkan.graphics_queue);
+    if (!vulkan_create_replacement_layout())
+        goto fail;
+    struct vulkan_image_desc dd = {.address = UINT64_MAX,
+                                   .width = 1,
+                                   .height = 1,
+                                   .format = 28,
+                                   .levels = 1,
+                                   .layers = 1,
+                                   .samples = 1};
+    dummy_texture = image_backing_create(&dd);
+    if (!dummy_texture)
+        goto fail;
+    fprintf(stderr,
+            "[native] raw Vulkan device ready: %s (%s)\n",
+            vulkan.physical_properties.deviceName,
+            "WSI");
+    pthread_mutex_unlock(&init_lock);
+    return true;
+fail:
+    init_failed = true;
+    fprintf(stderr, "[native] Vulkan initialization failed\n");
+    pthread_mutex_unlock(&init_lock);
+    return false;
+}
+static bool command_segment_retain_image(struct vulkan_command_segment *segment,
+                                         struct vulkan_image_backing *i)
+{
+    if (!i)
+        return true;
+    for (struct image_ref *p = segment->images; p; p = p->next)
+        if (p->image == i)
+            return true;
+    struct image_ref *p = malloc(sizeof(*p));
+    if (!p)
+        return false;
+    image_backing_retain(i);
+    p->image = i;
+    p->next = segment->images;
+    segment->images = p;
+    return true;
+}
+static void cache_drop(unsigned i)
+{
+    struct tex_entry *e = &textures[i];
+    if (!e->image)
+        return;
+    texture_bytes -= e->bytes;
+    free(e->raw);
+    image_backing_release(e->image);
+    memset(e, 0, sizeof(*e));
+}
+static void cache_finish(struct vulkan_command_segment *segment, bool ok)
+{
+    pthread_mutex_lock(&cache_lock);
+    for (unsigned i = 0; i < CACHE_SLOTS; i++)
+        if (textures[i].creator == segment) {
+            if (ok)
+                textures[i].creator = NULL;
+            else
+                cache_drop(i);
+        }
+    pthread_mutex_unlock(&cache_lock);
+}
+static struct vulkan_command_segment *command_segment_create(unsigned type)
+{
+    if (!vulkan.device || !queue_type_supported(type))
+        return NULL;
+    struct vulkan_command_segment *r = calloc(1, sizeof(*r));
+    if (!r)
+        return NULL;
+    atomic_init(&r->refs, 1);
+    r->type = type;
+    if (!vulkan_begin_command_buffer(&r->pool, &r->command_buffer)) {
+        command_segment_release(r);
+        return NULL;
+    }
+    return r;
+}
+static void command_segment_retain(struct vulkan_command_segment *segment)
+{
+    if (segment)
+        atomic_fetch_add_explicit(&segment->refs, 1, memory_order_relaxed);
+}
+static void command_segment_release(struct vulkan_command_segment *segment)
+{
+    if (!segment || atomic_fetch_sub_explicit(&segment->refs, 1, memory_order_acq_rel) != 1)
+        return;
+    cache_finish(segment, segment->complete);
+    if (segment->pool)
+        vkDestroyCommandPool(vulkan.device, segment->pool, NULL);
+    while (segment->uploads) {
+        struct upload_page *p = segment->uploads;
+        segment->uploads = p->next;
+        upload_put(p);
+    }
+    while (segment->reads) {
+        struct pending_read *p = segment->reads;
+        segment->reads = p->next;
+        free(p);
+    }
+    while (segment->ranges) {
+        struct uploaded_range *p = segment->ranges;
+        segment->ranges = p->next;
+        free(p);
+    }
+    while (segment->descriptors) {
+        struct descriptor_page *p = segment->descriptors;
+        segment->descriptors = p->next;
+        descriptor_put(p);
+    }
+    while (segment->images) {
+        struct image_ref *p = segment->images;
+        segment->images = p->next;
+        image_backing_release(p->image);
+        free(p);
+    }
+    free(segment);
+}
+static bool command_segment_close(struct vulkan_command_segment *segment)
+{
+    if (!segment)
+        return true;
+    if (!segment->closed) {
+        command_segment_end_rendering(segment);
+        segment->closed = VK(vkEndCommandBuffer(segment->command_buffer));
+    }
+    return segment->closed;
+}
+/* va is an opaque nonzero token: CPU address of this record's upload slice,
+ * never a guest address or a Vulkan device address. Descriptor offsets are
+ * resolved against the owning upload page. */
+static struct vulkan_upload_slice command_segment_upload(struct vulkan_command_segment *segment,
+                                                         size_t n)
+{
+    struct vulkan_upload_slice fail = {0};
+    if (!segment || !n || n > MAX_IMAGE_BYTES || segment->closed ||
+        n > vulkan.physical_properties.limits.maxStorageBufferRange)
+        return fail;
+    size_t a = vulkan.physical_properties.limits.minStorageBufferOffsetAlignment;
+    if (a < 512)
+        a = 512;
+    size_t aligned = (n + a - 1) & ~(a - 1);
+    struct upload_page *p = segment->uploads;
+    if (!p || aligned > p->size - p->used) {
+        p = upload_get(aligned);
+        if (!p)
+            return fail;
+        p->next = segment->uploads;
+        segment->uploads = p;
+    }
+    struct vulkan_upload_slice b = {
+        .va = (uintptr_t)(p->cpu + p->used), .size = (uint32_t)n, .cpu = p->cpu + p->used};
+    memset(b.cpu, 0, aligned);
+    p->used += aligned;
+    return b;
+}
+static bool command_segment_defer_read(struct vulkan_command_segment *segment,
+                                       void *ctx,
+                                       guest_memory_read_fn read,
+                                       uint64_t va,
+                                       void *dest,
+                                       size_t bytes)
+{
+    if (!segment || !read || !va || !dest || !bytes)
+        return false;
+    struct pending_read *p = malloc(sizeof(*p));
+    if (!p)
+        return false;
+    *p = (struct pending_read){
+        .ctx = ctx, .read = read, .va = va, .dest = dest, .bytes = bytes, .next = segment->reads};
+    segment->reads = p;
+    return true;
+}
+static struct vulkan_upload_slice
+command_segment_upload_guest(struct vulkan_command_segment *segment,
+                             void *ctx,
+                             guest_memory_read_fn read,
+                             uint64_t va,
+                             size_t n)
+{
+    if (!segment || !va || !n)
+        return (struct vulkan_upload_slice){0};
+    for (struct uploaded_range *p = segment->ranges; p; p = p->next)
+        if (p->ctx == ctx && p->va == va && p->bytes == n && p->read == read)
+            return p->buffer;
+    struct vulkan_upload_slice b = command_segment_upload(segment, n);
+    if (!b.va || !command_segment_defer_read(segment, ctx, read, va, b.cpu, n))
+        return (struct vulkan_upload_slice){0};
+    struct uploaded_range *p = malloc(sizeof(*p));
+    if (p) {
+        *p = (struct uploaded_range){ctx, read, va, n, b, segment->ranges};
+        segment->ranges = p;
+    }
+    return b;
+}
+static bool upload_rows_later(struct vulkan_command_segment *segment,
+                              void *ctx,
+                              guest_memory_read_fn read,
+                              uint64_t va,
+                              void *dst,
+                              size_t bytes,
+                              size_t rows,
+                              size_t sp,
+                              size_t dp)
+{
+    if (!command_segment_defer_read(segment, ctx, read, va, dst, bytes))
+        return false;
+    segment->reads->rows = rows;
+    segment->reads->source_pitch = sp;
+    segment->reads->dest_pitch = dp;
+    return true;
+}
+static bool run_pending_read(struct pending_read *p)
+{
+    if (!p->rows)
+        return p->read(p->ctx, p->va, p->dest, p->bytes);
+    if (p->source_pitch == p->dest_pitch && p->bytes == p->source_pitch)
+        return p->read(p->ctx, p->va, p->dest, p->bytes * p->rows);
+    size_t n = (p->rows - 1) * p->source_pitch + p->bytes;
+    if (n > MAX_IMAGE_BYTES)
+        return false;
+    unsigned char *tmp = malloc(n);
+    if (!tmp)
+        return false;
+    bool ok = p->read(p->ctx, p->va, tmp, n);
+    if (ok)
+        for (size_t y = 0; y < p->rows; y++)
+            memcpy(
+                (unsigned char *)p->dest + y * p->dest_pitch, tmp + y * p->source_pitch, p->bytes);
+    free(tmp);
+    return ok;
+}
+static struct upload_page *
+upload_owner(struct vulkan_command_segment *segment, const void *ptr, size_t *off)
+{
+    uintptr_t a = (uintptr_t)ptr;
+    for (struct upload_page *p = segment->uploads; p; p = p->next) {
+        uintptr_t b = (uintptr_t)p->cpu;
+        if (a >= b && a - b < p->size) {
+            *off = a - b;
+            return p;
+        }
+    }
+    return NULL;
+}
+static bool texture_copy(struct vulkan_command_segment *segment,
+                         struct vulkan_image_backing *image,
+                         const void *raw,
+                         size_t pitch,
+                         void *ctx,
+                         guest_memory_read_fn read,
+                         uint64_t va)
+{
+    bool bc;
+    unsigned b = dxgi_format_block_bytes(image->desc.format, &bc);
+    size_t row = (size_t)(bc ? (image->desc.width + 3) / 4 : image->desc.width) * b,
+           rows = bc ? (image->desc.height + 3) / 4 : image->desc.height;
+    if (!row || !rows || pitch < row || rows > MAX_IMAGE_BYTES / row)
+        return false;
+    struct vulkan_upload_slice buf = command_segment_upload(segment, row * rows);
+    if (!buf.va)
+        return false;
+    if (raw) {
+        for (size_t y = 0; y < rows; y++)
+            memcpy((char *)buf.cpu + y * row, (const char *)raw + y * pitch, row);
+    } else if (!upload_rows_later(segment, ctx, read, va, buf.cpu, row, rows, pitch, row))
+        return false;
+    size_t off;
+    struct upload_page *p = upload_owner(segment, buf.cpu, &off);
+    if (!p || !command_segment_retain_image(segment, image))
+        return false;
+    VkBufferImageCopy copy = {.bufferOffset = off,
+                              .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                              .imageExtent = {image->desc.width, image->desc.height, 1}};
+    command_segment_end_rendering(segment);
+    vulkan_memory_barrier(segment->command_buffer);
+    vkCmdCopyBufferToImage(
+        segment->command_buffer, p->buffer, image->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+    vulkan_memory_barrier(segment->command_buffer);
+    segment->work = true;
+    return true;
+}
+static bool same_image(const struct vulkan_image_desc *a, const struct vulkan_image_desc *b)
+{
+    return a->address == b->address && a->width == b->width && a->height == b->height &&
+           a->format == b->format && a->levels == b->levels && a->layers == b->layers &&
+           a->samples == b->samples && a->flags == b->flags;
+}
+static struct vulkan_image_backing *
+command_segment_texture(struct vulkan_command_segment *segment,
+                        const struct vulkan_image_desc *description,
+                        const void *raw,
+                        size_t n,
+                        size_t pitch)
+{
+    if (!segment || !description || !raw || !n || n > MAX_IMAGE_BYTES)
+        return NULL;
+    bool bc;
+    unsigned b = dxgi_format_block_bytes(description->format, &bc);
+    size_t row = (size_t)(bc ? (description->width + 3) / 4 : description->width) * b,
+           rows = bc ? (description->height + 3) / 4 : description->height;
+    if (!row || !rows || pitch < row || n < row || (rows - 1) > (n - row) / pitch)
+        return NULL;
+    pthread_mutex_lock(&cache_lock);
+    for (unsigned i = 0; i < CACHE_SLOTS; i++) {
+        struct tex_entry *e = &textures[i];
+        if (e->image && (!e->creator || e->creator == segment) &&
+            same_image(&e->image->desc, description) && e->bytes == n && e->pitch == pitch &&
+            !memcmp(e->raw, raw, n)) {
+            e->stamp = ++cache_clock;
+            image_backing_retain(e->image);
+            struct vulkan_image_backing *im = e->image;
+            pthread_mutex_unlock(&cache_lock);
+            return im;
+        }
+    }
+    pthread_mutex_unlock(&cache_lock);
+    struct vulkan_image_backing *im = image_backing_create(description);
+    if (!im || !texture_copy(segment, im, raw, pitch, NULL, NULL, 0)) {
+        image_backing_release(im);
+        return NULL;
+    }
+    unsigned char *copy = malloc(n);
+    if (copy) {
+        memcpy(copy, raw, n);
+        pthread_mutex_lock(&cache_lock);
+        while (texture_bytes + n > CACHE_BYTES) {
+            unsigned k = CACHE_SLOTS;
+            for (unsigned i = 0; i < CACHE_SLOTS; i++)
+                if (textures[i].image &&
+                    (k == CACHE_SLOTS || textures[i].stamp < textures[k].stamp))
+                    k = i;
+            if (k == CACHE_SLOTS)
+                break;
+            cache_drop(k);
+        }
+        unsigned k = 0;
+        for (unsigned i = 0; i < CACHE_SLOTS; i++) {
+            if (!textures[i].image) {
+                k = i;
+                break;
+            }
+            if (textures[i].stamp < textures[k].stamp)
+                k = i;
+        }
+        cache_drop(k);
+        textures[k] = (struct tex_entry){im, copy, n, pitch, ++cache_clock, segment};
+        image_backing_retain(im);
+        texture_bytes += n;
+        pthread_mutex_unlock(&cache_lock);
+    }
+    return im;
+}
+static struct vulkan_image_backing *
+command_segment_dynamic_texture(struct vulkan_command_segment *segment,
+                                const struct vulkan_image_desc *description,
+                                void *ctx,
+                                guest_memory_read_fn read,
+                                uint64_t va,
+                                size_t pitch)
+{
+    struct vulkan_image_backing *im = image_backing_create(description);
+    if (!im || !texture_copy(segment, im, NULL, pitch, ctx, read, va)) {
+        image_backing_release(im);
+        return NULL;
+    }
+    return im;
+}
+static VkPipeline vulkan_get_replacement_pipeline(
+    VkFormat rt, VkFormat ds, unsigned blend, unsigned topology, unsigned samples)
+{
+    pthread_mutex_lock(&pso_lock);
+    for (struct pso_entry *e = psos; e; e = e->next)
+        if (e->rt == rt && e->ds == ds && e->blend == blend && e->top == topology &&
+            e->samples == samples) {
+            pthread_mutex_unlock(&pso_lock);
+            return e->pso;
+        }
+    struct pso_entry *e = calloc(1, sizeof(*e));
+    if (!e) {
+        pthread_mutex_unlock(&pso_lock);
+        return VK_NULL_HANDLE;
+    }
+    static const VkPrimitiveTopology tops[] = {VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
+                                               VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
+                                               VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+                                               VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
+                                               VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                                               VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP};
+    VkPipelineShaderStageCreateInfo stages[] = {
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = vulkan.replacement_vertex_module,
+         .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = vulkan.replacement_fragment_module,
+         .pName = "main"}};
+    VkPipelineVertexInputStateCreateInfo vi = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        .topology = tops[topology]};
+    VkPipelineViewportStateCreateInfo vp = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        .viewportCount = 1,
+        .scissorCount = 1};
+    VkPipelineRasterizationStateCreateInfo rs = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .polygonMode = VK_POLYGON_MODE_FILL,
+        .cullMode = VK_CULL_MODE_NONE,
+        .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+        .lineWidth = 1};
+    VkPipelineMultisampleStateCreateInfo ms = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = samples};
+    VkPipelineDepthStencilStateCreateInfo depth = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        .depthTestEnable = ds != VK_FORMAT_UNDEFINED,
+        .depthWriteEnable = ds != VK_FORMAT_UNDEFINED,
+        .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL};
+    VkPipelineColorBlendAttachmentState ba = {
+        .blendEnable = blend != 2,
+        .srcColorBlendFactor = blend == 1 ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA,
+        .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .colorBlendOp = VK_BLEND_OP_ADD,
+        .srcAlphaBlendFactor = blend == 3 ? VK_BLEND_FACTOR_SRC_ALPHA : VK_BLEND_FACTOR_ONE,
+        .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .alphaBlendOp = VK_BLEND_OP_ADD,
+        .colorWriteMask = 15};
+    VkPipelineColorBlendStateCreateInfo cb = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .attachmentCount = 1,
+        .pAttachments = &ba};
+    VkDynamicState states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dyn = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = 2,
+        .pDynamicStates = states};
+    VkPipelineRenderingCreateInfo render = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .colorAttachmentCount = 1,
+        .pColorAttachmentFormats = &rt,
+        .depthAttachmentFormat = ds,
+        .stencilAttachmentFormat = ds == VK_FORMAT_D24_UNORM_S8_UINT ? ds : VK_FORMAT_UNDEFINED};
+    VkGraphicsPipelineCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                                       .pNext = &render,
+                                       .stageCount = 2,
+                                       .pStages = stages,
+                                       .pVertexInputState = &vi,
+                                       .pInputAssemblyState = &ia,
+                                       .pViewportState = &vp,
+                                       .pRasterizationState = &rs,
+                                       .pMultisampleState = &ms,
+                                       .pDepthStencilState = &depth,
+                                       .pColorBlendState = &cb,
+                                       .pDynamicState = &dyn,
+                                       .layout = vulkan.replacement_pipeline_layout};
+    if (!VK(vkCreateGraphicsPipelines(
+            vulkan.device, vulkan.pipeline_cache, 1, &pc, NULL, &e->pso))) {
+        free(e);
+        pthread_mutex_unlock(&pso_lock);
+        return VK_NULL_HANDLE;
+    }
+    e->rt = rt;
+    e->ds = ds;
+    e->blend = blend;
+    e->top = topology;
+    e->samples = samples;
+    e->next = psos;
+    psos = e;
+    pthread_mutex_unlock(&pso_lock);
+    return e->pso;
+}
+static bool buffer_info(struct vulkan_command_segment *segment,
+                        struct vulkan_upload_slice b,
+                        VkDescriptorBufferInfo *info)
+{
+    size_t off;
+    struct upload_page *p = upload_owner(segment, b.cpu, &off);
+    if (!p || !b.size || b.size > p->size - off)
+        return false;
+    *info = (VkDescriptorBufferInfo){p->buffer, off, (b.size + 3u) & ~3u};
+    return true;
+}
+static VkDescriptorSet command_segment_bind_descriptors(struct vulkan_command_segment *segment,
+                                                        const struct vulkan_draw_parameters *draw)
+{
+    VkDescriptorImageInfo im[3];
+    VkDescriptorBufferInfo buf[2];
+    if (!buffer_info(segment, draw->vb, buf) || !buffer_info(segment, draw->constants, buf + 1))
+        return VK_NULL_HANDLE;
+    for (unsigned i = 0; i < 3; i++) {
+        struct vulkan_image_backing *img = draw->textures[i].image;
+        VkImageView v = sample_view(img, draw->textures[i].mapping);
+        if (!v)
+            return VK_NULL_HANDLE;
+        im[i] = (VkDescriptorImageInfo){(!img || img->linear_filter) ? vulkan.linear_sampler
+                                                                     : vulkan.nearest_sampler,
+                                        v,
+                                        VK_IMAGE_LAYOUT_GENERAL};
+    }
+    struct descriptor_page *p = segment->descriptors;
+    if (!p || p->used >= SETS) {
+        p = descriptor_get();
+        if (!p)
+            return VK_NULL_HANDLE;
+        p->next = segment->descriptors;
+        segment->descriptors = p;
+    }
+    VkDescriptorSetAllocateInfo a = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                     .descriptorPool = p->pool,
+                                     .descriptorSetCount = 1,
+                                     .pSetLayouts = &vulkan.replacement_set_layout};
+    VkDescriptorSet set;
+    if (!VK(vkAllocateDescriptorSets(vulkan.device, &a, &set)))
+        return VK_NULL_HANDLE;
+    p->used++;
+    VkWriteDescriptorSet w[5] = {0};
+    for (unsigned i = 0; i < 5; i++) {
+        w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[i].dstSet = set;
+        w[i].dstBinding = i;
+        w[i].descriptorCount = 1;
+        w[i].descriptorType =
+            i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        if (i < 3)
+            w[i].pImageInfo = &im[i];
+        else
+            w[i].pBufferInfo = &buf[i - 3];
+    }
+    vkUpdateDescriptorSets(vulkan.device, 5, w, 0, NULL);
+    return set;
+}
+static VkRect2D vulkan_clamp_rect(const struct vulkan_rect *rectangle, unsigned w, unsigned h)
+{
+    int64_t x = rectangle ? rectangle->left : 0, y = rectangle ? rectangle->top : 0,
+            x1 = rectangle ? rectangle->right : w, y1 = rectangle ? rectangle->bottom : h;
+    if (x < 0)
+        x = 0;
+    if (y < 0)
+        y = 0;
+    if (x > w)
+        x = w;
+    if (y > h)
+        y = h;
+    if (x1 > (int64_t)w)
+        x1 = w;
+    if (y1 > (int64_t)h)
+        y1 = h;
+    if (x1 < x)
+        x1 = x;
+    if (y1 < y)
+        y1 = y;
+    return (VkRect2D){{(int32_t)x, (int32_t)y}, {(uint32_t)(x1 - x), (uint32_t)(y1 - y)}};
+}
+static VkRenderingAttachmentInfo image_backing_attachment(struct vulkan_image_backing *image)
+{
+    return (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                       .imageView = image->attachment,
+                                       .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                       .loadOp = image->swap ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                                                             : VK_ATTACHMENT_LOAD_OP_LOAD,
+                                       .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+}
+static bool vulkan_record_draw(struct vulkan_command_segment *segment,
+                               const struct vulkan_draw_parameters *draw)
+{
+    if (!segment || segment->closed || segment->type != 0 || !draw || !draw->target ||
+        draw->target->format == VK_FORMAT_R32_UINT || draw->target->format == VK_FORMAT_R16_UINT ||
+        !(draw->target->desc.flags & 1) || !draw->target->attachment || !draw->count ||
+        !draw->instances || draw->topology < 1 || draw->topology > 5 ||
+        (draw->depth && (!(draw->depth->desc.flags & 2) ||
+                         draw->depth->desc.samples != draw->target->desc.samples ||
+                         draw->depth->desc.width < draw->target->desc.width ||
+                         draw->depth->desc.height < draw->target->desc.height)))
+        return false;
+    for (unsigned i = 0; i < 3; i++)
+        if (draw->textures[i].image &&
+            (draw->textures[i].image == draw->target || draw->textures[i].image->desc.samples > 1 ||
+             !command_segment_retain_image(segment, draw->textures[i].image)))
+            return false;
+    if (!command_segment_retain_image(segment, draw->target) ||
+        !command_segment_retain_image(segment, draw->depth))
+        return false;
+    size_t index_off = 0;
+    struct upload_page *index_page = NULL;
+    if (draw->indexed) {
+        if (draw->index_format != 57 && draw->index_format != 42)
+            return false;
+        index_page = upload_owner(segment, draw->ib.cpu, &index_off);
+        if (!index_page)
+            return false;
+    }
+    VkPipeline p = vulkan_get_replacement_pipeline(
+        draw->target->format,
+        draw->depth ? draw->depth->format : VK_FORMAT_UNDEFINED,
+        draw->blend,
+        draw->topology,
+        draw->target->desc.samples ? draw->target->desc.samples : 1);
+    if (!p)
+        return false;
+    VkDescriptorSet set = command_segment_bind_descriptors(segment, draw);
+    if (!set)
+        return false;
+    VkRect2D sc =
+        vulkan_clamp_rect(&draw->scissor, draw->target->desc.width, draw->target->desc.height);
+    if (!sc.extent.width || !sc.extent.height)
+        return true;
+    VkRenderingAttachmentInfo color = image_backing_attachment(draw->target), depth = {0};
+    if (draw->depth)
+        depth = image_backing_attachment(draw->depth);
+    VkRenderingInfo ri = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {{0, 0}, {draw->target->desc.width, draw->target->desc.height}},
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &color,
+        .pDepthAttachment = draw->depth ? &depth : NULL,
+        .pStencilAttachment =
+            draw->depth && (draw->depth->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? &depth : NULL};
+    if (segment->active_target != draw->target || segment->active_depth != draw->depth) {
+        command_segment_end_rendering(segment);
+        vulkan_memory_barrier(segment->command_buffer);
+        vkCmdBeginRendering(segment->command_buffer, &ri);
+        segment->active_target = draw->target;
+        segment->active_depth = draw->depth;
+    }
+    vkCmdBindPipeline(segment->command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    vkCmdBindDescriptorSets(segment->command_buffer,
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vulkan.replacement_pipeline_layout,
+                            0,
+                            1,
+                            &set,
+                            0,
+                            NULL);
+    /* The guest uses D3D clip-space Y. A negative viewport performs the one
+     * required Y flip without rewriting original vertex streams. */
+    VkViewport vp = {draw->viewport.x,
+                     draw->viewport.y + draw->viewport.h,
+                     draw->viewport.w,
+                     -draw->viewport.h,
+                     draw->viewport.minz,
+                     draw->viewport.maxz};
+    vkCmdSetViewport(segment->command_buffer, 0, 1, &vp);
+    vkCmdSetScissor(segment->command_buffer, 0, 1, &sc);
+    uint32_t args[12] = {
+        draw->mode,
+        draw->stride,
+        draw->cb_bytes,
+        draw->rect,
+        draw->first,
+        draw->position_offset,
+        draw->position_stride,
+        draw->color_offset,
+        draw->blend,
+        (draw->video_linearize ? 1u : 0u) |
+            (vulkan_format_is_srgb(draw->target->format) ? 2u : 0u) |
+            (draw->textures[0].image && vulkan_format_is_srgb(draw->textures[0].image->format)
+                 ? 4u
+                 : 0u)};
+    float gamma_exponent = draw->video_gamma > 0.0f ? draw->video_gamma : 1.0f;
+    memcpy(&args[10], &gamma_exponent, sizeof(gamma_exponent));
+    vkCmdPushConstants(segment->command_buffer,
+                       vulkan.replacement_pipeline_layout,
+                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                       0,
+                       sizeof(args),
+                       args);
+    if (draw->indexed) {
+        vkCmdBindIndexBuffer(segment->command_buffer,
+                             index_page->buffer,
+                             index_off,
+                             draw->index_format == 57 ? VK_INDEX_TYPE_UINT16
+                                                      : VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(segment->command_buffer,
+                         draw->count,
+                         draw->instances,
+                         draw->first,
+                         draw->base,
+                         draw->first_instance);
+    } else
+        vkCmdDraw(segment->command_buffer,
+                  draw->rect ? 4 : draw->count,
+                  draw->instances,
+                  draw->rect ? 0 : draw->first,
+                  draw->first_instance);
+    segment->work = true;
+    return true;
+}
+static bool clear_attachment(struct vulkan_command_segment *segment,
+                             struct vulkan_image_backing *image,
+                             VkImageAspectFlags aspect,
+                             VkClearValue value,
+                             unsigned n,
+                             const struct vulkan_rect *rects)
+{
+    if (!segment || segment->closed || segment->type != 0 || !image || !image->attachment ||
+        !aspect || (n && !rects) || !command_segment_retain_image(segment, image))
+        return false;
+    VkRenderingAttachmentInfo a = image_backing_attachment(image);
+    bool color = aspect & VK_IMAGE_ASPECT_COLOR_BIT;
+    VkRenderingInfo ri = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {{0, 0}, {image->desc.width, image->desc.height}},
+        .layerCount = 1,
+        .colorAttachmentCount = color ? 1 : 0,
+        .pColorAttachments = color ? &a : NULL,
+        .pDepthAttachment = !color && (image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? &a : NULL,
+        .pStencilAttachment = !color && (image->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? &a : NULL};
+    command_segment_end_rendering(segment);
+    vulkan_memory_barrier(segment->command_buffer);
+    vkCmdBeginRendering(segment->command_buffer, &ri);
+    VkClearAttachment ca = {.aspectMask = aspect, .colorAttachment = 0, .clearValue = value};
+    for (unsigned i = 0; i < (n ? n : 1); i++) {
+        VkClearRect cr = {
+            .rect = vulkan_clamp_rect(n ? rects + i : NULL, image->desc.width, image->desc.height),
+            .layerCount = 1};
+        if (cr.rect.extent.width && cr.rect.extent.height)
+            vkCmdClearAttachments(segment->command_buffer, 1, &ca, 1, &cr);
+    }
+    vkCmdEndRendering(segment->command_buffer);
+    segment->work = true;
+    return true;
+}
+static bool command_segment_clear_color(struct vulkan_command_segment *segment,
+                                        struct vulkan_image_backing *image,
+                                        const float c[4],
+                                        unsigned n,
+                                        const struct vulkan_rect *rects)
+{
+    if (!image || !(image->desc.flags & 1))
+        return false;
+    VkClearValue v;
+    if (image->format == VK_FORMAT_R32_UINT || image->format == VK_FORMAT_R16_UINT) {
+        for (unsigned i = 0; i < 4; i++)
+            v.color.uint32[i] = c[i] <= 0                   ? 0
+                                : c[i] >= (float)UINT32_MAX ? UINT32_MAX
+                                                            : (uint32_t)c[i];
+    } else
+        memcpy(v.color.float32, c, 16);
+    return clear_attachment(segment, image, VK_IMAGE_ASPECT_COLOR_BIT, v, n, rects);
+}
+static bool command_segment_clear_depth(struct vulkan_command_segment *segment,
+                                        struct vulkan_image_backing *image,
+                                        unsigned flags,
+                                        float depth,
+                                        uint8_t stencil,
+                                        unsigned n,
+                                        const struct vulkan_rect *rects)
+{
+    if (!image || !(image->desc.flags & 2))
+        return false;
+    VkImageAspectFlags a =
+        (flags & 1 ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (flags & 2 ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+    if (!(a & image->aspect))
+        return true;
+    return clear_attachment(segment,
+                            image,
+                            a & image->aspect,
+                            (VkClearValue){.depthStencil = {depth, stencil}},
+                            n,
+                            rects);
+}
+static bool command_segment_copy_image(struct vulkan_command_segment *segment,
+                                       struct vulkan_image_backing *dst,
+                                       struct vulkan_image_backing *src)
+{
+    if (!segment || segment->closed || !dst || !src || dst == src ||
+        dst->desc.width != src->desc.width || dst->desc.height != src->desc.height ||
+        dst->format != src->format || dst->desc.levels != src->desc.levels ||
+        dst->desc.samples != src->desc.samples || dst->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+        !command_segment_retain_image(segment, dst) || !command_segment_retain_image(segment, src))
+        return false;
+    command_segment_end_rendering(segment);
+    vulkan_memory_barrier(segment->command_buffer);
+    for (unsigned m = 0; m < (src->desc.levels ? src->desc.levels : 1); m++) {
+        unsigned w = src->desc.width >> m, h = src->desc.height >> m;
+        VkImageCopy c = {.srcSubresource = {src->aspect, m, 0, 1},
+                         .dstSubresource = {dst->aspect, m, 0, 1},
+                         .extent = {w ? w : 1, h ? h : 1, 1}};
+        vkCmdCopyImage(segment->command_buffer,
+                       src->image,
+                       VK_IMAGE_LAYOUT_GENERAL,
+                       dst->image,
+                       VK_IMAGE_LAYOUT_GENERAL,
+                       1,
+                       &c);
+    }
+    segment->work = true;
+    return true;
+}
+static void queue_retire_completed_segments(struct xbox_command_queue *command_queue)
+{
+    while (command_queue->in_flight_head &&
+           vkGetFenceStatus(vulkan.device, command_queue->in_flight_head->fence) == VK_SUCCESS) {
+        struct in_flight *p = command_queue->in_flight_head;
+        command_queue->in_flight_head = p->next;
+        if (!command_queue->in_flight_head)
+            command_queue->in_flight_tail = NULL;
+        command_queue->in_flight_count--;
+        vkDestroyFence(vulkan.device, p->fence, NULL);
+        p->record->complete = true;
+        cache_finish(p->record, true);
+        command_segment_release(p->record);
+        free(p);
+    }
+}
+static bool queue_wait_vulkan(struct xbox_command_queue *command_queue)
+{
+    if (!command_queue || !command_queue->in_flight_tail)
+        return true;
+    if (!VK(vkWaitForFences(
+            vulkan.device, 1, &command_queue->in_flight_tail->fence, VK_TRUE, UINT64_MAX)))
+        return false;
+    queue_retire_completed_segments(command_queue);
+    return true;
+}
+static void queue_destroy_vulkan_state(struct xbox_command_queue *command_queue)
+{
+    if (!command_queue)
+        return;
+    queue_destroy_presentation(command_queue);
+    if (!queue_wait_vulkan(command_queue))
+        fprintf(stderr, "[native] Vulkan queue wait failed\n");
+    while (command_queue->in_flight_head) {
+        struct in_flight *p = command_queue->in_flight_head;
+        command_queue->in_flight_head = p->next;
+        vkDestroyFence(vulkan.device, p->fence, NULL);
+        command_segment_release(p->record);
+        free(p);
+    }
+    command_queue->in_flight_tail = NULL;
+    command_queue->in_flight_count = 0;
+}
+static bool queue_submit_segment_with_signal(struct xbox_command_queue *command_queue,
+                                             struct vulkan_command_segment *segment,
+                                             VkSemaphore signal)
+{
+    if (!segment || !segment->work)
+        return true;
+    if (!command_queue || command_queue->desc.base.type != segment->type || !segment->closed ||
+        segment->submitted)
+        return false;
+    queue_retire_completed_segments(command_queue);
+    if (command_queue->in_flight_count >= 128 && !queue_wait_vulkan(command_queue))
+        return false;
+    for (struct pending_read *p = segment->reads; p; p = p->next)
+        if (!run_pending_read(p)) {
+            fprintf(stderr,
+                    "[native] guest upload failed va=%#llx bytes=%zu\n",
+                    (unsigned long long)p->va,
+                    p->bytes);
+            return false;
+        }
+    struct in_flight *p = calloc(1, sizeof(*p));
+    if (!p)
+        return false;
+    VkFenceCreateInfo f = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (!VK(vkCreateFence(vulkan.device, &f, NULL, &p->fence))) {
+        free(p);
+        return false;
+    }
+    if (!vulkan_submit_command_buffer(
+            command_queue->vulkan_queue, segment->command_buffer, p->fence, signal)) {
+        vkDestroyFence(vulkan.device, p->fence, NULL);
+        free(p);
+        return false;
+    }
+    command_segment_retain(segment);
+    p->record = segment;
+    if (command_queue->in_flight_tail)
+        command_queue->in_flight_tail->next = p;
+    else
+        command_queue->in_flight_head = p;
+    command_queue->in_flight_tail = p;
+    command_queue->in_flight_count++;
+    segment->submitted = true;
+    return true;
+}
+static bool queue_submit_segment(struct xbox_command_queue *command_queue,
+                                 struct vulkan_command_segment *segment)
+{
+    return queue_submit_segment_with_signal(command_queue, segment, VK_NULL_HANDLE);
+}
+/* WSI shares the native graphics queue. Acquire waits are local to the
+ * presentation worker; the GPU signals the present semaphore directly. */
+static struct {
+    VkSurfaceKHR surface;
+    VkSwapchainKHR swap;
+    VkExtent2D extent;
+    VkFormat format;
+    struct vulkan_image_backing **images;
+    VkSemaphore *ready;
+    uint32_t count;
+    VkFence acquire;
+    uint32_t window_w, window_h;
+    struct xbox_command_queue *owner;
+} wsi;
+static void queue_destroy_swapchain(struct xbox_command_queue *command_queue)
+{
+    if (!vulkan.device)
+        return;
+    if (command_queue) {
+        queue_wait_vulkan(command_queue);
+        pthread_mutex_lock(&queue_lock);
+        vkQueueWaitIdle(command_queue->vulkan_queue);
+        pthread_mutex_unlock(&queue_lock);
+    }
+    for (unsigned i = 0; i < wsi.count; i++) {
+        if (wsi.images)
+            image_backing_release(wsi.images[i]);
+        if (wsi.ready && wsi.ready[i])
+            vkDestroySemaphore(vulkan.device, wsi.ready[i], NULL);
+    }
+    free(wsi.images);
+    free(wsi.ready);
+    wsi.images = NULL;
+    wsi.ready = NULL;
+    wsi.count = 0;
+    if (wsi.swap)
+        vkDestroySwapchainKHR(vulkan.device, wsi.swap, NULL);
+    wsi.swap = VK_NULL_HANDLE;
+    if (wsi.acquire)
+        vkDestroyFence(vulkan.device, wsi.acquire, NULL);
+    wsi.acquire = VK_NULL_HANDLE;
+}
+static void queue_destroy_presentation(struct xbox_command_queue *command_queue)
+{
+    pthread_mutex_lock(&present_lock);
+    if (wsi.owner == command_queue) {
+        queue_destroy_swapchain(command_queue);
+        if (wsi.surface)
+            vkDestroySurfaceKHR(vulkan.instance, wsi.surface, NULL);
+        memset(&wsi, 0, sizeof(wsi));
+    }
+    pthread_mutex_unlock(&present_lock);
+}
+static bool queue_create_swapchain(struct xbox_command_queue *command_queue)
+{
+    if (wsi.owner && wsi.owner != command_queue)
+        return false;
+    wsi.owner = command_queue;
+    if (!window_surface)
+        return false;
+    uint32_t w = 0, h = 0;
+    if (!window_surface(vulkan.instance, &wsi.surface, &w, &h) || !w || !h)
+        return false;
+    if (wsi.swap && wsi.window_w == w && wsi.window_h == h)
+        return true;
+    queue_destroy_swapchain(command_queue);
+    wsi.window_w = w;
+    wsi.window_h = h;
+    VkBool32 supports = 0;
+    if (!VK(vkGetPhysicalDeviceSurfaceSupportKHR(
+            vulkan.physical_device, vulkan.graphics_family, wsi.surface, &supports)) ||
+        !supports) {
+        fprintf(stderr, "[native] graphics family cannot present to SDL surface\n");
+        return false;
+    }
+    VkSurfaceCapabilitiesKHR caps;
+    if (!VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+            vulkan.physical_device, wsi.surface, &caps)) ||
+        !(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+        return false;
+    uint32_t n = 0;
+    if (!VK(vkGetPhysicalDeviceSurfaceFormatsKHR(vulkan.physical_device, wsi.surface, &n, NULL)) ||
+        !n)
+        return false;
+    VkSurfaceFormatKHR *formats = calloc(n, sizeof(*formats));
+    if (!formats)
+        return false;
+    if (!VK(vkGetPhysicalDeviceSurfaceFormatsKHR(
+            vulkan.physical_device, wsi.surface, &n, formats))) {
+        free(formats);
+        return false;
+    }
+    VkSurfaceFormatKHR f = formats[0];
+    for (unsigned i = 0; i < n; i++)
+        if (formats[i].format == VK_FORMAT_B8G8R8A8_UNORM ||
+            formats[i].format == VK_FORMAT_R8G8B8A8_UNORM) {
+            f = formats[i];
+            break;
+        }
+    free(formats);
+    if (f.format == VK_FORMAT_UNDEFINED)
+        f.format = VK_FORMAT_B8G8R8A8_UNORM;
+    VkExtent2D e = caps.currentExtent;
+    if (e.width == UINT32_MAX) {
+        e.width = w;
+        e.height = h;
+        if (e.width < caps.minImageExtent.width)
+            e.width = caps.minImageExtent.width;
+        if (e.width > caps.maxImageExtent.width)
+            e.width = caps.maxImageExtent.width;
+        if (e.height < caps.minImageExtent.height)
+            e.height = caps.minImageExtent.height;
+        if (e.height > caps.maxImageExtent.height)
+            e.height = caps.maxImageExtent.height;
+    }
+    if (!e.width || !e.height)
+        return false;
+    n = caps.minImageCount + 1;
+    if (caps.maxImageCount && n > caps.maxImageCount)
+        n = caps.maxImageCount;
+    VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    if (!(caps.supportedCompositeAlpha & alpha))
+        alpha = (VkCompositeAlphaFlagBitsKHR)(caps.supportedCompositeAlpha &
+                                              (~caps.supportedCompositeAlpha + 1));
+    VkSwapchainCreateInfoKHR ci = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+                                   .surface = wsi.surface,
+                                   .minImageCount = n,
+                                   .imageFormat = f.format,
+                                   .imageColorSpace = f.colorSpace,
+                                   .imageExtent = e,
+                                   .imageArrayLayers = 1,
+                                   .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                   .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                                   .preTransform = caps.currentTransform,
+                                   .compositeAlpha = alpha,
+                                   .presentMode = VK_PRESENT_MODE_FIFO_KHR,
+                                   .clipped = VK_TRUE};
+    if (!VK(vkCreateSwapchainKHR(vulkan.device, &ci, NULL, &wsi.swap)))
+        goto fail;
+    wsi.extent = e;
+    wsi.format = f.format;
+    if (!VK(vkGetSwapchainImagesKHR(vulkan.device, wsi.swap, &n, NULL)) || !n)
+        goto fail;
+    VkImage *images = calloc(n, sizeof(*images));
+    wsi.images = calloc(n, sizeof(*wsi.images));
+    wsi.ready = calloc(n, sizeof(*wsi.ready));
+    if (!images || !wsi.images || !wsi.ready) {
+        free(images);
+        goto fail;
+    }
+    if (!VK(vkGetSwapchainImagesKHR(vulkan.device, wsi.swap, &n, images))) {
+        free(images);
+        goto fail;
+    }
+    wsi.count = n;
+    for (unsigned i = 0; i < n; i++) {
+        struct vulkan_image_backing *im = calloc(1, sizeof(*im));
+        if (!im) {
+            free(images);
+            goto fail;
+        }
+        atomic_init(&im->refs, 1);
+        im->desc =
+            (struct vulkan_image_desc){.width = e.width,
+                                       .height = e.height,
+                                       .format = f.format == VK_FORMAT_B8G8R8A8_UNORM ? 87 : 28,
+                                       .flags = 1,
+                                       .levels = 1,
+                                       .layers = 1,
+                                       .samples = 1};
+        im->format = f.format;
+        im->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        im->image = images[i];
+        im->swap = true;
+        wsi.images[i] = im;
+        im->attachment = image_backing_create_view(im, (VkComponentMapping){0, 0, 0, 0});
+        VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        if (!im->attachment || !VK(vkCreateSemaphore(vulkan.device, &si, NULL, &wsi.ready[i]))) {
+            free(images);
+            goto fail;
+        }
+    }
+    free(images);
+    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (!VK(vkCreateFence(vulkan.device, &fi, NULL, &wsi.acquire)))
+        goto fail;
+    fprintf(stderr, "[native] Vulkan swapchain %ux%u images=%u\n", e.width, e.height, n);
+    return true;
+fail:
+    queue_destroy_swapchain(command_queue);
+    return false;
+}
+static bool queue_present_vulkan(struct xbox_command_queue *command_queue,
+                                 struct vulkan_image_backing *image)
+{
+    if (!command_queue || command_queue->desc.base.type != 0 || !image || image->desc.samples > 1)
+        return false;
+    pthread_mutex_lock(&present_lock);
+    bool ok = false;
+    if (!queue_create_swapchain(command_queue))
+        goto out;
+    uint32_t index;
+    VkResult vr = vkAcquireNextImageKHR(
+        vulkan.device, wsi.swap, UINT64_MAX, VK_NULL_HANDLE, wsi.acquire, &index);
+    if (vr == VK_ERROR_OUT_OF_DATE_KHR) {
+        queue_destroy_swapchain(command_queue);
+        goto out;
+    }
+    if (vr != VK_SUCCESS && vr != VK_SUBOPTIMAL_KHR)
+        goto out;
+    if (!VK(vkWaitForFences(vulkan.device, 1, &wsi.acquire, VK_TRUE, UINT64_MAX)) ||
+        !VK(vkResetFences(vulkan.device, 1, &wsi.acquire)))
+        goto reset;
+    struct vulkan_command_segment *r = command_segment_create(0);
+    if (!r)
+        goto reset;
+    struct vulkan_upload_slice b = command_segment_upload(r, 256);
+    struct vulkan_draw_parameters d = {
+        .target = wsi.images[index],
+        .textures = {{image, 0}},
+        .vb = b,
+        .constants = b,
+        .mode = 12,
+        .blend = 2,
+        .topology = 4,
+        .count = 3,
+        .instances = 1,
+        .viewport = {0, 0, (float)wsi.extent.width, (float)wsi.extent.height, 0, 1},
+        .scissor = {0, 0, (int32_t)wsi.extent.width, (int32_t)wsi.extent.height}};
+    vulkan_image_barrier(
+        r->command_buffer, d.target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    ok = vulkan_record_draw(r, &d);
+    if (ok) {
+        command_segment_end_rendering(r);
+        vulkan_image_barrier(
+            r->command_buffer, d.target, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        ok = command_segment_close(r) &&
+             queue_submit_segment_with_signal(command_queue, r, wsi.ready[index]);
+    }
+    command_segment_release(r);
+    if (!ok)
+        goto reset;
+    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+                           .waitSemaphoreCount = 1,
+                           .pWaitSemaphores = &wsi.ready[index],
+                           .swapchainCount = 1,
+                           .pSwapchains = &wsi.swap,
+                           .pImageIndices = &index};
+    pthread_mutex_lock(&queue_lock);
+    vr = vkQueuePresentKHR(command_queue->vulkan_queue, &pi);
+    pthread_mutex_unlock(&queue_lock);
+    if (vr == VK_ERROR_OUT_OF_DATE_KHR || vr == VK_SUBOPTIMAL_KHR) {
+        queue_destroy_swapchain(command_queue);
+        ok = vr == VK_SUBOPTIMAL_KHR;
+    } else
+        ok = vr == VK_SUCCESS;
+    goto out;
+reset:
+    queue_destroy_swapchain(command_queue);
+    ok = false;
+out:
+    pthread_mutex_unlock(&present_lock);
+    return ok;
+}
+
 static void *queue_worker_main(void *arg);
 static void queue_job_free(struct queue_job *job);
-static void queue_publish_present(struct xbox_command_queue *,struct ng_image *);
+static void queue_publish_present(struct xbox_command_queue *, struct vulkan_image_backing *);
 
-static bool queue_enqueue(struct xbox_command_queue *queue,struct queue_job *job)
+static bool queue_enqueue(struct xbox_command_queue *queue, struct queue_job *job)
 {
     pthread_mutex_lock(&queue->work_lock);
-    if(queue->work_stop||queue->work_count>=4096||job->bytes>512u*1024u*1024u-queue->work_bytes){pthread_mutex_unlock(&queue->work_lock);return false;}
-    if(queue->work_tail)queue->work_tail->next=job;else queue->work_head=job;
-    queue->work_tail=job;queue->work_count++;queue->work_bytes+=job->bytes;
+    if (queue->work_stop || queue->work_count >= 4096 ||
+        job->bytes > 512u * 1024u * 1024u - queue->work_bytes) {
+        pthread_mutex_unlock(&queue->work_lock);
+        return false;
+    }
+    if (queue->work_tail)
+        queue->work_tail->next = job;
+    else
+        queue->work_head = job;
+    queue->work_tail = job;
+    queue->work_count++;
+    queue->work_bytes += job->bytes;
     pthread_cond_signal(&queue->work_ready);
     pthread_mutex_unlock(&queue->work_lock);
     return true;
@@ -572,11 +2985,14 @@ static bool queue_enqueue(struct xbox_command_queue *queue,struct queue_job *job
 static void native_queue_destroy(struct com_object *object)
 {
     struct xbox_command_queue *queue = (struct xbox_command_queue *)object;
-    pthread_mutex_lock(&queue->work_lock);queue->work_stop=true;
-    pthread_cond_signal(&queue->work_ready);pthread_mutex_unlock(&queue->work_lock);
-    pthread_join(queue->worker,NULL);
-    pthread_cond_destroy(&queue->work_ready);pthread_mutex_destroy(&queue->work_lock);
-    ng_queue_destroy(queue->native);
+    pthread_mutex_lock(&queue->work_lock);
+    queue->work_stop = true;
+    pthread_cond_signal(&queue->work_ready);
+    pthread_mutex_unlock(&queue->work_lock);
+    pthread_join(queue->worker, NULL);
+    pthread_cond_destroy(&queue->work_ready);
+    pthread_mutex_destroy(&queue->work_lock);
+    queue_destroy_vulkan_state(queue);
 }
 
 struct xbox_fence {
@@ -602,61 +3018,59 @@ _Static_assert(offsetof(struct xbox_command_allocator, base) == 0, "COM base off
 
 #define GPU_TIMESTAMP_FREQUENCY UINT64_C(1000000000)
 
-static int32_t PE_MS_ABI queue_get_timestamp_frequency(
-    struct xbox_command_queue *queue,
-    uint64_t *frequency)
+static int32_t PE_MS_ABI queue_get_timestamp_frequency(struct xbox_command_queue *queue,
+                                                       uint64_t *frequency)
 {
     if (!frequency)
         PATCH_RETURN_ERROR(E_POINTER);
 
     *frequency = GPU_TIMESTAMP_FREQUENCY;
 
-    log_info(
-        "D3D12CommandQueue::GetTimestampFrequency: "
-        "caller=%p queue=%p frequency=%llu",
-        __builtin_return_address(0),
-        (void *)queue,
-        (unsigned long long)*frequency
-    );
+    log_info("D3D12CommandQueue::GetTimestampFrequency: "
+             "caller=%p queue=%p frequency=%llu",
+             __builtin_return_address(0),
+             (void *)queue,
+             (unsigned long long)*frequency);
 
     return S_OK;
 }
 
 struct xbox_command_list;
 
-static void PE_MS_ABI queue_execute_command_lists_x(
-    struct xbox_command_queue *queue,
-    uint32_t count,
-    struct xbox_command_list *const *lists,
-    uint64_t frame_token,
-    uint32_t flags);
+static void PE_MS_ABI queue_execute_command_lists_x(struct xbox_command_queue *queue,
+                                                    uint32_t count,
+                                                    struct xbox_command_list *const *lists,
+                                                    uint64_t frame_token,
+                                                    uint32_t flags);
 
-static int32_t PE_MS_ABI fence_signal(
-    struct xbox_fence *fence,
-    uint64_t value);
+static int32_t PE_MS_ABI fence_signal(struct xbox_fence *fence, uint64_t value);
 
-static int32_t PE_MS_ABI queue_signal(
-    struct xbox_command_queue *queue,
-    struct xbox_fence *fence,
-    uint64_t value)
+static int32_t PE_MS_ABI queue_signal(struct xbox_command_queue *queue,
+                                      struct xbox_fence *fence,
+                                      uint64_t value)
 {
     if (!fence)
         PATCH_RETURN_ERROR(E_POINTER);
 
-    log_info(
-        "D3D12CommandQueue::Signal: "
-        "caller=%p queue=%p fence=%p value=%llu",
-        __builtin_return_address(0),
-        (void *)queue,
-        (void *)fence,
-        (unsigned long long)value
-    );
+    log_info("D3D12CommandQueue::Signal: "
+             "caller=%p queue=%p fence=%p value=%llu",
+             __builtin_return_address(0),
+             (void *)queue,
+             (void *)fence,
+             (unsigned long long)value);
 
-    struct queue_job *job=calloc(1,sizeof(*job));
-    if(!job)return E_OUTOFMEMORY;
-    job->kind=QUEUE_JOB_SIGNAL;job->bytes=sizeof(*job);job->fence=fence;job->fence_value=value;
+    struct queue_job *job = calloc(1, sizeof(*job));
+    if (!job)
+        return E_OUTOFMEMORY;
+    job->kind = QUEUE_JOB_SIGNAL;
+    job->bytes = sizeof(*job);
+    job->fence = fence;
+    job->fence_value = value;
     com_add_ref(&fence->base);
-    if(!queue_enqueue(queue,job)){queue_job_free(job);return E_FAIL;}
+    if (!queue_enqueue(queue, job)) {
+        queue_job_free(job);
+        return E_FAIL;
+    }
     return S_OK;
 }
 
@@ -682,14 +3096,12 @@ struct xbox_present_plane {
     uint32_t padding3;
 };
 
-_Static_assert(sizeof(struct xbox_present_plane) == 0x48,
-               "Invalid presentation plane layout");
+_Static_assert(sizeof(struct xbox_present_plane) == 0x48, "Invalid presentation plane layout");
 
-static int32_t PE_MS_ABI queue_present_x(
-    struct xbox_command_queue *queue,
-    uint32_t plane_count,
-    const struct xbox_present_plane *planes,
-    const void *parameters);
+static int32_t PE_MS_ABI queue_present_x(struct xbox_command_queue *queue,
+                                         uint32_t plane_count,
+                                         const struct xbox_present_plane *planes,
+                                         const void *parameters);
 
 /* Queue #31: software GPU page mappings, independent of the registered
  * page-pool handle. The ABI supplies the pool base and page count directly. */
@@ -721,8 +3133,8 @@ struct xbox_page_mapping {
 
 static pthread_mutex_t page_mapping_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static size_t page_mapping_slot(struct xbox_page_mapping *table, size_t capacity,
-                                uint64_t destination)
+static size_t
+page_mapping_slot(struct xbox_page_mapping *table, size_t capacity, uint64_t destination)
 {
     uint64_t hash = destination >> 16;
     hash ^= hash >> 30;
@@ -780,19 +3192,20 @@ static bool page_mapping_read(void *out, uint64_t address, size_t size)
     return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)size;
 }
 
-static void device_destroy_page_mappings(struct com_object *object)
+static void device_destroy(struct com_object *object)
 {
     struct xbox_device *device = (struct xbox_device *)object;
     free(device->mappings);
+    pthread_mutex_destroy(&device->resource_lock);
 }
 
-static void PE_MS_ABI queue_copy_page_mappings_batch_x(
-    struct xbox_command_queue *queue,
-    uint32_t batch_count,
-    const struct xbox_page_mapping_batch *batches,
-    uint64_t pool,
-    uint32_t pool_pages,
-    uint32_t flags)
+static void PE_MS_ABI
+queue_copy_page_mappings_batch_x(struct xbox_command_queue *queue,
+                                 uint32_t batch_count,
+                                 const struct xbox_page_mapping_batch *batches,
+                                 uint64_t pool,
+                                 uint32_t pool_pages,
+                                 uint32_t flags)
 {
     struct xbox_device *device = (struct xbox_device *)queue->base.parent;
     struct xbox_page_mapping *updates = NULL;
@@ -802,8 +3215,13 @@ static void PE_MS_ABI queue_copy_page_mappings_batch_x(
     log_info("D3D12CommandQueue::CopyPageMappingsBatchX: "
              "caller=%p queue=%p batches=%u descriptors=%p "
              "pool=0x%llx pool_pages=%u flags=0x%x",
-             __builtin_return_address(0), (void *)queue, batch_count,
-             (const void *)batches, (unsigned long long)pool, pool_pages, flags);
+             __builtin_return_address(0),
+             (void *)queue,
+             batch_count,
+             (const void *)batches,
+             (unsigned long long)pool,
+             pool_pages,
+             flags);
 
     if (!batch_count)
         return;
@@ -849,17 +3267,20 @@ static void PE_MS_ABI queue_copy_page_mappings_batch_x(
 
             log_dbg("CopyPageMappingsBatchX: batch=%u range=%u "
                     "dst=0x%llx kind=%u start=%u count=%u",
-                    i, j, (unsigned long long)dst,
-                    range.kind, range.start, range.count);
+                    i,
+                    j,
+                    (unsigned long long)dst,
+                    range.kind,
+                    range.start,
+                    range.count);
 
             if (!range.count || range.kind == 3) {
                 dst += bytes;
                 continue;
             }
 
-            if (range.kind <= 1 &&
-                (!pool || range.start >= pool_pages ||
-                 (range.kind == 0 && range.count > pool_pages - range.start))) {
+            if (range.kind <= 1 && (!pool || range.start >= pool_pages ||
+                                    (range.kind == 0 && range.count > pool_pages - range.start))) {
                 failure = "pool range out of bounds";
                 goto fail;
             }
@@ -882,8 +3303,8 @@ static void PE_MS_ABI queue_copy_page_mappings_batch_x(
             for (uint32_t k = 0; k < range.count; ++k) {
                 uint64_t source = 0;
                 if (range.kind <= 1)
-                    source = pool + ((uint64_t)range.start +
-                              (range.kind == 0 ? k : 0)) * XBOX_GPU_PAGE_SIZE;
+                    source = pool + ((uint64_t)range.start + (range.kind == 0 ? k : 0)) *
+                                        XBOX_GPU_PAGE_SIZE;
 
                 updates[used++] = (struct xbox_page_mapping){dst, source};
                 dst += XBOX_GPU_PAGE_SIZE;
@@ -902,9 +3323,8 @@ static void PE_MS_ABI queue_copy_page_mappings_batch_x(
     size_t mapped = 0, unmapped = 0;
     for (size_t i = 0; i < used; ++i) {
         struct xbox_page_mapping entry = updates[i];
-        size_t slot = page_mapping_slot(device->mappings,
-                                       device->mapping_capacity,
-                                       entry.destination);
+        size_t slot =
+            page_mapping_slot(device->mappings, device->mapping_capacity, entry.destination);
         if (!device->mappings[slot].destination)
             ++device->mapping_count;
 
@@ -921,7 +3341,10 @@ static void PE_MS_ABI queue_copy_page_mappings_batch_x(
 
     log_info("CopyPageMappingsBatchX: mapped=%zu unmapped=%zu "
              "preserved=%zu tracked=%zu (software map only)",
-             mapped, unmapped, pages - used, total);
+             mapped,
+             unmapped,
+             pages - used,
+             total);
     return;
 
 fail:
@@ -932,24 +3355,45 @@ fail:
 
 static int32_t create_queue(struct xbox_device *device,
                             const struct d3d12_command_queue_desc_x *desc,
-                            bool is_extended, const uint8_t *iid, void **out)
+                            bool is_extended,
+                            const uint8_t *iid,
+                            void **out)
 {
     log_iid("CreateCommandQueue", iid);
     if (!iid_equal(iid, queue_iid))
         PATCH_RETURN_WARN(E_NOINTERFACE);
 
-    struct xbox_command_queue *queue = (struct xbox_command_queue *)
-        com_create(sizeof(*queue), "CommandQueue", queue_iid, &device->base, true);
+    struct xbox_command_queue *queue = (struct xbox_command_queue *)com_create(
+        sizeof(*queue), "CommandQueue", queue_iid, &device->base, true);
     if (queue == NULL)
         PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     queue->desc = *desc;
     queue->is_extended = is_extended;
-    queue->native=ng_queue_create(desc->base.type);
-    if(!queue->native){com_release(&queue->base);return E_FAIL;}
-    if(pthread_mutex_init(&queue->work_lock,NULL)!=0){ng_queue_destroy(queue->native);com_release(&queue->base);return E_FAIL;}
-    if(pthread_cond_init(&queue->work_ready,NULL)!=0){pthread_mutex_destroy(&queue->work_lock);ng_queue_destroy(queue->native);com_release(&queue->base);return E_FAIL;}
-    if(pthread_create(&queue->worker,NULL,queue_worker_main,queue)!=0){pthread_cond_destroy(&queue->work_ready);pthread_mutex_destroy(&queue->work_lock);ng_queue_destroy(queue->native);com_release(&queue->base);return E_FAIL;}
+    queue->vulkan_queue =
+        queue_type_supported(desc->base.type) ? device->vulkan->graphics_queue : VK_NULL_HANDLE;
+    if (!queue->vulkan_queue) {
+        com_release(&queue->base);
+        return E_FAIL;
+    }
+    if (pthread_mutex_init(&queue->work_lock, NULL) != 0) {
+        queue_destroy_vulkan_state(queue);
+        com_release(&queue->base);
+        return E_FAIL;
+    }
+    if (pthread_cond_init(&queue->work_ready, NULL) != 0) {
+        pthread_mutex_destroy(&queue->work_lock);
+        queue_destroy_vulkan_state(queue);
+        com_release(&queue->base);
+        return E_FAIL;
+    }
+    if (pthread_create(&queue->worker, NULL, queue_worker_main, queue) != 0) {
+        pthread_cond_destroy(&queue->work_ready);
+        pthread_mutex_destroy(&queue->work_lock);
+        queue_destroy_vulkan_state(queue);
+        com_release(&queue->base);
+        return E_FAIL;
+    }
     queue->base.destroy = native_queue_destroy;
 
     COM_METHOD(&queue->base, 16, queue_signal);
@@ -963,9 +3407,10 @@ static int32_t create_queue(struct xbox_device *device,
     return S_OK;
 }
 
-static int32_t PE_MS_ABI device_create_command_queue(
-    struct xbox_device *device, const struct d3d12_command_queue_desc *desc,
-    const uint8_t *iid, void **out)
+static int32_t PE_MS_ABI device_create_command_queue(struct xbox_device *device,
+                                                     const struct d3d12_command_queue_desc *desc,
+                                                     const uint8_t *iid,
+                                                     void **out)
 {
     if (out == NULL)
         PATCH_RETURN_ERROR(E_POINTER);
@@ -973,17 +3418,23 @@ static int32_t PE_MS_ABI device_create_command_queue(
     if (desc == NULL || iid == NULL)
         PATCH_RETURN_ERROR(E_POINTER);
 
-    log_info("D3D12Device::CreateCommandQueue: caller=%p type=%u priority=%d flags=0x%x node_mask=0x%x",
-             __builtin_return_address(0), desc->type, desc->priority,
-             desc->flags, desc->node_mask);
+    log_info(
+        "D3D12Device::CreateCommandQueue: caller=%p type=%u priority=%d flags=0x%x node_mask=0x%x",
+        __builtin_return_address(0),
+        desc->type,
+        desc->priority,
+        desc->flags,
+        desc->node_mask);
 
     struct d3d12_command_queue_desc_x full = {.base = *desc};
     return create_queue(device, &full, false, iid, out);
 }
 
-static int32_t PE_MS_ABI device_create_command_queue_x(
-    struct xbox_device *device, const struct d3d12_command_queue_desc_x *desc,
-    const uint8_t *iid, void **out)
+static int32_t PE_MS_ABI
+device_create_command_queue_x(struct xbox_device *device,
+                              const struct d3d12_command_queue_desc_x *desc,
+                              const uint8_t *iid,
+                              void **out)
 {
     if (out == NULL)
         PATCH_RETURN_ERROR(E_POINTER);
@@ -991,11 +3442,18 @@ static int32_t PE_MS_ABI device_create_command_queue_x(
     if (desc == NULL || iid == NULL)
         PATCH_RETURN_ERROR(E_POINTER);
 
-    log_info("D3D12Device::CreateCommandQueueX: caller=%p type=%u priority=%d flags=0x%x node_mask=0x%x "
-             "extended=[0x%x, 0x%x, 0x%x, 0x%x]",
-             __builtin_return_address(0), desc->base.type, desc->base.priority,
-             desc->base.flags, desc->base.node_mask, desc->extended[0],
-             desc->extended[1], desc->extended[2], desc->extended[3]);
+    log_info(
+        "D3D12Device::CreateCommandQueueX: caller=%p type=%u priority=%d flags=0x%x node_mask=0x%x "
+        "extended=[0x%x, 0x%x, 0x%x, 0x%x]",
+        __builtin_return_address(0),
+        desc->base.type,
+        desc->base.priority,
+        desc->base.flags,
+        desc->base.node_mask,
+        desc->extended[0],
+        desc->extended[1],
+        desc->extended[2],
+        desc->extended[3]);
     return create_queue(device, desc, true, iid, out);
 }
 
@@ -1007,37 +3465,35 @@ static uint64_t PE_MS_ABI fence_get_completed_value(struct xbox_fence *fence)
 static int32_t PE_MS_ABI fence_signal(struct xbox_fence *fence, uint64_t value)
 {
     atomic_store(&fence->value, value);
-    log_dbg("D3D12Fence::Signal: fence=%p value=%llu", (void *)fence,
-            (unsigned long long)value);
+    log_dbg("D3D12Fence::Signal: fence=%p value=%llu", (void *)fence, (unsigned long long)value);
     return S_OK;
 }
 
-static void *PE_MS_ABI fence_get_completed_value_address_x(
-    struct xbox_fence *fence,
-    uint64_t target,
-    const void *descriptor,
-    uint32_t flags)
+static void *PE_MS_ABI fence_get_completed_value_address_x(struct xbox_fence *fence,
+                                                           uint64_t target,
+                                                           const void *descriptor,
+                                                           uint32_t flags)
 {
-    log_info(
-        "D3D12Fence::GetCompletedValueAddressX: "
-        "caller=%p fence=%p target=%llu "
-        "completed=%llu address=%p "
-        "descriptor=%p flags=0x%x",
-        __builtin_return_address(0),
-        (void *)fence,
-        (unsigned long long)target,
-        (unsigned long long)atomic_load(&fence->value),
-        (void *)&fence->value,
-        descriptor,
-        flags
-    );
+    log_info("D3D12Fence::GetCompletedValueAddressX: "
+             "caller=%p fence=%p target=%llu "
+             "completed=%llu address=%p "
+             "descriptor=%p flags=0x%x",
+             __builtin_return_address(0),
+             (void *)fence,
+             (unsigned long long)target,
+             (unsigned long long)atomic_load(&fence->value),
+             (void *)&fence->value,
+             descriptor,
+             flags);
 
     return &fence->value;
 }
 
-static int32_t PE_MS_ABI device_create_fence(
-    struct xbox_device *device, uint64_t initial_value, uint32_t flags,
-    const uint8_t *iid, void **out)
+static int32_t PE_MS_ABI device_create_fence(struct xbox_device *device,
+                                             uint64_t initial_value,
+                                             uint32_t flags,
+                                             const uint8_t *iid,
+                                             void **out)
 {
     if (out == NULL)
         PATCH_RETURN_ERROR(E_POINTER);
@@ -1047,12 +3503,14 @@ static int32_t PE_MS_ABI device_create_fence(
 
     log_iid("CreateFence", iid);
     log_info("D3D12Device::CreateFence: caller=%p initial_value=%llu flags=0x%x",
-             __builtin_return_address(0), (unsigned long long)initial_value, flags);
+             __builtin_return_address(0),
+             (unsigned long long)initial_value,
+             flags);
     if (!iid_equal(iid, fence_iid))
         PATCH_RETURN_WARN(E_NOINTERFACE);
 
-    struct xbox_fence *fence = (struct xbox_fence *)
-        com_create(sizeof(*fence), "Fence", fence_iid, &device->base, true);
+    struct xbox_fence *fence =
+        (struct xbox_fence *)com_create(sizeof(*fence), "Fence", fence_iid, &device->base, true);
     if (fence == NULL)
         PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
@@ -1067,37 +3525,56 @@ static int32_t PE_MS_ABI device_create_fence(
     return S_OK;
 }
 
-/*
- * Delegate standard root-signature serialization to vkd3d-utils.
- * Its Windows ABI also applies to the returned ID3DBlob interfaces.
- * The patch module keeps the linked library loaded while guest code runs.
+/* Standalone Win64 root-signature serialization for the guest metadata API.
+ * No PC graphics runtime is involved. DXBC wrapper + RTS0 v1.0/1.1 payload.
+ * The rendering backend uses its own VkPipelineLayout for replacement shaders.
  */
-static int32_t PE_MS_ABI serialize_versioned_root_signature(
-    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc,
-    ID3DBlob **blob,
-    ID3DBlob **diagnostic)
-{
-    if (diagnostic != NULL)
-        *diagnostic = NULL;
-
-    if (blob == NULL)
-        PATCH_RETURN_ERROR(E_POINTER);
-
-    *blob = NULL;
-    if (desc == NULL)
-        PATCH_RETURN_ERROR(E_INVALIDARG);
-
-    HRESULT result = D3D12SerializeVersionedRootSignature(desc, blob, diagnostic);
-
-    if (result < 0)
-        PATCH_LOG(err, "D3D12SerializeVersionedRootSignature: caller=%p HRESULT %#x, blob %p",
-                  __builtin_return_address(0), (unsigned)result, (void *)*blob);
-    else
-        log_dbg("D3D12SerializeVersionedRootSignature: HRESULT %#x, blob %p",
-                (unsigned)result, (void *)*blob);
-
-    return result;
+struct rs_guest_desc { uint32_t version,pad,count,pad2; const void *params; uint32_t samplers,pad3; const uint32_t *static_samplers; uint32_t flags,pad4; };
+struct rs_guest_param { uint32_t type,pad; union { struct {uint32_t count,pad; const uint32_t *ranges;} table; uint32_t words[4]; } u; uint32_t visibility,pad2; };
+_Static_assert(sizeof(struct rs_guest_param)==32,"root parameter ABI");
+_Static_assert(sizeof(struct rs_guest_desc)==48,"versioned root desc ABI");
+struct rs_blob;
+struct rs_blob_vtable { int32_t (PE_MS_ABI *query)(struct rs_blob *,const void *,void **); uint32_t (PE_MS_ABI *add)(struct rs_blob *); uint32_t (PE_MS_ABI *release)(struct rs_blob *); void *(PE_MS_ABI *pointer)(struct rs_blob *); size_t (PE_MS_ABI *size)(struct rs_blob *); };
+struct rs_blob {const struct rs_blob_vtable *vtable; atomic_uint refs; size_t length; uint32_t data[];};
+static uint32_t PE_MS_ABI rs_add(struct rs_blob *b){return atomic_fetch_add(&b->refs,1)+1;}
+static uint32_t PE_MS_ABI rs_release(struct rs_blob *b){unsigned n=atomic_fetch_sub(&b->refs,1)-1;if(!n)free(b);return n;}
+static int32_t PE_MS_ABI rs_query(struct rs_blob *b,const void *iid,void **out){static const uint8_t unknown[16]={0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};static const uint8_t blob[16]={0x08,0xfb,0xa5,0x8b,0x95,0x51,0xe2,0x40,0xac,0x58,0x0d,0x98,0x9c,0x3a,0x01,0x02};if(!out)return E_POINTER;*out=NULL;if(!iid||(!iid_equal(iid,unknown)&&!iid_equal(iid,blob)))return E_NOINTERFACE;*out=b;rs_add(b);return S_OK;}
+static void *PE_MS_ABI rs_pointer(struct rs_blob *b){return b->data;}
+static size_t PE_MS_ABI rs_size(struct rs_blob *b){return b->length;}
+static const struct rs_blob_vtable rs_vtable={rs_query,rs_add,rs_release,rs_pointer,rs_size};
+/* Standard MD5 compression, with DXBC container's different final padding.
+ * DWORDs in these containers are little-endian (the loader is x86-64 only). */
+static void rs_hash_block(uint32_t state[4],const uint8_t bytes[64]){
+    static const uint32_t k[64]={
+        0xd76aa478u,0xe8c7b756u,0x242070dbu,0xc1bdceeeu,0xf57c0fafu,0x4787c62au,0xa8304613u,0xfd469501u,
+        0x698098d8u,0x8b44f7afu,0xffff5bb1u,0x895cd7beu,0x6b901122u,0xfd987193u,0xa679438eu,0x49b40821u,
+        0xf61e2562u,0xc040b340u,0x265e5a51u,0xe9b6c7aau,0xd62f105du,0x02441453u,0xd8a1e681u,0xe7d3fbc8u,
+        0x21e1cde6u,0xc33707d6u,0xf4d50d87u,0x455a14edu,0xa9e3e905u,0xfcefa3f8u,0x676f02d9u,0x8d2a4c8au,
+        0xfffa3942u,0x8771f681u,0x6d9d6122u,0xfde5380cu,0xa4beea44u,0x4bdecfa9u,0xf6bb4b60u,0xbebfbc70u,
+        0x289b7ec6u,0xeaa127fau,0xd4ef3085u,0x04881d05u,0xd9d4d039u,0xe6db99e5u,0x1fa27cf8u,0xc4ac5665u,
+        0xf4292244u,0x432aff97u,0xab9423a7u,0xfc93a039u,0x655b59c3u,0x8f0ccc92u,0xffeff47du,0x85845dd1u,
+        0x6fa87e4fu,0xfe2ce6e0u,0xa3014314u,0x4e0811a1u,0xf7537e82u,0xbd3af235u,0x2ad7d2bbu,0xeb86d391u,
+    };static const unsigned shifts[4][4]={{7,12,17,22},{5,9,14,20},{4,11,16,23},{6,10,15,21}};uint32_t w[16];memcpy(w,bytes,64);uint32_t a=state[0],b=state[1],c=state[2],d=state[3];
+    for(unsigned i=0;i<64;i++){uint32_t f;unsigned g;if(i<16){f=(b&c)|(~b&d);g=i;}else if(i<32){f=(d&b)|(~d&c);g=(5*i+1)%16;}else if(i<48){f=b^c^d;g=(3*i+5)%16;}else{f=c^(b|~d);g=(7*i)%16;}uint32_t t=a+f+k[i]+w[g];unsigned s=shifts[i/16][i%4];a=d;d=c;c=b;b+=(t<<s)|(t>>(32-s));}state[0]+=a;state[1]+=b;state[2]+=c;state[3]+=d;
 }
+static void rs_hash(const uint8_t *p,size_t n,uint32_t out[4]){uint32_t bits=(uint32_t)n*8,state[4]={0x67452301,0xefcdab89,0x98badcfe,0x10325476};while(n>=64){rs_hash_block(state,p);p+=64;n-=64;}uint8_t block[64]={0};if(n>=56){memcpy(block,p,n);block[n]=0x80;rs_hash_block(state,block);memset(block,0,64);}else{memcpy(block+4,p,n);block[4+n]=0x80;}uint32_t end=(bits>>2)|1u;memcpy(block,&bits,4);memcpy(block+60,&end,4);rs_hash_block(state,block);memcpy(out,state,16);}
+static int32_t PE_MS_ABI serialize_versioned_root_signature(const struct rs_guest_desc *d,struct rs_blob **out,struct rs_blob **diagnostic){
+    if(diagnostic)*diagnostic=NULL;
+    if(!out)return E_POINTER;
+    *out=NULL;
+    if(!d||(d->version!=1&&d->version!=2)||d->count>64||d->samplers>2048||(d->count&&!d->params)||(d->samplers&&!d->static_samplers))return E_INVALIDARG;
+    const struct rs_guest_param *params=d->params;unsigned range_words=d->version==1?5:6;size_t words=6+3*d->count;
+    for(unsigned i=0;i<d->count;i++){const struct rs_guest_param *p=params+i;if(p->type>4)return E_INVALIDARG;if(p->type==0){if(p->u.table.count>65536||(p->u.table.count&&!p->u.table.ranges))return E_INVALIDARG;words+=2+(size_t)p->u.table.count*range_words;}else words+=p->type==1||d->version==2?3:2;}
+    size_t sampler_off=words;words+=(size_t)d->samplers*13;if(words>SIZE_MAX/4-11||words>16u*1024u*1024u/4)return E_INVALIDARG;
+    size_t bytes=(words+11)*4;struct rs_blob *b=calloc(1,sizeof(*b)+bytes);if(!b)return E_OUTOFMEMORY;b->vtable=&rs_vtable;atomic_init(&b->refs,1);b->length=bytes;
+    uint32_t *h=b->data,*r=h+11;h[0]=0x43425844;h[5]=1;h[6]=(uint32_t)bytes;h[7]=1;h[8]=36;h[9]=0x30535452;h[10]=(uint32_t)words*4;
+    r[0]=d->version;r[1]=d->count;r[2]=24;r[3]=d->samplers;r[4]=(uint32_t)sampler_off*4;r[5]=d->flags;
+    size_t cursor=6+3*d->count;for(unsigned i=0;i<d->count;i++){const struct rs_guest_param *p=params+i;uint32_t *head=r+6+i*3;head[0]=p->type;head[1]=p->visibility;head[2]=(uint32_t)cursor*4;if(p->type==0){r[cursor++]=p->u.table.count;r[cursor]=(uint32_t)(cursor+1)*4;cursor++;size_t n=(size_t)p->u.table.count*range_words;if(n)memcpy(r+cursor,p->u.table.ranges,n*4);cursor+=n;}else{unsigned n=p->type==1||d->version==2?3:2;memcpy(r+cursor,p->u.words,n*4);cursor+=n;}}
+    if(d->samplers)memcpy(r+sampler_off,d->static_samplers,(size_t)d->samplers*52);
+    rs_hash((uint8_t *)h+20,bytes-20,h+1);
+    *out=b;return S_OK;
+}
+
 
 /* The caller releases the serializer blob after creation. Retain our own copy
  * of the root-signature chunk for pipeline creation and future translation. */
@@ -1114,11 +3591,30 @@ static uint32_t blob_word(const uint8_t *bytes)
     return value;
 }
 
-static int32_t PE_MS_ABI device_create_root_signature(struct xbox_device *device, uint32_t mask, const uint8_t *bytes, size_t size, const uint8_t *iid, void **out)
+static int32_t PE_MS_ABI device_create_root_signature(struct xbox_device *device,
+                                                      uint32_t mask,
+                                                      const uint8_t *bytes,
+                                                      size_t size,
+                                                      const uint8_t *iid,
+                                                      void **out)
 {
     static const uint8_t signature_iid[] = {
-        0x66, 0x6b, 0x4a, 0xc5, 0xdf, 0x72, 0xe8, 0x4e,
-        0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14,
+        0x66,
+        0x6b,
+        0x4a,
+        0xc5,
+        0xdf,
+        0x72,
+        0xe8,
+        0x4e,
+        0x8b,
+        0xe5,
+        0xa9,
+        0x46,
+        0xa1,
+        0x42,
+        0x92,
+        0x14,
     };
 
     if (out == NULL)
@@ -1132,7 +3628,8 @@ static int32_t PE_MS_ABI device_create_root_signature(struct xbox_device *device
         PATCH_RETURN_WARN(E_NOINTERFACE);
 
     if (mask > 1 || size < 36 || size > SIZE_MAX - sizeof(struct xbox_root_signature) ||
-        memcmp(bytes, "DXBC", 4) != 0 || blob_word(bytes + 24) != size || blob_word(bytes + 28) != 1)
+        memcmp(bytes, "DXBC", 4) != 0 || blob_word(bytes + 24) != size ||
+        blob_word(bytes + 28) != 1)
         PATCH_RETURN_ERROR(E_INVALIDARG);
 
     size_t chunk = blob_word(bytes + 32);
@@ -1141,7 +3638,8 @@ static int32_t PE_MS_ABI device_create_root_signature(struct xbox_device *device
         blob_word(bytes + chunk + 4) != size - chunk - 8 || size - chunk - 8 < 24)
         PATCH_RETURN_ERROR(E_INVALIDARG);
 
-    struct xbox_root_signature *signature = (struct xbox_root_signature *)com_create(sizeof(*signature) + size, "RootSignature", iid, &device->base, false);
+    struct xbox_root_signature *signature = (struct xbox_root_signature *)com_create(
+        sizeof(*signature) + size, "RootSignature", iid, &device->base, false);
 
     if (signature == NULL)
         PATCH_RETURN_ERROR(E_OUTOFMEMORY);
@@ -1173,11 +3671,29 @@ struct xbox_command_signature {
 
 /* These single-operation signatures need no root parameters. Their descriptors
  * live on the guest stack, so retain the semantic fields in the COM object. */
-static int32_t PE_MS_ABI device_create_command_signature(struct xbox_device *device, const struct command_signature_desc *desc, void *root_signature, const uint8_t *iid, void **out)
+static int32_t PE_MS_ABI device_create_command_signature(struct xbox_device *device,
+                                                         const struct command_signature_desc *desc,
+                                                         void *root_signature,
+                                                         const uint8_t *iid,
+                                                         void **out)
 {
     static const uint8_t signature_iid[] = {
-        0x7c, 0x79, 0x6a, 0xc3, 0x80, 0xec, 0x0a, 0x4f,
-        0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1,
+        0x7c,
+        0x79,
+        0x6a,
+        0xc3,
+        0x80,
+        0xec,
+        0x0a,
+        0x4f,
+        0x89,
+        0x85,
+        0xa7,
+        0xb2,
+        0x47,
+        0x50,
+        0x82,
+        0xd1,
     };
 
     if (out == NULL)
@@ -1197,15 +3713,24 @@ static int32_t PE_MS_ABI device_create_command_signature(struct xbox_device *dev
 
     uint32_t minimum;
     switch (type) {
-    case 0: minimum = 16; break; /* Draw */
-    case 1: minimum = 20; break; /* DrawIndexed */
-    case 2: case 10: minimum = 12; break; /* Dispatch or DispatchMesh */
+    case 0:
+        minimum = 16;
+        break; /* Draw */
+    case 1:
+        minimum = 20;
+        break; /* DrawIndexed */
+    case 2:
+    case 10:
+        minimum = 12;
+        break; /* Dispatch or DispatchMesh */
     case 105:
         /* Observed console descriptor. Preserve the opaque union for a
          * future ExecuteIndirect backend; only its 12-byte form is known. */
         minimum = desc->byte_stride == 12 ? 12 : 0;
         break;
-    default: minimum = 0; break;
+    default:
+        minimum = 0;
+        break;
     }
 
     if (minimum == 0 || desc->byte_stride < minimum || (desc->byte_stride & 3) != 0) {
@@ -1213,7 +3738,8 @@ static int32_t PE_MS_ABI device_create_command_signature(struct xbox_device *dev
         return E_NOTIMPL;
     }
 
-    struct xbox_command_signature *signature = (struct xbox_command_signature *)com_create(sizeof(*signature), "CommandSignature", iid, &device->base, true);
+    struct xbox_command_signature *signature = (struct xbox_command_signature *)com_create(
+        sizeof(*signature), "CommandSignature", iid, &device->base, true);
 
     if (signature == NULL)
         PATCH_RETURN_ERROR(E_OUTOFMEMORY);
@@ -1236,11 +3762,28 @@ struct xbox_query_heap {
     struct query_heap_desc desc;
 };
 
-static int32_t PE_MS_ABI device_create_query_heap(struct xbox_device *device, const struct query_heap_desc *desc, const uint8_t *iid, void **out)
+static int32_t PE_MS_ABI device_create_query_heap(struct xbox_device *device,
+                                                  const struct query_heap_desc *desc,
+                                                  const uint8_t *iid,
+                                                  void **out)
 {
     static const uint8_t query_heap_iid[16] = {
-        0xae, 0x58, 0x96, 0x0d, 0x45, 0xed, 0x9e, 0x46,
-        0xa6, 0x1d, 0x97, 0x0e, 0xc5, 0x83, 0xca, 0xb4,
+        0xae,
+        0x58,
+        0x96,
+        0x0d,
+        0x45,
+        0xed,
+        0x9e,
+        0x46,
+        0xa6,
+        0x1d,
+        0x97,
+        0x0e,
+        0xc5,
+        0x83,
+        0xca,
+        0xb4,
     };
 
     if (out == NULL)
@@ -1254,11 +3797,15 @@ static int32_t PE_MS_ABI device_create_query_heap(struct xbox_device *device, co
         PATCH_RETURN_WARN(E_NOINTERFACE);
 
     if ((desc->type != 0 && desc->type != 2) || desc->count == 0 || desc->node_mask > 1) {
-        log_err("Unsupported query heap: type %u, count %u, node mask %#x", desc->type, desc->count, desc->node_mask);
+        log_err("Unsupported query heap: type %u, count %u, node mask %#x",
+                desc->type,
+                desc->count,
+                desc->node_mask);
         return E_INVALIDARG;
     }
 
-    struct xbox_query_heap *heap = (struct xbox_query_heap *)com_create(sizeof(*heap), "QueryHeap", query_heap_iid, &device->base, true);
+    struct xbox_query_heap *heap = (struct xbox_query_heap *)com_create(
+        sizeof(*heap), "QueryHeap", query_heap_iid, &device->base, true);
 
     if (heap == NULL)
         PATCH_RETURN_ERROR(E_OUTOFMEMORY);
@@ -1293,24 +3840,22 @@ static int32_t PE_MS_ABI allocator_reset(struct xbox_command_allocator *allocato
 }
 
 static int32_t PE_MS_ABI allocator_set_allocation_callback_x(
-    struct xbox_command_allocator *allocator,
-    uintptr_t callback,
-    void *context)
+    struct xbox_command_allocator *allocator, uintptr_t callback, void *context)
 {
-    log_dbg(
-        "D3D12CommandAllocator::SetAllocationCallbackX: "
-        "caller=%p object=%p callback=0x%llx context=%p",
-        __builtin_return_address(0),
-        (void *)allocator,
-        (unsigned long long)callback,
-        context
-    );
+    log_dbg("D3D12CommandAllocator::SetAllocationCallbackX: "
+            "caller=%p object=%p callback=0x%llx context=%p",
+            __builtin_return_address(0),
+            (void *)allocator,
+            (unsigned long long)callback,
+            context);
 
     return S_OK;
 }
 
-static int32_t PE_MS_ABI device_create_command_allocator(
-    struct xbox_device *device, uint32_t type, const uint8_t *iid, void **out)
+static int32_t PE_MS_ABI device_create_command_allocator(struct xbox_device *device,
+                                                         uint32_t type,
+                                                         const uint8_t *iid,
+                                                         void **out)
 {
     if (out == NULL)
         PATCH_RETURN_ERROR(E_POINTER);
@@ -1320,13 +3865,13 @@ static int32_t PE_MS_ABI device_create_command_allocator(
 
     log_iid("CreateCommandAllocator", iid);
     log_info("D3D12Device::CreateCommandAllocator: caller=%p type=%u",
-             __builtin_return_address(0), type);
+             __builtin_return_address(0),
+             type);
     if (!iid_equal(iid, allocator_iid))
         PATCH_RETURN_WARN(E_NOINTERFACE);
 
-    struct xbox_command_allocator *allocator = (struct xbox_command_allocator *)
-        com_create(sizeof(*allocator), "CommandAllocator", allocator_iid,
-                   &device->base, true);
+    struct xbox_command_allocator *allocator = (struct xbox_command_allocator *)com_create(
+        sizeof(*allocator), "CommandAllocator", allocator_iid, &device->base, true);
     if (allocator == NULL)
         PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
@@ -1340,13 +3885,41 @@ static int32_t PE_MS_ABI device_create_command_allocator(
 }
 
 static const uint8_t command_list_x_iid[16] = {
-    0x90, 0x78, 0x82, 0xc3, 0x24, 0x40, 0x4c, 0x47,
-    0x98, 0xcf, 0x64, 0x5b, 0x51, 0xdc, 0x48, 0x74,
+    0x90,
+    0x78,
+    0x82,
+    0xc3,
+    0x24,
+    0x40,
+    0x4c,
+    0x47,
+    0x98,
+    0xcf,
+    0x64,
+    0x5b,
+    0x51,
+    0xdc,
+    0x48,
+    0x74,
 };
 
 static const uint8_t graphics_command_list_iid[16] = {
-    0x0f, 0x0d, 0x16, 0x5b, 0x1b, 0xac, 0x85, 0x41,
-    0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55,
+    0x0f,
+    0x0d,
+    0x16,
+    0x5b,
+    0x1b,
+    0xac,
+    0x85,
+    0x41,
+    0x8b,
+    0xa8,
+    0xb3,
+    0xae,
+    0x42,
+    0xa5,
+    0xa4,
+    0x55,
 };
 
 struct d3d12_command_list_desc_x {
@@ -1399,8 +3972,12 @@ _Static_assert(sizeof(struct discovery_buffer_view) == 16, "Buffer view ABI");
 #define DISCOVERY_RENDER_TARGETS 8u
 
 enum discovery_root_kind {
-    DISCOVERY_ROOT_NONE, DISCOVERY_ROOT_TABLE, DISCOVERY_ROOT_CONSTANTS,
-    DISCOVERY_ROOT_CBV, DISCOVERY_ROOT_SRV, DISCOVERY_ROOT_UAV
+    DISCOVERY_ROOT_NONE,
+    DISCOVERY_ROOT_TABLE,
+    DISCOVERY_ROOT_CONSTANTS,
+    DISCOVERY_ROOT_CBV,
+    DISCOVERY_ROOT_SRV,
+    DISCOVERY_ROOT_UAV
 };
 
 struct discovery_root_binding {
@@ -1436,8 +4013,12 @@ struct discovery_graphics_state {
     uint32_t predicate_operation;
 };
 
-/* Native command segments are split only at emulated host memory operations. */
-struct native_segment { size_t before; struct ng_record *record; };
+/* Command buffers are split at emulated Xbox memory operations. A submitted
+ * segment retains its Vulkan pool, buffers, descriptors and images until its fence signals. */
+struct native_segment {
+    size_t before;
+    struct vulkan_command_segment *record;
+};
 struct xbox_command_list {
     struct com_object base;
 
@@ -1466,17 +4047,61 @@ struct xbox_command_list {
 
     uint64_t compute_unit_mask;
     struct native_segment *segments;
-    size_t segment_count,segment_capacity;
+    size_t segment_count, segment_capacity;
     bool native_error;
 };
 
-static void native_draw_guest(struct xbox_command_list *,bool,uint32_t,uint32_t,uint32_t,int32_t,uint32_t);
-static void native_clear_guest(struct xbox_command_list *,uintptr_t,const float *,uint32_t,const struct d3d12_rect *);
-static void native_clear_depth_guest(struct xbox_command_list *,uintptr_t,uint32_t,float,uint8_t,uint32_t,const struct d3d12_rect *);
-static void native_segments_free(struct xbox_command_list *l){for(size_t i=0;i<l->segment_count;i++)ng_record_release(l->segments[i].record);free(l->segments);l->segments=NULL;l->segment_count=l->segment_capacity=0;l->native_error=false;}
-static bool native_segments_close(struct xbox_command_list *l){for(size_t i=0;i<l->segment_count;i++)if(!ng_record_close(l->segments[i].record))return false;return !l->native_error;}
-static struct ng_record *native_record(struct xbox_command_list *l){if(l->closed||l->native_error||l->desc.type!=0)return NULL;if(l->segment_count&&l->segments[l->segment_count-1].before==l->write_count)return l->segments[l->segment_count-1].record;
- if(l->segment_count==l->segment_capacity){size_t cap=l->segment_capacity?l->segment_capacity*2:4;void *p=realloc(l->segments,cap*sizeof(*l->segments));if(!p){l->native_error=true;return NULL;}l->segments=p;l->segment_capacity=cap;}struct ng_record *r=ng_record_create(l->desc.type);if(!r){l->native_error=true;return NULL;}l->segments[l->segment_count++]=(struct native_segment){l->write_count,r};return r;}
+static void command_list_record_guest_draw(
+    struct xbox_command_list *, bool, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
+static void command_list_record_guest_clear_color(
+    struct xbox_command_list *, uintptr_t, const float *, uint32_t, const struct d3d12_rect *);
+static void command_list_record_guest_clear_depth(struct xbox_command_list *,
+                                                  uintptr_t,
+                                                  uint32_t,
+                                                  float,
+                                                  uint8_t,
+                                                  uint32_t,
+                                                  const struct d3d12_rect *);
+static void command_list_release_segments(struct xbox_command_list *l)
+{
+    for (size_t i = 0; i < l->segment_count; i++)
+        command_segment_release(l->segments[i].record);
+    free(l->segments);
+    l->segments = NULL;
+    l->segment_count = l->segment_capacity = 0;
+    l->native_error = false;
+}
+static bool command_list_close_segments(struct xbox_command_list *l)
+{
+    for (size_t i = 0; i < l->segment_count; i++)
+        if (!command_segment_close(l->segments[i].record))
+            return false;
+    return !l->native_error;
+}
+static struct vulkan_command_segment *command_list_get_vulkan_segment(struct xbox_command_list *l)
+{
+    if (l->closed || l->native_error || l->desc.type != 0)
+        return NULL;
+    if (l->segment_count && l->segments[l->segment_count - 1].before == l->write_count)
+        return l->segments[l->segment_count - 1].record;
+    if (l->segment_count == l->segment_capacity) {
+        size_t cap = l->segment_capacity ? l->segment_capacity * 2 : 4;
+        void *p = realloc(l->segments, cap * sizeof(*l->segments));
+        if (!p) {
+            l->native_error = true;
+            return NULL;
+        }
+        l->segments = p;
+        l->segment_capacity = cap;
+    }
+    struct vulkan_command_segment *r = command_segment_create(l->desc.type);
+    if (!r) {
+        l->native_error = true;
+        return NULL;
+    }
+    l->segments[l->segment_count++] = (struct native_segment){l->write_count, r};
+    return r;
+}
 static void command_list_reset_discovery_state(struct xbox_command_list *list)
 {
     memset(&list->graphics, 0, sizeof(list->graphics));
@@ -1487,36 +4112,29 @@ static void command_list_reset_discovery_state(struct xbox_command_list *list)
 
 static void command_list_destroy(struct com_object *object)
 {
-    struct xbox_command_list *list =
-        (struct xbox_command_list *)object;
+    struct xbox_command_list *list = (struct xbox_command_list *)object;
 
     if (list->writes)
         free(list->writes);
-    native_segments_free(list);
+    command_list_release_segments(list);
 
     if (list->allocator != NULL)
         com_release(&list->allocator->base);
 }
 
-static int32_t PE_MS_ABI command_list_close(
-    struct xbox_command_list *list)
+static int32_t PE_MS_ABI command_list_close(struct xbox_command_list *list)
 {
-    log_dbg(
-        "D3D12CommandList::Close: object=%p type=%u",
-        (void *)list,
-        list->desc.type
-    );
+    log_dbg("D3D12CommandList::Close: object=%p type=%u", (void *)list, list->desc.type);
 
     list->closed = true;
 
-    return native_segments_close(list)?S_OK:E_FAIL;
+    return command_list_close_segments(list) ? S_OK : E_FAIL;
 }
 
-static int32_t PE_MS_ABI command_list_reset_x(
-    struct xbox_command_list *list,
-    struct xbox_command_allocator *allocator,
-    void *pipeline_state,
-    uint32_t flags)
+static int32_t PE_MS_ABI command_list_reset_x(struct xbox_command_list *list,
+                                              struct xbox_command_allocator *allocator,
+                                              void *pipeline_state,
+                                              uint32_t flags)
 {
     if (!allocator)
         PATCH_RETURN_ERROR(E_POINTER);
@@ -1532,7 +4150,7 @@ static int32_t PE_MS_ABI command_list_reset_x(
     list->descriptor_heap_count = 0;
     memset(list->descriptor_heaps, 0, sizeof(list->descriptor_heaps));
     list->write_count = 0;
-    native_segments_free(list);
+    command_list_release_segments(list);
     list->primitive_topology = 0;
     list->shading_rate = 0;
     list->shading_rate_combiners[0] = 0;
@@ -1542,22 +4160,19 @@ static int32_t PE_MS_ABI command_list_reset_x(
     list->slot_75_enabled = false;
     list->compute_unit_mask = 0;
 
-    log_info(
-        "D3D12CommandList::ResetX: "
-        "list=%p allocator=%p pipeline=%p flags=0x%x",
-        (void *)list,
-        (void *)allocator,
-        pipeline_state,
-        flags
-    );
+    log_info("D3D12CommandList::ResetX: "
+             "list=%p allocator=%p pipeline=%p flags=0x%x",
+             (void *)list,
+             (void *)allocator,
+             pipeline_state,
+             flags);
 
     return S_OK;
 }
 
-static void PE_MS_ABI command_list_set_descriptor_heaps(
-    struct xbox_command_list *list,
-    uint32_t count,
-    void *const *heaps)
+static void PE_MS_ABI command_list_set_descriptor_heaps(struct xbox_command_list *list,
+                                                        uint32_t count,
+                                                        void *const *heaps)
 {
     if (count > 2 || (count && !heaps)) {
         log_err("SetDescriptorHeaps: invalid count=%u", count);
@@ -1566,39 +4181,29 @@ static void PE_MS_ABI command_list_set_descriptor_heaps(
 
     list->descriptor_heap_count = count;
 
-    memset(list->descriptor_heaps, 0,
-           sizeof(list->descriptor_heaps));
+    memset(list->descriptor_heaps, 0, sizeof(list->descriptor_heaps));
 
     for (uint32_t i = 0; i < count; ++i)
         list->descriptor_heaps[i] = heaps[i];
 
-    log_info(
-        "D3D12CommandList::SetDescriptorHeaps: "
-        "list=%p count=%u heaps=[%p, %p]",
-        (void *)list,
-        count,
-        list->descriptor_heaps[0],
-        list->descriptor_heaps[1]
-    );
+    log_info("D3D12CommandList::SetDescriptorHeaps: "
+             "list=%p count=%u heaps=[%p, %p]",
+             (void *)list,
+             count,
+             list->descriptor_heaps[0],
+             list->descriptor_heaps[1]);
 }
 
-static void command_list_record_memory_op(
-    struct xbox_command_list *list,
-    struct deferred_gpu_write op)
+static void command_list_record_memory_op(struct xbox_command_list *list,
+                                          struct deferred_gpu_write op)
 {
     if (list->write_count == list->write_capacity) {
-        size_t capacity = list->write_capacity
-            ? list->write_capacity * 2
-            : 64;
+        size_t capacity = list->write_capacity ? list->write_capacity * 2 : 64;
 
-        if (capacity < list->write_capacity ||
-            capacity > SIZE_MAX / sizeof(*list->writes))
+        if (capacity < list->write_capacity || capacity > SIZE_MAX / sizeof(*list->writes))
             PATCH_ABORT();
 
-        void *memory = realloc(
-            list->writes,
-            capacity * sizeof(*list->writes)
-        );
+        void *memory = realloc(list->writes, capacity * sizeof(*list->writes));
 
         if (!memory)
             PATCH_ABORT();
@@ -1609,73 +4214,68 @@ static void command_list_record_memory_op(
 
     list->writes[list->write_count++] = op;
 
-    log_info(
-        "D3D12CommandList::%s%uBitValueX: "
-        "list=%p address=0x%llx value=0x%llx "
-        "comparison=%u flush=0x%x flags=0x%x pending=%zu",
-        op.is_wait ? "Wait" : "Write",
-        op.width * 8,
-        (void *)list,
-        (unsigned long long)op.address,
-        (unsigned long long)op.value,
-        op.comparison,
-        op.flush,
-        op.flags,
-        list->write_count
-    );
+    log_info("D3D12CommandList::%s%uBitValueX: "
+             "list=%p address=0x%llx value=0x%llx "
+             "comparison=%u flush=0x%x flags=0x%x pending=%zu",
+             op.is_wait ? "Wait" : "Write",
+             op.width * 8,
+             (void *)list,
+             (unsigned long long)op.address,
+             (unsigned long long)op.value,
+             op.comparison,
+             op.flush,
+             op.flags,
+             list->write_count);
 }
 
-static void PE_MS_ABI command_list_write32_bottom_of_pipe_x(
-    struct xbox_command_list *list,
-    uint64_t address,
-    uint32_t value,
-    uint32_t flush,
-    uint32_t flags)
+static void PE_MS_ABI command_list_write32_bottom_of_pipe_x(struct xbox_command_list *list,
+                                                            uint64_t address,
+                                                            uint32_t value,
+                                                            uint32_t flush,
+                                                            uint32_t flags)
 {
     command_list_record_memory_op(list,
-        (struct deferred_gpu_write) {
-            .address = address,
-            .value = value,
-            .flush = flush,
-            .flags = flags,
-            .width = 4,
-        });
+                                  (struct deferred_gpu_write){
+                                      .address = address,
+                                      .value = value,
+                                      .flush = flush,
+                                      .flags = flags,
+                                      .width = 4,
+                                  });
 }
 
-static void PE_MS_ABI command_list_write64_bottom_of_pipe_x(
-    struct xbox_command_list *list,
-    uint64_t address,
-    uint64_t value,
-    uint32_t flush,
-    uint32_t flags)
+static void PE_MS_ABI command_list_write64_bottom_of_pipe_x(struct xbox_command_list *list,
+                                                            uint64_t address,
+                                                            uint64_t value,
+                                                            uint32_t flush,
+                                                            uint32_t flags)
 {
     command_list_record_memory_op(list,
-        (struct deferred_gpu_write) {
-            .address = address,
-            .value = value,
-            .flush = flush,
-            .flags = flags,
-            .width = 8,
-        });
+                                  (struct deferred_gpu_write){
+                                      .address = address,
+                                      .value = value,
+                                      .flush = flush,
+                                      .flags = flags,
+                                      .width = 8,
+                                  });
 }
 
-static void PE_MS_ABI command_list_wait64_x(
-    struct xbox_command_list *list,
-    uint64_t address,
-    uint32_t comparison,
-    uint64_t reference,
-    uint32_t flags)
+static void PE_MS_ABI command_list_wait64_x(struct xbox_command_list *list,
+                                            uint64_t address,
+                                            uint32_t comparison,
+                                            uint64_t reference,
+                                            uint32_t flags)
 {
     command_list_record_memory_op(list,
-        (struct deferred_gpu_write) {
-            .address = address,
-            .value = reference,
-            .flags = flags,
-            .width = 8,
-            .is_wait = true,
-            .comparison = comparison,
-            .mask = UINT64_MAX,
-        });
+                                  (struct deferred_gpu_write){
+                                      .address = address,
+                                      .value = reference,
+                                      .flags = flags,
+                                      .width = 8,
+                                      .is_wait = true,
+                                      .comparison = comparison,
+                                      .mask = UINT64_MAX,
+                                  });
 }
 
 struct d3d12_barrier_group {
@@ -1684,65 +4284,55 @@ struct d3d12_barrier_group {
     const void *barriers;
 };
 
-_Static_assert(sizeof(struct d3d12_barrier_group) == 16,
-               "Invalid barrier group layout");
+_Static_assert(sizeof(struct d3d12_barrier_group) == 16, "Invalid barrier group layout");
 
-static void PE_MS_ABI command_list_barrier(
-    struct xbox_command_list *list,
-    uint32_t count,
-    const struct d3d12_barrier_group *groups)
+static void PE_MS_ABI command_list_barrier(struct xbox_command_list *list,
+                                           uint32_t count,
+                                           const struct d3d12_barrier_group *groups)
 {
-    log_info(
-        "D3D12CommandList::Barrier: "
-        "caller=%p list=%p groups=%u",
-        __builtin_return_address(0),
-        (void *)list,
-        count
-    );
+    log_info("D3D12CommandList::Barrier: "
+             "caller=%p list=%p groups=%u",
+             __builtin_return_address(0),
+             (void *)list,
+             count);
 
     if (count && !groups)
         PATCH_ABORT();
 
     for (uint32_t i = 0; i < count; ++i) {
-        log_info(
-            "Barrier group[%u]: "
-            "type=%u count=%u barriers=%p",
-            i,
-            groups[i].type,
-            groups[i].count,
-            groups[i].barriers
-        );
+        log_info("Barrier group[%u]: "
+                 "type=%u count=%u barriers=%p",
+                 i,
+                 groups[i].type,
+                 groups[i].count,
+                 groups[i].barriers);
     }
 }
 
-
-static void PE_MS_ABI command_list_clear_render_target_view(
-    struct xbox_command_list *list,
-    uintptr_t destination,
-    const float *color,
-    uint32_t rect_count,
-    const struct d3d12_rect *rects)
+static void PE_MS_ABI command_list_clear_render_target_view(struct xbox_command_list *list,
+                                                            uintptr_t destination,
+                                                            const float *color,
+                                                            uint32_t rect_count,
+                                                            const struct d3d12_rect *rects)
 {
     if (!destination || !color)
         PATCH_ABORT();
 
-    native_clear_guest(list,destination,color,rect_count,rects);
+    command_list_record_guest_clear_color(list, destination, color, rect_count, rects);
 
-    log_info(
-        "D3D12CommandList::ClearRenderTargetView: "
-        "caller=%p list=%p rtv=%p "
-        "rgba=[%.4f, %.4f, %.4f, %.4f] "
-        "rect_count=%u rects=%p (discovery only)",
-        __builtin_return_address(0),
-        (void *)list,
-        (void *)destination,
-        color[0],
-        color[1],
-        color[2],
-        color[3],
-        rect_count,
-        (const void *)rects
-    );
+    log_info("D3D12CommandList::ClearRenderTargetView: "
+             "caller=%p list=%p rtv=%p "
+             "rgba=[%.4f, %.4f, %.4f, %.4f] "
+             "rect_count=%u rects=%p (discovery only)",
+             __builtin_return_address(0),
+             (void *)list,
+             (void *)destination,
+             color[0],
+             color[1],
+             color[2],
+             color[3],
+             rect_count,
+             (const void *)rects);
 }
 
 static uint64_t gpu_timestamp_now(void)
@@ -1752,16 +4342,14 @@ static uint64_t gpu_timestamp_now(void)
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
         PATCH_ABORT();
 
-    return (uint64_t)ts.tv_sec * UINT64_C(1000000000)
-         + (uint64_t)ts.tv_nsec;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
 }
 
 /* Resolve the device's GPU VA map before touching host memory.
  * Caller holds page_mapping_lock for the entire deferred operation. A missing
  * entry means a direct host address; an explicit unmap must not fall back. */
-static bool gpu_memory_transfer_locked(struct xbox_device *device,
-                                       uint64_t address, void *buffer,
-                                       size_t size, bool write)
+static bool gpu_memory_transfer_locked(
+    struct xbox_device *device, uint64_t address, void *buffer, size_t size, bool write)
 {
     if (!device || !address || size > UINT64_MAX - address)
         return false;
@@ -1776,13 +4364,11 @@ static bool gpu_memory_transfer_locked(struct xbox_device *device,
 
         uint64_t host = address;
         if (device->mapping_capacity) {
-            size_t slot = page_mapping_slot(device->mappings,
-                                            device->mapping_capacity, page);
+            size_t slot = page_mapping_slot(device->mappings, device->mapping_capacity, page);
             const struct xbox_page_mapping *entry = &device->mappings[slot];
             if (entry->destination == page) {
                 if (!entry->source || entry->source > UINT64_MAX - offset) {
-                    log_err("GPU VA unmapped: address=0x%llx",
-                            (unsigned long long)address);
+                    log_err("GPU VA unmapped: address=0x%llx", (unsigned long long)address);
                     return false;
                 }
                 host = entry->source + offset;
@@ -1790,30 +4376,40 @@ static bool gpu_memory_transfer_locked(struct xbox_device *device,
         }
         /* Combine adjacent pages if their resolved host addresses are
          * contiguous. This avoids one process_vm_* syscall per GPU page. */
-        while(chunk<size && chunk<16u*1024u*1024u && chunk<=UINT64_MAX-host){
-            uint64_t next=address+chunk,nhost=next;
-            if(next&(XBOX_GPU_PAGE_SIZE-1))break;
-            if(device->mapping_capacity){
-                size_t slot=page_mapping_slot(device->mappings,device->mapping_capacity,next);
-                const struct xbox_page_mapping *entry=&device->mappings[slot];
-                if(entry->destination==next){if(!entry->source)break;nhost=entry->source;}
+        while (chunk < size && chunk < 16u * 1024u * 1024u && chunk <= UINT64_MAX - host) {
+            uint64_t next = address + chunk, nhost = next;
+            if (next & (XBOX_GPU_PAGE_SIZE - 1))
+                break;
+            if (device->mapping_capacity) {
+                size_t slot = page_mapping_slot(device->mappings, device->mapping_capacity, next);
+                const struct xbox_page_mapping *entry = &device->mappings[slot];
+                if (entry->destination == next) {
+                    if (!entry->source)
+                        break;
+                    nhost = entry->source;
+                }
             }
-            if(nhost!=host+chunk)break;
-            size_t extra=size-chunk;if(extra>XBOX_GPU_PAGE_SIZE)extra=XBOX_GPU_PAGE_SIZE;
-            chunk+=extra;
+            if (nhost != host + chunk)
+                break;
+            size_t extra = size - chunk;
+            if (extra > XBOX_GPU_PAGE_SIZE)
+                extra = XBOX_GPU_PAGE_SIZE;
+            chunk += extra;
         }
         if (chunk > UINT64_MAX - host)
             return false;
 
         struct iovec local = {bytes, chunk};
         struct iovec remote = {(void *)(uintptr_t)host, chunk};
-        ssize_t result = write
-            ? process_vm_writev(getpid(), &local, 1, &remote, 1, 0)
-            : process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+        ssize_t result = write ? process_vm_writev(getpid(), &local, 1, &remote, 1, 0)
+                               : process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
         if (result != (ssize_t)chunk) {
             log_err("GPU VA %s failed: guest=0x%llx host=0x%llx size=%zu result=%zd",
-                    write ? "write" : "read", (unsigned long long)address,
-                    (unsigned long long)host, chunk, result);
+                    write ? "write" : "read",
+                    (unsigned long long)address,
+                    (unsigned long long)host,
+                    chunk,
+                    result);
             return false;
         }
         address += chunk;
@@ -1828,8 +4424,7 @@ static bool gpu_memory_transfer_locked(struct xbox_device *device,
 #define GPU_WAIT_TIMEOUT_NS UINT64_C(5000000000)
 #define GPU_WAIT_POLL_NS 1000000L
 
-static bool execute_gpu_wait(struct xbox_device *device,
-    const struct deferred_gpu_write *op)
+static bool execute_gpu_wait(struct xbox_device *device, const struct deferred_gpu_write *op)
 {
     if (op->width != 4 && op->width != 8) {
         log_warn("GPU wait: invalid width=%u", op->width);
@@ -1842,33 +4437,48 @@ static bool execute_gpu_wait(struct xbox_device *device,
 
     const uint64_t reference = op->value & op->mask;
     const uint64_t start = gpu_timestamp_now();
-    const struct timespec delay = { .tv_sec = 0, .tv_nsec = GPU_WAIT_POLL_NS };
+    const struct timespec delay = {.tv_sec = 0, .tv_nsec = GPU_WAIT_POLL_NS};
 
     for (;;) {
         uint64_t value = 0;
         pthread_mutex_lock(&page_mapping_lock);
-        bool readable = gpu_memory_transfer_locked(device, op->address,
-                                                  &value, op->width, false);
+        bool readable = gpu_memory_transfer_locked(device, op->address, &value, op->width, false);
         pthread_mutex_unlock(&page_mapping_lock);
 
         if (!readable) {
-            log_warn("GPU wait: inaccessible address=0x%llx",
-                     (unsigned long long)op->address);
+            log_warn("GPU wait: inaccessible address=0x%llx", (unsigned long long)op->address);
             return false;
         }
 
         value &= op->mask;
         bool satisfied;
         switch (op->comparison) {
-        case 1: satisfied = false; break;
-        case 2: satisfied = value < reference; break;
-        case 3: satisfied = value == reference; break;
-        case 4: satisfied = value <= reference; break;
-        case 5: satisfied = value > reference; break;
-        case 6: satisfied = value != reference; break;
-        case 7: satisfied = value >= reference; break;
-        case 8: satisfied = true; break;
-        default: return false;
+        case 1:
+            satisfied = false;
+            break;
+        case 2:
+            satisfied = value < reference;
+            break;
+        case 3:
+            satisfied = value == reference;
+            break;
+        case 4:
+            satisfied = value <= reference;
+            break;
+        case 5:
+            satisfied = value > reference;
+            break;
+        case 6:
+            satisfied = value != reference;
+            break;
+        case 7:
+            satisfied = value >= reference;
+            break;
+        case 8:
+            satisfied = true;
+            break;
+        default:
+            return false;
         }
 
         if (satisfied) {
@@ -1876,7 +4486,8 @@ static bool execute_gpu_wait(struct xbox_device *device,
                      "reference=0x%llx comparison=%u satisfied=1",
                      (unsigned long long)op->address,
                      (unsigned long long)value,
-                     (unsigned long long)reference, op->comparison);
+                     (unsigned long long)reference,
+                     op->comparison);
             return true;
         }
 
@@ -1886,7 +4497,8 @@ static bool execute_gpu_wait(struct xbox_device *device,
                     op->comparison == 1 ? "never satisfied" : "timed out",
                     (unsigned long long)op->address,
                     (unsigned long long)value,
-                    (unsigned long long)reference, op->comparison,
+                    (unsigned long long)reference,
+                    op->comparison,
                     (unsigned long long)op->mask);
             return false;
         }
@@ -1898,18 +4510,18 @@ static bool execute_gpu_wait(struct xbox_device *device,
     }
 }
 
-static bool execute_gpu_bulk(struct xbox_device *device,
-                             const struct deferred_gpu_write *op)
+static bool execute_gpu_bulk(struct xbox_device *device, const struct deferred_gpu_write *op)
 {
     unsigned char buf[4096];
-    if ((op->bulk_kind != 1 && op->bulk_kind != 2) ||
-        !op->size || op->size > UINT64_MAX - op->address ||
+    if ((op->bulk_kind != 1 && op->bulk_kind != 2) || !op->size ||
+        op->size > UINT64_MAX - op->address ||
         (op->bulk_kind == 1 && op->size > UINT64_MAX - op->source))
         return false;
-    bool backward = op->bulk_kind == 1 && op->address > op->source &&
-                    op->address - op->source < op->size;
+    bool backward =
+        op->bulk_kind == 1 && op->address > op->source && op->address - op->source < op->size;
     if (op->bulk_kind == 2)
-        for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = op->pattern[i % 16];
+        for (size_t i = 0; i < sizeof(buf); ++i)
+            buf[i] = op->pattern[i % 16];
     for (uint64_t done = 0; done < op->size;) {
         size_t n = op->size - done > sizeof(buf) ? sizeof(buf) : (size_t)(op->size - done);
         uint64_t off = backward ? op->size - done - n : done;
@@ -1924,7 +4536,7 @@ static bool execute_gpu_bulk(struct xbox_device *device,
 }
 
 static bool execute_gpu_write_locked(struct xbox_device *device,
-    const struct deferred_gpu_write *write)
+                                     const struct deferred_gpu_write *write)
 {
     if (write->bulk_kind)
         return execute_gpu_bulk(device, write);
@@ -1939,30 +4551,24 @@ static bool execute_gpu_write_locked(struct xbox_device *device,
     else if (write->flags != 0)
         return false;
 
-    if (!gpu_memory_transfer_locked(device, write->address, &value,
-                                    write->width, true)) {
-        log_err(
-            "GPU write failed: address=0x%llx width=%u",
-            (unsigned long long)write->address,
-            write->width
-        );
+    if (!gpu_memory_transfer_locked(device, write->address, &value, write->width, true)) {
+        log_err("GPU write failed: address=0x%llx width=%u",
+                (unsigned long long)write->address,
+                write->width);
 
         return false;
     }
 
-    log_info(
-        "GPU write executed: address=0x%llx "
-        "value=0x%llx width=%u",
-        (unsigned long long)write->address,
-        (unsigned long long)value,
-        write->width
-    );
+    log_info("GPU write executed: address=0x%llx "
+             "value=0x%llx width=%u",
+             (unsigned long long)write->address,
+             (unsigned long long)value,
+             write->width);
 
     return true;
 }
 
-static bool execute_gpu_write(struct xbox_device *device,
-                              const struct deferred_gpu_write *write)
+static bool execute_gpu_write(struct xbox_device *device, const struct deferred_gpu_write *write)
 {
     if (!write->bulk_kind && write->is_wait)
         return execute_gpu_wait(device, write);
@@ -1980,7 +4586,7 @@ struct queue_submission_list {
     void *origin;
     uint32_t type;
     bool closed;
-    uint64_t draw_count,dispatch_count,indirect_count;
+    uint64_t draw_count, dispatch_count, indirect_count;
     struct xbox_command_allocator *allocator;
     struct deferred_gpu_write *writes;
     size_t write_count;
@@ -1990,34 +4596,62 @@ struct queue_submission_list {
 
 static void queue_job_free(struct queue_job *job)
 {
-    if(!job)return;
-    if(job->lists){for(uint32_t i=0;i<job->count;i++){
-        struct queue_submission_list *l=job->lists+i;
-        free(l->writes);for(size_t j=0;j<l->segment_count;j++)ng_record_release(l->segments[j].record);free(l->segments);
-        if(l->allocator)com_release(&l->allocator->base);
-    }free(job->lists);}
-    if(job->fence)com_release(&job->fence->base);
-    ng_image_release(job->present_image);
+    if (!job)
+        return;
+    if (job->lists) {
+        for (uint32_t i = 0; i < job->count; i++) {
+            struct queue_submission_list *l = job->lists + i;
+            free(l->writes);
+            for (size_t j = 0; j < l->segment_count; j++)
+                command_segment_release(l->segments[j].record);
+            free(l->segments);
+            if (l->allocator)
+                com_release(&l->allocator->base);
+        }
+        free(job->lists);
+    }
+    if (job->fence)
+        com_release(&job->fence->base);
+    image_backing_release(job->present_image);
     free(job);
 }
 
 static void queue_execute_submission(struct xbox_command_queue *queue,
-    uint32_t count,struct queue_submission_list *lists,uint64_t frame_token)
+                                     uint32_t count,
+                                     struct queue_submission_list *lists,
+                                     uint64_t frame_token)
 {
     (void)frame_token;
-    for(uint32_t i=0;i<count;i++){
-        struct queue_submission_list *list=&lists[i];size_t segment=0;
-        for(size_t j=0;j<=list->write_count;j++){
-            while(segment<list->segment_count&&list->segments[segment].before==j){
-                if(!ng_record_submit(queue->native,list->segments[segment++].record)){fprintf(stderr,"[native] command submission failed list=%p\n",list->origin);PATCH_ABORT();}
+    for (uint32_t i = 0; i < count; i++) {
+        struct queue_submission_list *list = &lists[i];
+        size_t segment = 0;
+        for (size_t j = 0; j <= list->write_count; j++) {
+            while (segment < list->segment_count && list->segments[segment].before == j) {
+                if (!queue_submit_segment(queue, list->segments[segment++].record)) {
+                    fprintf(stderr, "[native] command submission failed list=%p\n", list->origin);
+                    PATCH_ABORT();
+                }
             }
-            if(j==list->write_count)break;
-            /* Host writes, waits, and CPU-backed bulk copies are ordered after preceding real GPU work. */
-            if(!ng_queue_idle(queue->native))PATCH_ABORT();
-            if(!execute_gpu_write((struct xbox_device *)queue->base.parent,&list->writes[j])){
-                const char *v=getenv("LOADER_D3D12_SKIP_FAILED_OPS");const struct deferred_gpu_write *op=&list->writes[j];
-                fprintf(stderr,"[queue] deferred %s failed: list=%p op=%zu address=%#llx value=%#llx comparison=%u\n",op->is_wait?"wait":"write",list->origin,j,(unsigned long long)op->address,(unsigned long long)op->value,op->comparison);
-                if(!v||strcmp(v,"1"))PATCH_ABORT();
+            if (j == list->write_count)
+                break;
+            /* Host writes, waits, and CPU-backed bulk copies are ordered after preceding real GPU
+             * work. */
+            if (!queue_wait_vulkan(queue))
+                PATCH_ABORT();
+            if (!execute_gpu_write((struct xbox_device *)queue->base.parent, &list->writes[j])) {
+                const char *v = getenv("LOADER_D3D12_SKIP_FAILED_OPS");
+                const struct deferred_gpu_write *op = &list->writes[j];
+                fprintf(stderr,
+                        "[queue] deferred %s failed: list=%p op=%zu address=%#llx value=%#llx "
+                        "comparison=%u\n",
+                        op->is_wait ? "wait" : "write",
+                        list->origin,
+                        j,
+                        (unsigned long long)op->address,
+                        (unsigned long long)op->value,
+                        op->comparison);
+                if (!v || strcmp(v, "1"))
+                    PATCH_ABORT();
             }
         }
     }
@@ -2025,207 +4659,313 @@ static void queue_execute_submission(struct xbox_command_queue *queue,
 
 static void *queue_worker_main(void *arg)
 {
-    struct xbox_command_queue *queue=arg;
-    for(;;){
+    struct xbox_command_queue *queue = arg;
+    for (;;) {
         pthread_mutex_lock(&queue->work_lock);
-        while(!queue->work_head&&!queue->work_stop)pthread_cond_wait(&queue->work_ready,&queue->work_lock);
-        struct queue_job *job=queue->work_head;
-        if(!job){pthread_mutex_unlock(&queue->work_lock);return NULL;}
-        queue->work_head=job->next;if(!queue->work_head)queue->work_tail=NULL;queue->work_count--;queue->work_bytes-=job->bytes;
+        while (!queue->work_head && !queue->work_stop)
+            pthread_cond_wait(&queue->work_ready, &queue->work_lock);
+        struct queue_job *job = queue->work_head;
+        if (!job) {
+            pthread_mutex_unlock(&queue->work_lock);
+            return NULL;
+        }
+        queue->work_head = job->next;
+        if (!queue->work_head)
+            queue->work_tail = NULL;
+        queue->work_count--;
+        queue->work_bytes -= job->bytes;
         pthread_mutex_unlock(&queue->work_lock);
-        switch(job->kind){
-        case QUEUE_JOB_EXECUTE: queue_execute_submission(queue,job->count,job->lists,job->token);break;
-        case QUEUE_JOB_SIGNAL: if(!ng_queue_idle(queue->native))PATCH_ABORT();fence_signal(job->fence,job->fence_value);break;
-        case QUEUE_JOB_PRESENT: queue_publish_present(queue,job->present_image);break;
+        switch (job->kind) {
+        case QUEUE_JOB_EXECUTE:
+            queue_execute_submission(queue, job->count, job->lists, job->token);
+            break;
+        case QUEUE_JOB_SIGNAL:
+            if (!queue_wait_vulkan(queue))
+                PATCH_ABORT();
+            fence_signal(job->fence, job->fence_value);
+            break;
+        case QUEUE_JOB_PRESENT:
+            queue_publish_present(queue, job->present_image);
+            break;
         }
         queue_job_free(job);
     }
 }
 
-static void PE_MS_ABI queue_execute_command_lists_x(
-    struct xbox_command_queue *queue,uint32_t count,
-    struct xbox_command_list *const *lists,uint64_t frame_token,uint32_t flags)
+static void PE_MS_ABI queue_execute_command_lists_x(struct xbox_command_queue *queue,
+                                                    uint32_t count,
+                                                    struct xbox_command_list *const *lists,
+                                                    uint64_t frame_token,
+                                                    uint32_t flags)
 {
     (void)flags;
-    if(count&&!lists)PATCH_ABORT();
-    if(!count)return;
-    struct queue_job *job=calloc(1,sizeof(*job));
-    if(!job)PATCH_ABORT();
-    job->kind=QUEUE_JOB_EXECUTE;job->count=count;job->token=frame_token;
-    if(count>4096)goto fail;
-    job->bytes=sizeof(*job)+(size_t)count*sizeof(*job->lists);
-    job->lists=calloc(count,sizeof(*job->lists));
-    if(!job->lists)goto fail;
-    for(uint32_t i=0;i<count;i++){
-        struct xbox_command_list *src=lists[i];
-        struct queue_submission_list *dst=job->lists+i;
-        if(!src)goto fail;
-        dst->origin=src;dst->type=src->desc.type;dst->closed=src->closed;
-        dst->draw_count=src->graphics.draw_count;dst->dispatch_count=src->graphics.dispatch_count;dst->indirect_count=src->graphics.indirect_count;
-        dst->allocator=src->allocator;if(dst->allocator)com_add_ref(&dst->allocator->base);
-        if(src->write_count){
-            if(src->write_count>SIZE_MAX/sizeof(*dst->writes))goto fail;
-            size_t bytes=src->write_count*sizeof(*dst->writes);
-            if(bytes>512u*1024u*1024u-job->bytes)goto fail;
-            dst->writes=malloc(bytes);if(!dst->writes)goto fail;job->bytes+=bytes;
-            memcpy(dst->writes,src->writes,src->write_count*sizeof(*dst->writes));dst->write_count=src->write_count;
+    if (count && !lists)
+        PATCH_ABORT();
+    if (!count)
+        return;
+    struct queue_job *job = calloc(1, sizeof(*job));
+    if (!job)
+        PATCH_ABORT();
+    job->kind = QUEUE_JOB_EXECUTE;
+    job->count = count;
+    job->token = frame_token;
+    if (count > 4096)
+        goto fail;
+    job->bytes = sizeof(*job) + (size_t)count * sizeof(*job->lists);
+    job->lists = calloc(count, sizeof(*job->lists));
+    if (!job->lists)
+        goto fail;
+    for (uint32_t i = 0; i < count; i++) {
+        struct xbox_command_list *src = lists[i];
+        struct queue_submission_list *dst = job->lists + i;
+        if (!src)
+            goto fail;
+        dst->origin = src;
+        dst->type = src->desc.type;
+        dst->closed = src->closed;
+        dst->draw_count = src->graphics.draw_count;
+        dst->dispatch_count = src->graphics.dispatch_count;
+        dst->indirect_count = src->graphics.indirect_count;
+        dst->allocator = src->allocator;
+        if (dst->allocator)
+            com_add_ref(&dst->allocator->base);
+        if (src->write_count) {
+            if (src->write_count > SIZE_MAX / sizeof(*dst->writes))
+                goto fail;
+            size_t bytes = src->write_count * sizeof(*dst->writes);
+            if (bytes > 512u * 1024u * 1024u - job->bytes)
+                goto fail;
+            dst->writes = malloc(bytes);
+            if (!dst->writes)
+                goto fail;
+            job->bytes += bytes;
+            memcpy(dst->writes, src->writes, src->write_count * sizeof(*dst->writes));
+            dst->write_count = src->write_count;
         }
-        if(src->segment_count){
-            if(!src->closed||src->native_error)goto fail;
-            dst->segments=calloc(src->segment_count,sizeof(*dst->segments));if(!dst->segments)goto fail;
-            for(size_t j=0;j<src->segment_count;j++){dst->segments[j]=src->segments[j];ng_record_retain(dst->segments[j].record);dst->segment_count++;}
+        if (src->segment_count) {
+            if (!src->closed || src->native_error)
+                goto fail;
+            dst->segments = calloc(src->segment_count, sizeof(*dst->segments));
+            if (!dst->segments)
+                goto fail;
+            for (size_t j = 0; j < src->segment_count; j++) {
+                dst->segments[j] = src->segments[j];
+                command_segment_retain(dst->segments[j].record);
+                dst->segment_count++;
+            }
         }
     }
-    if(!queue_enqueue(queue,job))goto fail;
+    if (!queue_enqueue(queue, job))
+        goto fail;
     return;
 fail:
-    queue_job_free(job);fprintf(stderr,"D3D12 queue submission snapshot/enqueue failed\n");PATCH_ABORT();
+    queue_job_free(job);
+    fprintf(stderr, "D3D12 queue submission snapshot/enqueue failed\n");
+    PATCH_ABORT();
 }
 
-static uint32_t PE_MS_ABI command_list_get_type(
-    struct xbox_command_list *list)
+static uint32_t PE_MS_ABI command_list_get_type(struct xbox_command_list *list)
 {
     return list->desc.type;
 }
 
-static void PE_MS_ABI command_list_ia_set_primitive_topology(
-    struct xbox_command_list *list,
-    uint32_t topology)
+static void PE_MS_ABI command_list_ia_set_primitive_topology(struct xbox_command_list *list,
+                                                             uint32_t topology)
 {
     list->primitive_topology = topology;
 
-    log_info(
-        "D3D12CommandList::IASetPrimitiveTopology: "
-        "caller=%p list=%p topology=%u",
-        __builtin_return_address(0),
-        (void *)list,
-        topology
-    );
+    log_info("D3D12CommandList::IASetPrimitiveTopology: "
+             "caller=%p list=%p topology=%u",
+             __builtin_return_address(0),
+             (void *)list,
+             topology);
 }
 
-static void PE_MS_ABI command_list_rs_set_shading_rate(
-    struct xbox_command_list *list,
-    uint32_t rate,
-    const uint32_t *combiners)
+static void PE_MS_ABI command_list_rs_set_shading_rate(struct xbox_command_list *list,
+                                                       uint32_t rate,
+                                                       const uint32_t *combiners)
 {
     list->shading_rate = rate;
 
-    list->shading_rate_combiners[0] =
-        combiners ? combiners[0] : 0;
+    list->shading_rate_combiners[0] = combiners ? combiners[0] : 0;
 
-    list->shading_rate_combiners[1] =
-        combiners ? combiners[1] : 0;
+    list->shading_rate_combiners[1] = combiners ? combiners[1] : 0;
 
-    log_info(
-        "D3D12CommandList::RSSetShadingRate: "
-        "caller=%p list=%p rate=0x%x "
-        "combiners=[%u, %u]",
-        __builtin_return_address(0),
-        (void *)list,
-        rate,
-        list->shading_rate_combiners[0],
-        list->shading_rate_combiners[1]
-    );
+    log_info("D3D12CommandList::RSSetShadingRate: "
+             "caller=%p list=%p rate=0x%x "
+             "combiners=[%u, %u]",
+             __builtin_return_address(0),
+             (void *)list,
+             rate,
+             list->shading_rate_combiners[0],
+             list->shading_rate_combiners[1]);
 }
 
-static void PE_MS_ABI command_list_set_pipeline_state(
-    struct xbox_command_list *list,
-    void *pipeline_state)
+static void PE_MS_ABI command_list_set_pipeline_state(struct xbox_command_list *list,
+                                                      void *pipeline_state)
 {
     list->pipeline_state = pipeline_state;
 
-    log_info(
-        "D3D12CommandList::SetPipelineState: "
-        "caller=%p list=%p pipeline=%p",
-        __builtin_return_address(0),
-        (void *)list,
-        pipeline_state
-    );
+    log_info("D3D12CommandList::SetPipelineState: "
+             "caller=%p list=%p pipeline=%p",
+             __builtin_return_address(0),
+             (void *)list,
+             pipeline_state);
 }
 
 static void PE_MS_ABI command_list_set_graphics_root_signature(
-    struct xbox_command_list *list,
-    struct xbox_root_signature *signature)
+    struct xbox_command_list *list, struct xbox_root_signature *signature)
 {
     if (list->graphics_root_signature != signature)
         memset(list->graphics.graphics, 0, sizeof(list->graphics.graphics));
     list->graphics_root_signature = signature;
 
-    log_info(
-        "D3D12CommandList::SetGraphicsRootSignature: "
-        "caller=%p list=%p signature=%p",
-        __builtin_return_address(0),
-        (void *)list,
-        (void *)signature
-    );
+    log_info("D3D12CommandList::SetGraphicsRootSignature: "
+             "caller=%p list=%p signature=%p",
+             __builtin_return_address(0),
+             (void *)list,
+             (void *)signature);
 }
-
 
 /* Console slot mapping: 0-27 match PC; 32-55 correspond to PC 28-51.
  * See XCL HANDOFF.md (real::console_remap). These discovery handlers retain
  * state or log arguments only; they do not execute graphics/compute work. */
-static void shader_dump_draw(const struct xbox_command_list *list, const void *caller,
-                             const char *kind, uint32_t count, uint32_t instances,
-                             uint32_t first, int32_t base, uint32_t first_instance);
-static void PE_MS_ABI command_list_draw_instanced(
-    struct xbox_command_list *list, uint32_t vertices, uint32_t instances,
-    uint32_t first_vertex, uint32_t first_instance)
+static void shader_dump_draw(const struct xbox_command_list *list,
+                             const void *caller,
+                             const char *kind,
+                             uint32_t count,
+                             uint32_t instances,
+                             uint32_t first,
+                             int32_t base,
+                             uint32_t first_instance);
+static void PE_MS_ABI command_list_draw_instanced(struct xbox_command_list *list,
+                                                  uint32_t vertices,
+                                                  uint32_t instances,
+                                                  uint32_t first_vertex,
+                                                  uint32_t first_instance)
 {
     ++list->graphics.draw_count;
-    shader_dump_draw(list, __builtin_return_address(0), "draw", vertices, instances, first_vertex, 0, first_instance);
-    native_draw_guest(list,false,vertices,instances,first_vertex,0,first_instance);
-    log_info("D3D12CommandList::DrawInstanced: caller=%p list=%p vertices=%u instances=%u first_vertex=%u first_instance=%u topology=%u pipeline=%p",
-             __builtin_return_address(0), (void *)list, vertices, instances,
-             first_vertex, first_instance, list->primitive_topology, list->pipeline_state);
+    shader_dump_draw(list,
+                     __builtin_return_address(0),
+                     "draw",
+                     vertices,
+                     instances,
+                     first_vertex,
+                     0,
+                     first_instance);
+    command_list_record_guest_draw(
+        list, false, vertices, instances, first_vertex, 0, first_instance);
+    log_info("D3D12CommandList::DrawInstanced: caller=%p list=%p vertices=%u instances=%u "
+             "first_vertex=%u first_instance=%u topology=%u pipeline=%p",
+             __builtin_return_address(0),
+             (void *)list,
+             vertices,
+             instances,
+             first_vertex,
+             first_instance,
+             list->primitive_topology,
+             list->pipeline_state);
 }
 
 /* Prototype: signature of the confirmed vector UI pipeline, not a general
  * shader interpreter. The batched shader uses an 8-bit transform selector. */
-enum ui_cpu_shader_id { UI_CPU_UNKNOWN, UI_CPU_TINT, UI_CPU_VECTOR_BATCHED,
-    UI_CPU_VECTOR_SINGLE, UI_CPU_TEXTURE_RGBA, UI_CPU_TEXTURE_ALPHA,
-    UI_CPU_TEXTURE_DITHER, UI_CPU_TEXTURE_MODULATE, UI_CPU_TEXTURE_SRGB, UI_CPU_BINK, UI_CPU_STREAM_CLEAR, UI_CPU_STREAM_CALIBRATION };
+enum ui_cpu_shader_id {
+    UI_CPU_UNKNOWN,
+    UI_CPU_TINT,
+    UI_CPU_VECTOR_BATCHED,
+    UI_CPU_VECTOR_SINGLE,
+    UI_CPU_TEXTURE_RGBA,
+    UI_CPU_TEXTURE_ALPHA,
+    UI_CPU_TEXTURE_DITHER,
+    UI_CPU_TEXTURE_MODULATE,
+    UI_CPU_TEXTURE_SRGB,
+    UI_CPU_BINK,
+    UI_CPU_STREAM_CLEAR,
+    UI_CPU_STREAM_CALIBRATION
+};
 static enum ui_cpu_shader_id ui_cpu_identify(const void *p);
-static unsigned ui_tile_offset(unsigned mode,unsigned bytes,bool rbplus,unsigned x,unsigned y)
+static unsigned ui_tile_offset(unsigned mode, unsigned bytes, bool rbplus, unsigned x, unsigned y)
 {
-    static const int8_t display[5][8]={
-        {1,2,3,-2,-1,-3,4,-4}, {0,1,2,3,-1,-2,-3,4},
-        {0,0,1,2,-1,-2,-3,3}, {0,0,0,1,-1,2,3,-2}, {0,0,0,0,1,-1,2,-2}};
-    static const int8_t standard[5][12]={
-        {1,2,3,4,-1,-2,-3,-4,-5,5,-6,6}, {0,1,2,3,-1,-2,-3,4,-4,5,-5,6},
-        {0,0,1,2,-1,-2,-3,3,-4,4,-5,5}, {0,0,0,1,-1,-2,2,3,-3,4,-4,5},
-        {0,0,0,0,-1,-2,1,2,-3,3,-4,4}};
-    unsigned b=(unsigned)__builtin_ctz(bytes),n=mode==2?8:12,off=0;
-    const int8_t *pat=mode==2?display[b]:standard[b];
-    for(unsigned i=0;i<n;++i){int bit=pat[i];if(mode==2&&bytes==4&&rbplus&&i>=6)bit=pat[13-i];
-        if(bit>0)off|=((x>>(bit-1))&1u)<<i;else if(bit<0)off|=((y>>(-bit-1))&1u)<<i;}
+    static const int8_t display[5][8] = {{1, 2, 3, -2, -1, -3, 4, -4},
+                                         {0, 1, 2, 3, -1, -2, -3, 4},
+                                         {0, 0, 1, 2, -1, -2, -3, 3},
+                                         {0, 0, 0, 1, -1, 2, 3, -2},
+                                         {0, 0, 0, 0, 1, -1, 2, -2}};
+    static const int8_t standard[5][12] = {{1, 2, 3, 4, -1, -2, -3, -4, -5, 5, -6, 6},
+                                           {0, 1, 2, 3, -1, -2, -3, 4, -4, 5, -5, 6},
+                                           {0, 0, 1, 2, -1, -2, -3, 3, -4, 4, -5, 5},
+                                           {0, 0, 0, 1, -1, -2, 2, 3, -3, 4, -4, 5},
+                                           {0, 0, 0, 0, -1, -2, 1, 2, -3, 3, -4, 4}};
+    unsigned b = (unsigned)__builtin_ctz(bytes), n = mode == 2 ? 8 : 12, off = 0;
+    const int8_t *pat = mode == 2 ? display[b] : standard[b];
+    for (unsigned i = 0; i < n; ++i) {
+        int bit = pat[i];
+        if (mode == 2 && bytes == 4 && rbplus && i >= 6)
+            bit = pat[13 - i];
+        if (bit > 0)
+            off |= ((x >> (bit - 1)) & 1u) << i;
+        else if (bit < 0)
+            off |= ((y >> (-bit - 1)) & 1u) << i;
+    }
     return off;
 }
-static void PE_MS_ABI command_list_draw_indexed_instanced(
-    struct xbox_command_list *list, uint32_t indices, uint32_t instances,
-    uint32_t first_index, int32_t base_vertex, uint32_t first_instance)
+static void PE_MS_ABI command_list_draw_indexed_instanced(struct xbox_command_list *list,
+                                                          uint32_t indices,
+                                                          uint32_t instances,
+                                                          uint32_t first_index,
+                                                          int32_t base_vertex,
+                                                          uint32_t first_instance)
 {
     ++list->graphics.draw_count;
-    shader_dump_draw(list, __builtin_return_address(0), "indexed", indices, instances, first_index, base_vertex, first_instance);
-    log_info("D3D12CommandList::DrawIndexedInstanced: caller=%p list=%p indices=%u instances=%u first_index=%u base_vertex=%d first_instance=%u topology=%u pipeline=%p",
-             __builtin_return_address(0), (void *)list, indices, instances,
-             first_index, base_vertex, first_instance, list->primitive_topology, list->pipeline_state);
-    native_draw_guest(list,true,indices,instances,first_index,base_vertex,first_instance);
+    shader_dump_draw(list,
+                     __builtin_return_address(0),
+                     "indexed",
+                     indices,
+                     instances,
+                     first_index,
+                     base_vertex,
+                     first_instance);
+    log_info("D3D12CommandList::DrawIndexedInstanced: caller=%p list=%p indices=%u instances=%u "
+             "first_index=%u base_vertex=%d first_instance=%u topology=%u pipeline=%p",
+             __builtin_return_address(0),
+             (void *)list,
+             indices,
+             instances,
+             first_index,
+             base_vertex,
+             first_instance,
+             list->primitive_topology,
+             list->pipeline_state);
+    command_list_record_guest_draw(
+        list, true, indices, instances, first_index, base_vertex, first_instance);
 }
 
-static void PE_MS_ABI command_list_dispatch(
-    struct xbox_command_list *list, uint32_t x, uint32_t y, uint32_t z)
+static void PE_MS_ABI command_list_dispatch(struct xbox_command_list *list,
+                                            uint32_t x,
+                                            uint32_t y,
+                                            uint32_t z)
 {
     ++list->graphics.dispatch_count;
     shader_dump_draw(list, __builtin_return_address(0), "dispatch_xyz", x, y, z, 0, 0);
-    log_info("D3D12CommandList::Dispatch: caller=%p list=%p groups=[%u,%u,%u] pipeline=%p (discovery only)",
-             __builtin_return_address(0), (void *)list, x, y, z, list->pipeline_state);
+    log_info("D3D12CommandList::Dispatch: caller=%p list=%p groups=[%u,%u,%u] pipeline=%p "
+             "(discovery only)",
+             __builtin_return_address(0),
+             (void *)list,
+             x,
+             y,
+             z,
+             list->pipeline_state);
 }
 
-static void PE_MS_ABI command_list_rs_set_viewports(
-    struct xbox_command_list *list, uint32_t count, const struct discovery_viewport *views)
+static void PE_MS_ABI command_list_rs_set_viewports(struct xbox_command_list *list,
+                                                    uint32_t count,
+                                                    const struct discovery_viewport *views)
 {
     log_info("D3D12CommandList::RSSetViewports: caller=%p list=%p count=%u views=%p",
-             __builtin_return_address(0), (void *)list, count, (const void *)views);
+             __builtin_return_address(0),
+             (void *)list,
+             count,
+             (const void *)views);
     if (count > DISCOVERY_VIEWPORTS || (count && !views))
         PATCH_ABORT();
     list->graphics.viewport_count = count;
@@ -2233,16 +4973,25 @@ static void PE_MS_ABI command_list_rs_set_viewports(
     if (count)
         memcpy(list->graphics.viewports, views, count * sizeof(*views));
     for (uint32_t i = 0; i < count; ++i)
-        log_info("Viewport[%u]: xy=[%f,%f] size=[%f,%f] depth=[%f,%f]", i,
-                 views[i].x, views[i].y, views[i].width, views[i].height,
-                 views[i].min_depth, views[i].max_depth);
+        log_info("Viewport[%u]: xy=[%f,%f] size=[%f,%f] depth=[%f,%f]",
+                 i,
+                 views[i].x,
+                 views[i].y,
+                 views[i].width,
+                 views[i].height,
+                 views[i].min_depth,
+                 views[i].max_depth);
 }
 
-static void PE_MS_ABI command_list_rs_set_scissor_rects(
-    struct xbox_command_list *list, uint32_t count, const struct d3d12_rect *rects)
+static void PE_MS_ABI command_list_rs_set_scissor_rects(struct xbox_command_list *list,
+                                                        uint32_t count,
+                                                        const struct d3d12_rect *rects)
 {
     log_info("D3D12CommandList::RSSetScissorRects: caller=%p list=%p count=%u rects=%p",
-             __builtin_return_address(0), (void *)list, count, (const void *)rects);
+             __builtin_return_address(0),
+             (void *)list,
+             count,
+             (const void *)rects);
     if (count > DISCOVERY_VIEWPORTS || (count && !rects))
         PATCH_ABORT();
     list->graphics.scissor_count = count;
@@ -2250,58 +4999,76 @@ static void PE_MS_ABI command_list_rs_set_scissor_rects(
     if (count)
         memcpy(list->graphics.scissors, rects, count * sizeof(*rects));
     for (uint32_t i = 0; i < count; ++i)
-        log_info("Scissor[%u]: [%d,%d,%d,%d]", i, rects[i].left, rects[i].top,
-                 rects[i].right, rects[i].bottom);
+        log_info("Scissor[%u]: [%d,%d,%d,%d]",
+                 i,
+                 rects[i].left,
+                 rects[i].top,
+                 rects[i].right,
+                 rects[i].bottom);
 }
 
-static void PE_MS_ABI command_list_om_set_blend_factor(
-    struct xbox_command_list *list, const float *factor)
+static void PE_MS_ABI command_list_om_set_blend_factor(struct xbox_command_list *list,
+                                                       const float *factor)
 {
     for (unsigned i = 0; i < 4; ++i)
         list->graphics.blend_factor[i] = factor ? factor[i] : 1.0f;
     const float *f = list->graphics.blend_factor;
     log_info("D3D12CommandList::OMSetBlendFactor: caller=%p list=%p factor=[%f,%f,%f,%f]",
-             __builtin_return_address(0), (void *)list, f[0], f[1], f[2], f[3]);
+             __builtin_return_address(0),
+             (void *)list,
+             f[0],
+             f[1],
+             f[2],
+             f[3]);
 }
 
 /* Newer Scarlett layout: slot 70 (older layout: slot 68). */
-static void PE_MS_ABI command_list_om_set_depth_bounds_x(
-    struct xbox_command_list *list, float min_depth, float max_depth)
+static void PE_MS_ABI command_list_om_set_depth_bounds_x(struct xbox_command_list *list,
+                                                         float min_depth,
+                                                         float max_depth)
 {
     list->graphics.min_depth_bounds = min_depth;
     list->graphics.max_depth_bounds = max_depth;
-    log_info("D3D12CommandList::OMSetDepthBoundsX: caller=%p list=%p min=%f max=%f (discovery only)",
-             __builtin_return_address(0), (void *)list, min_depth, max_depth);
+    log_info(
+        "D3D12CommandList::OMSetDepthBoundsX: caller=%p list=%p min=%f max=%f (discovery only)",
+        __builtin_return_address(0),
+        (void *)list,
+        min_depth,
+        max_depth);
 }
 
-static void PE_MS_ABI command_list_om_set_stencil_ref(
-    struct xbox_command_list *list, uint32_t ref)
+static void PE_MS_ABI command_list_om_set_stencil_ref(struct xbox_command_list *list, uint32_t ref)
 {
     list->graphics.stencil_ref = ref;
     log_info("D3D12CommandList::OMSetStencilRef: caller=%p list=%p ref=%u",
-             __builtin_return_address(0), (void *)list, ref);
+             __builtin_return_address(0),
+             (void *)list,
+             ref);
 }
 
-static void PE_MS_ABI command_list_set_compute_root_signature(
-    struct xbox_command_list *list, struct xbox_root_signature *signature)
+static void PE_MS_ABI command_list_set_compute_root_signature(struct xbox_command_list *list,
+                                                              struct xbox_root_signature *signature)
 {
     if (list->graphics.compute_root_signature != signature)
         memset(list->graphics.compute, 0, sizeof(list->graphics.compute));
     list->graphics.compute_root_signature = signature;
     log_info("D3D12CommandList::SetComputeRootSignature: caller=%p list=%p signature=%p",
-             __builtin_return_address(0), (void *)list, (void *)signature);
+             __builtin_return_address(0),
+             (void *)list,
+             (void *)signature);
 }
 
-static struct discovery_root_binding *command_list_root_binding(
-    struct xbox_command_list *list, bool compute, uint32_t index,
-    enum discovery_root_kind kind)
+static struct discovery_root_binding *command_list_root_binding(struct xbox_command_list *list,
+                                                                bool compute,
+                                                                uint32_t index,
+                                                                enum discovery_root_kind kind)
 {
     if (index >= DISCOVERY_ROOT_SLOTS) {
         log_warn("Root parameter index out of bounds: %u", index);
         abort();
     }
-    struct discovery_root_binding *binding = compute ?
-        &list->graphics.compute[index] : &list->graphics.graphics[index];
+    struct discovery_root_binding *binding =
+        compute ? &list->graphics.compute[index] : &list->graphics.graphics[index];
     if (binding->kind != kind) {
         memset(binding, 0, sizeof(*binding));
         binding->kind = kind;
@@ -2310,161 +5077,246 @@ static struct discovery_root_binding *command_list_root_binding(
 }
 
 static void command_list_root_address(struct xbox_command_list *list,
-    bool compute, uint32_t index, uint64_t address, enum discovery_root_kind kind)
+                                      bool compute,
+                                      uint32_t index,
+                                      uint64_t address,
+                                      enum discovery_root_kind kind)
 {
     command_list_root_binding(list, compute, index, kind)->address = address;
 }
 
 static void command_list_root_constants(struct xbox_command_list *list,
-    bool compute, uint32_t index, uint32_t count, const void *values,
-    uint32_t offset)
+                                        bool compute,
+                                        uint32_t index,
+                                        uint32_t count,
+                                        const void *values,
+                                        uint32_t offset)
 {
     if (offset > 64 || count > 64 - offset || (count && !values)) {
         log_err("Root constants: invalid index=%u offset=%u count=%u", index, offset, count);
         abort();
     }
-    struct discovery_root_binding *binding = command_list_root_binding(
-        list, compute, index, DISCOVERY_ROOT_CONSTANTS);
+    struct discovery_root_binding *binding =
+        command_list_root_binding(list, compute, index, DISCOVERY_ROOT_CONSTANTS);
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t value;
         memcpy(&value, (const uint8_t *)values + i * sizeof(value), sizeof(value));
         binding->constants[offset + i] = value;
         binding->constant_mask |= UINT64_C(1) << (offset + i);
         log_info("Root constant: %s parameter=%u offset=%u value=0x%x",
-                 compute ? "compute" : "graphics", index, offset + i, value);
+                 compute ? "compute" : "graphics",
+                 index,
+                 offset + i,
+                 value);
     }
 }
 
-static void PE_MS_ABI command_list_set_compute_root_descriptor_table(
-    struct xbox_command_list *list, uint32_t index, uint64_t address)
+static void PE_MS_ABI command_list_set_compute_root_descriptor_table(struct xbox_command_list *list,
+                                                                     uint32_t index,
+                                                                     uint64_t address)
 {
-    log_info("D3D12CommandList::SetComputeRootDescriptorTable: caller=%p list=%p index=%u address=0x%llx",
-             __builtin_return_address(0), (void *)list, index, (unsigned long long)address);
+    log_info("D3D12CommandList::SetComputeRootDescriptorTable: caller=%p list=%p index=%u "
+             "address=0x%llx",
+             __builtin_return_address(0),
+             (void *)list,
+             index,
+             (unsigned long long)address);
     command_list_root_address(list, true, index, address, DISCOVERY_ROOT_TABLE);
 }
 
 static void PE_MS_ABI command_list_set_compute_root_constant_buffer_view(
     struct xbox_command_list *list, uint32_t index, uint64_t address)
 {
-    log_info("D3D12CommandList::SetComputeRootConstantBufferView: caller=%p list=%p index=%u address=0x%llx",
-             __builtin_return_address(0), (void *)list, index, (unsigned long long)address);
+    log_info("D3D12CommandList::SetComputeRootConstantBufferView: caller=%p list=%p index=%u "
+             "address=0x%llx",
+             __builtin_return_address(0),
+             (void *)list,
+             index,
+             (unsigned long long)address);
     command_list_root_address(list, true, index, address, DISCOVERY_ROOT_CBV);
 }
 
 static void PE_MS_ABI command_list_set_compute_root_shader_resource_view(
     struct xbox_command_list *list, uint32_t index, uint64_t address)
 {
-    log_info("D3D12CommandList::SetComputeRootShaderResourceView: caller=%p list=%p index=%u address=0x%llx",
-             __builtin_return_address(0), (void *)list, index, (unsigned long long)address);
+    log_info("D3D12CommandList::SetComputeRootShaderResourceView: caller=%p list=%p index=%u "
+             "address=0x%llx",
+             __builtin_return_address(0),
+             (void *)list,
+             index,
+             (unsigned long long)address);
     command_list_root_address(list, true, index, address, DISCOVERY_ROOT_SRV);
 }
 
 static void PE_MS_ABI command_list_set_compute_root_unordered_access_view(
     struct xbox_command_list *list, uint32_t index, uint64_t address)
 {
-    log_info("D3D12CommandList::SetComputeRootUnorderedAccessView: caller=%p list=%p index=%u address=0x%llx",
-             __builtin_return_address(0), (void *)list, index, (unsigned long long)address);
+    log_info("D3D12CommandList::SetComputeRootUnorderedAccessView: caller=%p list=%p index=%u "
+             "address=0x%llx",
+             __builtin_return_address(0),
+             (void *)list,
+             index,
+             (unsigned long long)address);
     command_list_root_address(list, true, index, address, DISCOVERY_ROOT_UAV);
 }
 
-static void PE_MS_ABI command_list_set_compute_root_32bit_constant(
-    struct xbox_command_list *list, uint32_t index, uint32_t value, uint32_t offset)
+static void PE_MS_ABI command_list_set_compute_root_32bit_constant(struct xbox_command_list *list,
+                                                                   uint32_t index,
+                                                                   uint32_t value,
+                                                                   uint32_t offset)
 {
     log_info("D3D12CommandList::SetComputeRoot32BitConstant: caller=%p list=%p index=%u offset=%u",
-             __builtin_return_address(0), (void *)list, index, offset);
+             __builtin_return_address(0),
+             (void *)list,
+             index,
+             offset);
     command_list_root_constants(list, true, index, 1, &value, offset);
 }
 
-static void PE_MS_ABI command_list_set_compute_root_32bit_constants(
-    struct xbox_command_list *list, uint32_t index, uint32_t count, const void *values, uint32_t offset)
+static void PE_MS_ABI command_list_set_compute_root_32bit_constants(struct xbox_command_list *list,
+                                                                    uint32_t index,
+                                                                    uint32_t count,
+                                                                    const void *values,
+                                                                    uint32_t offset)
 {
     log_info("D3D12CommandList::SetComputeRoot32BitConstants: caller=%p list=%p index=%u offset=%u",
-             __builtin_return_address(0), (void *)list, index, offset);
+             __builtin_return_address(0),
+             (void *)list,
+             index,
+             offset);
     command_list_root_constants(list, true, index, count, values, offset);
 }
 
 static void PE_MS_ABI command_list_set_graphics_root_descriptor_table(
     struct xbox_command_list *list, uint32_t index, uint64_t address)
 {
-    log_info("D3D12CommandList::SetGraphicsRootDescriptorTable: caller=%p list=%p index=%u address=0x%llx",
-             __builtin_return_address(0), (void *)list, index, (unsigned long long)address);
+    log_info("D3D12CommandList::SetGraphicsRootDescriptorTable: caller=%p list=%p index=%u "
+             "address=0x%llx",
+             __builtin_return_address(0),
+             (void *)list,
+             index,
+             (unsigned long long)address);
     command_list_root_address(list, false, index, address, DISCOVERY_ROOT_TABLE);
 }
 
 static void PE_MS_ABI command_list_set_graphics_root_constant_buffer_view(
     struct xbox_command_list *list, uint32_t index, uint64_t address)
 {
-    log_info("D3D12CommandList::SetGraphicsRootConstantBufferView: caller=%p list=%p index=%u address=0x%llx",
-             __builtin_return_address(0), (void *)list, index, (unsigned long long)address);
+    log_info("D3D12CommandList::SetGraphicsRootConstantBufferView: caller=%p list=%p index=%u "
+             "address=0x%llx",
+             __builtin_return_address(0),
+             (void *)list,
+             index,
+             (unsigned long long)address);
     command_list_root_address(list, false, index, address, DISCOVERY_ROOT_CBV);
 }
 
 static void PE_MS_ABI command_list_set_graphics_root_shader_resource_view(
     struct xbox_command_list *list, uint32_t index, uint64_t address)
 {
-    log_info("D3D12CommandList::SetGraphicsRootShaderResourceView: caller=%p list=%p index=%u address=0x%llx",
-             __builtin_return_address(0), (void *)list, index, (unsigned long long)address);
+    log_info("D3D12CommandList::SetGraphicsRootShaderResourceView: caller=%p list=%p index=%u "
+             "address=0x%llx",
+             __builtin_return_address(0),
+             (void *)list,
+             index,
+             (unsigned long long)address);
     command_list_root_address(list, false, index, address, DISCOVERY_ROOT_SRV);
 }
 
 static void PE_MS_ABI command_list_set_graphics_root_unordered_access_view(
     struct xbox_command_list *list, uint32_t index, uint64_t address)
 {
-    log_info("D3D12CommandList::SetGraphicsRootUnorderedAccessView: caller=%p list=%p index=%u address=0x%llx",
-             __builtin_return_address(0), (void *)list, index, (unsigned long long)address);
+    log_info("D3D12CommandList::SetGraphicsRootUnorderedAccessView: caller=%p list=%p index=%u "
+             "address=0x%llx",
+             __builtin_return_address(0),
+             (void *)list,
+             index,
+             (unsigned long long)address);
     command_list_root_address(list, false, index, address, DISCOVERY_ROOT_UAV);
 }
 
-static void PE_MS_ABI command_list_set_graphics_root_32bit_constant(
-    struct xbox_command_list *list, uint32_t index, uint32_t value, uint32_t offset)
+static void PE_MS_ABI command_list_set_graphics_root_32bit_constant(struct xbox_command_list *list,
+                                                                    uint32_t index,
+                                                                    uint32_t value,
+                                                                    uint32_t offset)
 {
     log_info("D3D12CommandList::SetGraphicsRoot32BitConstant: caller=%p list=%p index=%u offset=%u",
-             __builtin_return_address(0), (void *)list, index, offset);
+             __builtin_return_address(0),
+             (void *)list,
+             index,
+             offset);
     command_list_root_constants(list, false, index, 1, &value, offset);
 }
 
-static void PE_MS_ABI command_list_set_graphics_root_32bit_constants(
-    struct xbox_command_list *list, uint32_t index, uint32_t count, const void *values, uint32_t offset)
+static void PE_MS_ABI command_list_set_graphics_root_32bit_constants(struct xbox_command_list *list,
+                                                                     uint32_t index,
+                                                                     uint32_t count,
+                                                                     const void *values,
+                                                                     uint32_t offset)
 {
-    log_info("D3D12CommandList::SetGraphicsRoot32BitConstants: caller=%p list=%p index=%u offset=%u",
-             __builtin_return_address(0), (void *)list, index, offset);
+    log_info(
+        "D3D12CommandList::SetGraphicsRoot32BitConstants: caller=%p list=%p index=%u offset=%u",
+        __builtin_return_address(0),
+        (void *)list,
+        index,
+        offset);
     command_list_root_constants(list, false, index, count, values, offset);
 }
 
-static void PE_MS_ABI command_list_ia_set_index_buffer(
-    struct xbox_command_list *list, const struct discovery_buffer_view *view)
+static void PE_MS_ABI command_list_ia_set_index_buffer(struct xbox_command_list *list,
+                                                       const struct discovery_buffer_view *view)
 {
     list->graphics.has_index_buffer = view != NULL;
     list->graphics.index_buffer = view ? *view : (struct discovery_buffer_view){0};
     const struct discovery_buffer_view *v = &list->graphics.index_buffer;
-    log_info("D3D12CommandList::IASetIndexBuffer: caller=%p list=%p address=0x%llx size=%u format=%u bound=%d",
-             __builtin_return_address(0), (void *)list, (unsigned long long)v->address,
-             v->size, v->stride_or_format, list->graphics.has_index_buffer);
+    log_info("D3D12CommandList::IASetIndexBuffer: caller=%p list=%p address=0x%llx size=%u "
+             "format=%u bound=%d",
+             __builtin_return_address(0),
+             (void *)list,
+             (unsigned long long)v->address,
+             v->size,
+             v->stride_or_format,
+             list->graphics.has_index_buffer);
 }
 
-static void PE_MS_ABI command_list_ia_set_vertex_buffers(
-    struct xbox_command_list *list, uint32_t start, uint32_t count,
-    const struct discovery_buffer_view *views)
+static void PE_MS_ABI command_list_ia_set_vertex_buffers(struct xbox_command_list *list,
+                                                         uint32_t start,
+                                                         uint32_t count,
+                                                         const struct discovery_buffer_view *views)
 {
     log_info("D3D12CommandList::IASetVertexBuffers: caller=%p list=%p start=%u count=%u views=%p",
-             __builtin_return_address(0), (void *)list, start, count, (const void *)views);
+             __builtin_return_address(0),
+             (void *)list,
+             start,
+             count,
+             (const void *)views);
     if (start > DISCOVERY_VERTEX_SLOTS || count > DISCOVERY_VERTEX_SLOTS - start ||
         (count && !views))
         PATCH_ABORT();
     for (uint32_t i = 0; i < count; ++i) {
         list->graphics.vertex_buffers[start + i] = views[i];
-        log_info("VertexBuffer[%u]: address=0x%llx size=%u stride=%u", start + i,
-                 (unsigned long long)views[i].address, views[i].size, views[i].stride_or_format);
+        log_info("VertexBuffer[%u]: address=0x%llx size=%u stride=%u",
+                 start + i,
+                 (unsigned long long)views[i].address,
+                 views[i].size,
+                 views[i].stride_or_format);
     }
 }
 
-static void PE_MS_ABI command_list_om_set_render_targets(
-    struct xbox_command_list *list, uint32_t count, const uintptr_t *targets,
-    int32_t contiguous, const uintptr_t *depth)
+static void PE_MS_ABI command_list_om_set_render_targets(struct xbox_command_list *list,
+                                                         uint32_t count,
+                                                         const uintptr_t *targets,
+                                                         int32_t contiguous,
+                                                         const uintptr_t *depth)
 {
-    log_info("D3D12CommandList::OMSetRenderTargets: caller=%p list=%p count=%u targets=%p contiguous=%d depth=%p",
-             __builtin_return_address(0), (void *)list, count, (const void *)targets,
-             contiguous, (const void *)depth);
+    log_info("D3D12CommandList::OMSetRenderTargets: caller=%p list=%p count=%u targets=%p "
+             "contiguous=%d depth=%p",
+             __builtin_return_address(0),
+             (void *)list,
+             count,
+             (const void *)targets,
+             contiguous,
+             (const void *)depth);
     if (count > DISCOVERY_RENDER_TARGETS || (count && !targets))
         PATCH_ABORT();
     memset(list->graphics.render_targets, 0, sizeof(list->graphics.render_targets));
@@ -2479,122 +5331,152 @@ static void PE_MS_ABI command_list_om_set_render_targets(
     log_info("DepthTarget: handle=0x%llx", (unsigned long long)list->graphics.depth_target);
 }
 
-static void PE_MS_ABI command_list_clear_depth_stencil_view(
-    struct xbox_command_list *list, uintptr_t target, uint32_t flags,
-    float depth, uint8_t stencil, uint32_t count, const struct d3d12_rect *rects)
+static void PE_MS_ABI command_list_clear_depth_stencil_view(struct xbox_command_list *list,
+                                                            uintptr_t target,
+                                                            uint32_t flags,
+                                                            float depth,
+                                                            uint8_t stencil,
+                                                            uint32_t count,
+                                                            const struct d3d12_rect *rects)
 {
-    log_info("D3D12CommandList::ClearDepthStencilView: caller=%p list=%p target=0x%llx flags=0x%x depth=%f stencil=%u rect_count=%u rects=%p (discovery only)",
-             __builtin_return_address(0), (void *)list, (unsigned long long)target,
-             flags, depth, (unsigned)stencil, count, (const void *)rects);
+    log_info("D3D12CommandList::ClearDepthStencilView: caller=%p list=%p target=0x%llx flags=0x%x "
+             "depth=%f stencil=%u rect_count=%u rects=%p (discovery only)",
+             __builtin_return_address(0),
+             (void *)list,
+             (unsigned long long)target,
+             flags,
+             depth,
+             (unsigned)stencil,
+             count,
+             (const void *)rects);
     if (!target || (count && !rects))
         PATCH_ABORT();
-    native_clear_depth_guest(list,target,flags,depth,stencil,count,rects);
+    command_list_record_guest_clear_depth(list, target, flags, depth, stencil, count, rects);
 }
 
-static void PE_MS_ABI command_list_set_marker(
-    struct xbox_command_list *list, uint32_t metadata, const void *data, uint32_t size)
+static void PE_MS_ABI command_list_set_marker(struct xbox_command_list *list,
+                                              uint32_t metadata,
+                                              const void *data,
+                                              uint32_t size)
 {
     log_info("D3D12CommandList::SetMarker: caller=%p list=%p metadata=%u data=%p size=%u",
-             __builtin_return_address(0), (void *)list, metadata, data, size);
+             __builtin_return_address(0),
+             (void *)list,
+             metadata,
+             data,
+             size);
 }
 
-static void PE_MS_ABI command_list_begin_event(
-    struct xbox_command_list *list, uint32_t metadata, const void *data, uint32_t size)
+static void PE_MS_ABI command_list_begin_event(struct xbox_command_list *list,
+                                               uint32_t metadata,
+                                               const void *data,
+                                               uint32_t size)
 {
     log_info("D3D12CommandList::BeginEvent: caller=%p list=%p metadata=%u data=%p size=%u",
-             __builtin_return_address(0), (void *)list, metadata, data, size);
+             __builtin_return_address(0),
+             (void *)list,
+             metadata,
+             data,
+             size);
 }
 
 static void PE_MS_ABI command_list_end_event(struct xbox_command_list *list)
 {
-    log_info("D3D12CommandList::EndEvent: caller=%p list=%p",
-             __builtin_return_address(0), (void *)list);
+    log_info(
+        "D3D12CommandList::EndEvent: caller=%p list=%p", __builtin_return_address(0), (void *)list);
 }
 
-static void PE_MS_ABI command_list_execute_indirect(
-    struct xbox_command_list *list, struct xbox_command_signature *signature,
-    uint32_t max_count, struct xbox_resource *arguments, uint64_t argument_offset,
-    struct xbox_resource *count_buffer, uint64_t count_offset)
+static void PE_MS_ABI command_list_execute_indirect(struct xbox_command_list *list,
+                                                    struct xbox_command_signature *signature,
+                                                    uint32_t max_count,
+                                                    struct xbox_resource *arguments,
+                                                    uint64_t argument_offset,
+                                                    struct xbox_resource *count_buffer,
+                                                    uint64_t count_offset)
 {
     ++list->graphics.indirect_count;
-    log_info("D3D12CommandList::ExecuteIndirect: caller=%p list=%p signature=%p max_count=%u arguments=%p argument_offset=0x%llx count_buffer=%p count_offset=0x%llx (discovery only)",
-             __builtin_return_address(0), (void *)list, (void *)signature, max_count,
-             (void *)arguments, (unsigned long long)argument_offset,
-             (void *)count_buffer, (unsigned long long)count_offset);
+    log_info(
+        "D3D12CommandList::ExecuteIndirect: caller=%p list=%p signature=%p max_count=%u "
+        "arguments=%p argument_offset=0x%llx count_buffer=%p count_offset=0x%llx (discovery only)",
+        __builtin_return_address(0),
+        (void *)list,
+        (void *)signature,
+        max_count,
+        (void *)arguments,
+        (unsigned long long)argument_offset,
+        (void *)count_buffer,
+        (unsigned long long)count_offset);
 }
 
-static void PE_MS_ABI command_list_slot_75(
-    struct xbox_command_list *list,
-    uint32_t enabled)
+static void PE_MS_ABI command_list_slot_75(struct xbox_command_list *list, uint32_t enabled)
 {
     list->slot_75_enabled = enabled != 0;
 
-    log_info(
-        "D3D12CommandListX::Slot75: "
-        "caller=%p list=%p enabled=%u",
-        __builtin_return_address(0),
-        (void *)list,
-        enabled
-    );
+    log_info("D3D12CommandListX::Slot75: "
+             "caller=%p list=%p enabled=%u",
+             __builtin_return_address(0),
+             (void *)list,
+             enabled);
 }
 
-static void PE_MS_ABI command_list_slot_142(
-    struct xbox_command_list *list,
-    uint64_t mask)
+static void PE_MS_ABI command_list_slot_142(struct xbox_command_list *list, uint64_t mask)
 {
     list->compute_unit_mask = mask;
 
-    log_info(
-        "D3D12CommandListX::Slot142: "
-        "caller=%p list=%p mask=0x%016llx",
-        __builtin_return_address(0),
-        (void *)list,
-        (unsigned long long)mask
-    );
+    log_info("D3D12CommandListX::Slot142: "
+             "caller=%p list=%p mask=0x%016llx",
+             __builtin_return_address(0),
+             (void *)list,
+             (unsigned long long)mask);
 }
 
 /* XCL newer Scarlett layout: 127 shading-rate image, 129 mesh dispatch,
  * 148 upload memory. Slots 10 and 31 retain standard D3D12 semantics.
  * These are independent software/discovery implementations, not a GPU backend. */
-static int32_t PE_MS_ABI command_list_reset(
-    struct xbox_command_list *list, struct xbox_command_allocator *allocator,
-    void *pipeline_state)
+static int32_t PE_MS_ABI command_list_reset(struct xbox_command_list *list,
+                                            struct xbox_command_allocator *allocator,
+                                            void *pipeline_state)
 {
     return command_list_reset_x(list, allocator, pipeline_state, 0);
 }
 
-static void PE_MS_ABI command_list_rs_set_shading_rate_image(
-    struct xbox_command_list *list, struct xbox_resource *resource)
+static void PE_MS_ABI command_list_rs_set_shading_rate_image(struct xbox_command_list *list,
+                                                             struct xbox_resource *resource)
 {
     list->graphics.shading_rate_image = resource;
-    log_info("RSSetShadingRateImage: list=%p resource=%p",
-             (void *)list, (void *)resource);
+    log_info("RSSetShadingRateImage: list=%p resource=%p", (void *)list, (void *)resource);
 }
 
-static void PE_MS_ABI command_list_dispatch_mesh(
-    struct xbox_command_list *list, uint32_t x, uint32_t y, uint32_t z)
+static void PE_MS_ABI command_list_dispatch_mesh(struct xbox_command_list *list,
+                                                 uint32_t x,
+                                                 uint32_t y,
+                                                 uint32_t z)
 {
     ++list->graphics.mesh_dispatch_count;
-    log_info("DispatchMesh: list=%p groups=[%u,%u,%u] (discovery only)",
-             (void *)list, x, y, z);
+    log_info("DispatchMesh: list=%p groups=[%u,%u,%u] (discovery only)", (void *)list, x, y, z);
 }
 
-static void PE_MS_ABI command_list_set_predication(
-    struct xbox_command_list *list, struct xbox_resource *buffer,
-    uint64_t offset, uint32_t operation)
+static void PE_MS_ABI command_list_set_predication(struct xbox_command_list *list,
+                                                   struct xbox_resource *buffer,
+                                                   uint64_t offset,
+                                                   uint32_t operation)
 {
     list->graphics.predicate_buffer = buffer;
     list->graphics.predicate_offset = offset;
     list->graphics.predicate_operation = operation;
     log_info("SetPredication: list=%p buffer=%p offset=%llu op=%u (discovery only)",
-             (void *)list, (void *)buffer, (unsigned long long)offset, operation);
+             (void *)list,
+             (void *)buffer,
+             (unsigned long long)offset,
+             operation);
 }
 
-static void *PE_MS_ABI command_list_allocate_upload_memory(
-    struct xbox_command_list *list, uint64_t size, uint64_t alignment)
+static void *PE_MS_ABI command_list_allocate_upload_memory(struct xbox_command_list *list,
+                                                           uint64_t size,
+                                                           uint64_t alignment)
 {
-    if (!list->allocator || !size || !alignment ||
-        (alignment & (alignment - 1)) || size > SIZE_MAX || alignment > SIZE_MAX)
+    if (!list->allocator || !size || !alignment || (alignment & (alignment - 1)) ||
+        size > SIZE_MAX || alignment > SIZE_MAX)
         PATCH_RETURN_ERROR(NULL);
     if (alignment < sizeof(void *))
         alignment = sizeof(void *);
@@ -2609,19 +5491,22 @@ static void *PE_MS_ABI command_list_allocate_upload_memory(
     block->next = list->allocator->uploads;
     list->allocator->uploads = block;
     log_info("AllocateUploadMemory: list=%p size=%llu align=%llu address=%p",
-             (void *)list, (unsigned long long)size,
-             (unsigned long long)alignment, block->memory);
+             (void *)list,
+             (unsigned long long)size,
+             (unsigned long long)alignment,
+             block->memory);
     return block->memory;
 }
 
-
 static void PE_MS_ABI list_clear_state(struct xbox_command_list *list, void *pipeline)
 {
-    uint64_t draws=list->graphics.draw_count, dispatches=list->graphics.dispatch_count;
-    uint64_t indirect=list->graphics.indirect_count, mesh=list->graphics.mesh_dispatch_count;
+    uint64_t draws = list->graphics.draw_count, dispatches = list->graphics.dispatch_count;
+    uint64_t indirect = list->graphics.indirect_count, mesh = list->graphics.mesh_dispatch_count;
     command_list_reset_discovery_state(list);
-    list->graphics.draw_count=draws; list->graphics.dispatch_count=dispatches;
-    list->graphics.indirect_count=indirect; list->graphics.mesh_dispatch_count=mesh;
+    list->graphics.draw_count = draws;
+    list->graphics.dispatch_count = dispatches;
+    list->graphics.indirect_count = indirect;
+    list->graphics.mesh_dispatch_count = mesh;
     list->pipeline_state = pipeline;
     list->graphics_root_signature = NULL;
     list->descriptor_heap_count = 0;
@@ -2634,82 +5519,145 @@ static void PE_MS_ABI list_clear_state(struct xbox_command_list *list, void *pip
     /* ClearState does not discard commands already recorded. */
 }
 
-static void PE_MS_ABI list_copy_memory(struct xbox_command_list *list, uint64_t dst,
-                                     uint64_t src, uint64_t size, uint32_t flags)
+static void PE_MS_ABI list_copy_memory(
+    struct xbox_command_list *list, uint64_t dst, uint64_t src, uint64_t size, uint32_t flags)
 {
     if (flags || !size || (size & 3)) {
         log_err("CopyMemoryToMemoryX: unsupported size/flags");
         return;
     }
-    command_list_record_memory_op(list, (struct deferred_gpu_write){
-        .address=dst, .source=src, .size=size, .bulk_kind=1});
+    command_list_record_memory_op(
+        list,
+        (struct deferred_gpu_write){.address = dst, .source = src, .size = size, .bulk_kind = 1});
 }
-static void list_fill(struct xbox_command_list *list, uint64_t dst, uint64_t size,
-                      const void *pattern, unsigned width)
+static void list_fill(struct xbox_command_list *list,
+                      uint64_t dst,
+                      uint64_t size,
+                      const void *pattern,
+                      unsigned width)
 {
     if (!pattern || !size || size % width || size > (UINT64_C(256) << 20)) {
-        log_err("FillMemoryX: invalid size/pattern"); return;
+        log_err("FillMemoryX: invalid size/pattern");
+        return;
     }
-    struct deferred_gpu_write op = {.address=dst, .size=size, .bulk_kind=2};
-    for (unsigned i=0; i<16; i+=width) memcpy(op.pattern+i, pattern, width);
+    struct deferred_gpu_write op = {.address = dst, .size = size, .bulk_kind = 2};
+    for (unsigned i = 0; i < 16; i += width)
+        memcpy(op.pattern + i, pattern, width);
     command_list_record_memory_op(list, op);
 }
 static void PE_MS_ABI list_fill32(struct xbox_command_list *l, uint64_t a, uint64_t n, uint32_t v)
-{ list_fill(l,a,n,&v,4); }
-static void PE_MS_ABI list_fill64(struct xbox_command_list *l, uint64_t a, uint64_t n, uint64_t v)
-{ list_fill(l,a,n,&v,8); }
-static void PE_MS_ABI list_fill128(struct xbox_command_list *l, uint64_t a, uint64_t n, const void *v)
-{ list_fill(l,a,n,v,16); }
-static void PE_MS_ABI list_wait32(struct xbox_command_list *l, uint64_t a, uint32_t cmp,
-                                uint32_t v, uint32_t mask, uint32_t flags)
 {
-    command_list_record_memory_op(l,(struct deferred_gpu_write){.address=a,.value=v,
-        .width=4,.is_wait=true,.comparison=cmp,.mask=mask,.flags=flags});
+    list_fill(l, a, n, &v, 4);
 }
-static void PE_MS_ABI list_dispatch_x(struct xbox_command_list *l, uint32_t x,
-                                    uint32_t y, uint32_t z, uint32_t flags)
+static void PE_MS_ABI list_fill64(struct xbox_command_list *l, uint64_t a, uint64_t n, uint64_t v)
+{
+    list_fill(l, a, n, &v, 8);
+}
+static void PE_MS_ABI list_fill128(struct xbox_command_list *l,
+                                   uint64_t a,
+                                   uint64_t n,
+                                   const void *v)
+{
+    list_fill(l, a, n, v, 16);
+}
+static void PE_MS_ABI list_wait32(struct xbox_command_list *l,
+                                  uint64_t a,
+                                  uint32_t cmp,
+                                  uint32_t v,
+                                  uint32_t mask,
+                                  uint32_t flags)
+{
+    command_list_record_memory_op(l,
+                                  (struct deferred_gpu_write){.address = a,
+                                                              .value = v,
+                                                              .width = 4,
+                                                              .is_wait = true,
+                                                              .comparison = cmp,
+                                                              .mask = mask,
+                                                              .flags = flags});
+}
+static void PE_MS_ABI
+list_dispatch_x(struct xbox_command_list *l, uint32_t x, uint32_t y, uint32_t z, uint32_t flags)
 {
     log_dbg("DispatchX flags=%#x", flags);
-    command_list_dispatch(l,x,y,z);
+    command_list_dispatch(l, x, y, z);
 }
-static void PE_MS_ABI list_write32_top(struct xbox_command_list *l, uint64_t a, uint32_t v, uint32_t flags)
-{ command_list_write32_bottom_of_pipe_x(l,a,v,0,0); (void)flags; }
-static void PE_MS_ABI list_write64_top(struct xbox_command_list *l, uint64_t a, uint64_t v, uint32_t flags)
-{ command_list_write64_bottom_of_pipe_x(l,a,v,0,(flags & 0xC) ? 1 : 0); }
-static void PE_MS_ABI list_write32_shader(struct xbox_command_list *l, uint64_t a, uint32_t v, uint32_t stage)
-{ command_list_write32_bottom_of_pipe_x(l,a,v,0,0); (void)stage; }
-static void PE_MS_ABI list_copy_buffer(struct xbox_command_list *, struct xbox_resource *, uint64_t,
-                                     struct xbox_resource *, uint64_t, uint64_t);
-static void PE_MS_ABI list_copy_resource(struct xbox_command_list *, struct xbox_resource *, struct xbox_resource *);
-
-static void PE_MS_ABI list_depth_bias(struct xbox_command_list *l, float b, float clamp, float slope)
+static void PE_MS_ABI list_write32_top(struct xbox_command_list *l,
+                                       uint64_t a,
+                                       uint32_t v,
+                                       uint32_t flags)
 {
-    l->graphics.depth_bias=b; l->graphics.depth_bias_clamp=clamp;
-    l->graphics.slope_scaled_depth_bias=slope;
+    command_list_write32_bottom_of_pipe_x(l, a, v, 0, 0);
+    (void)flags;
+}
+static void PE_MS_ABI list_write64_top(struct xbox_command_list *l,
+                                       uint64_t a,
+                                       uint64_t v,
+                                       uint32_t flags)
+{
+    command_list_write64_bottom_of_pipe_x(l, a, v, 0, (flags & 0xC) ? 1 : 0);
+}
+static void PE_MS_ABI list_write32_shader(struct xbox_command_list *l,
+                                          uint64_t a,
+                                          uint32_t v,
+                                          uint32_t stage)
+{
+    command_list_write32_bottom_of_pipe_x(l, a, v, 0, 0);
+    (void)stage;
+}
+static void PE_MS_ABI list_copy_buffer(struct xbox_command_list *,
+                                       struct xbox_resource *,
+                                       uint64_t,
+                                       struct xbox_resource *,
+                                       uint64_t,
+                                       uint64_t);
+static void PE_MS_ABI list_copy_resource(struct xbox_command_list *,
+                                         struct xbox_resource *,
+                                         struct xbox_resource *);
+
+static void PE_MS_ABI list_depth_bias(struct xbox_command_list *l,
+                                      float b,
+                                      float clamp,
+                                      float slope)
+{
+    l->graphics.depth_bias = b;
+    l->graphics.depth_bias_clamp = clamp;
+    l->graphics.slope_scaled_depth_bias = slope;
     log_dbg("RSSetDepthBiasX: %f %f %f", b, clamp, slope);
 }
-static void PE_MS_ABI list_flush_pipeline(struct xbox_command_list *l, uint32_t flags,
-                                         uint64_t address, uint64_t bytes)
+static void PE_MS_ABI list_flush_pipeline(struct xbox_command_list *l,
+                                          uint32_t flags,
+                                          uint64_t address,
+                                          uint64_t bytes)
 {
     log_dbg("FlushPipelineX: list=%p flags=%#x address=%llx bytes=%llu (software ordering)",
-            (void *)l, flags, (unsigned long long)address, (unsigned long long)bytes);
+            (void *)l,
+            flags,
+            (unsigned long long)address,
+            (unsigned long long)bytes);
 }
-static void PE_MS_ABI list_flush_cache(struct xbox_command_list *l, uint32_t flags,
-                                      uint32_t wait, uint64_t address, uint64_t bytes)
+static void PE_MS_ABI list_flush_cache(
+    struct xbox_command_list *l, uint32_t flags, uint32_t wait, uint64_t address, uint64_t bytes)
 {
     log_dbg("FlushCacheRangeX: wait=%#x", wait);
     list_flush_pipeline(l, flags, address, bytes);
 }
 static void PE_MS_ABI list_copy_resource_flags(struct xbox_command_list *l,
-    struct xbox_resource *dst, struct xbox_resource *src, uint32_t flags)
+                                               struct xbox_resource *dst,
+                                               struct xbox_resource *src,
+                                               uint32_t flags)
 {
-    if (flags) log_warn("CopyResourceX: flags %#x not emulated", flags);
-    if (dst != src) list_copy_resource(l,dst,src);
+    if (flags)
+        log_warn("CopyResourceX: flags %#x not emulated", flags);
+    if (dst != src)
+        list_copy_resource(l, dst, src);
 }
 /* HRESULT-returning metadata methods must not pretend to succeed. */
 static int32_t PE_MS_ABI list_metadata_unsupported(struct xbox_command_list *l)
 {
-    log_err("D3D12 list metadata unsupported: list=%p caller=%p", (void *)l, __builtin_return_address(0));
+    log_err("D3D12 list metadata unsupported: list=%p caller=%p",
+            (void *)l,
+            __builtin_return_address(0));
     return E_NOTIMPL;
 }
 
@@ -2717,49 +5665,49 @@ static int32_t PE_MS_ABI list_metadata_unsupported(struct xbox_command_list *l)
  * interpreted; their side effects are intentionally absent. */
 static void list_install_extra(struct xbox_command_list *list)
 {
-    static const unsigned skipped[] = {16,18,19,26,27,28,29,30,49,53,54,55,
-        59,60,68,78,81,83,84,85,87,88,89,93,94,128};
-    for (size_t i=0;i<sizeof(skipped)/sizeof(skipped[0]);++i)
-        list->base.methods[skipped[i]]=com_stubs[skipped[i]];
-    for (unsigned i=3;i<=6;++i) COM_METHOD(&list->base,i,list_metadata_unsupported);
-    COM_METHOD(&list->base,69,list_flush_pipeline);
-    COM_METHOD(&list->base,86,list_copy_resource_flags);
-    COM_METHOD(&list->base,96,list_depth_bias);
-    COM_METHOD(&list->base,131,list_flush_cache);
-    COM_METHOD(&list->base,132,list_flush_cache);
-    COM_METHOD(&list->base,11,list_clear_state);
-    COM_METHOD(&list->base,15,list_copy_buffer);
-    COM_METHOD(&list->base,17,list_copy_resource);
-    COM_METHOD(&list->base,61,command_list_execute_indirect);
-    COM_METHOD(&list->base,62,list_copy_memory);
-    COM_METHOD(&list->base,63,list_fill32);
-    COM_METHOD(&list->base,64,list_fill64);
-    COM_METHOD(&list->base,65,list_fill128);
-    COM_METHOD(&list->base,73,list_wait32);
-    COM_METHOD(&list->base,80,list_dispatch_x);
-    COM_METHOD(&list->base,90,list_write32_top);
-    COM_METHOD(&list->base,91,list_write64_top);
-    COM_METHOD(&list->base,92,list_write32_shader);
-
+    static const unsigned skipped[] = {16, 18, 19, 26, 27, 28, 29, 30, 49, 53, 54, 55, 59,
+                                       60, 68, 78, 81, 83, 84, 85, 87, 88, 89, 93, 94, 128};
+    for (size_t i = 0; i < sizeof(skipped) / sizeof(skipped[0]); ++i)
+        list->base.methods[skipped[i]] = com_stubs[skipped[i]];
+    for (unsigned i = 3; i <= 6; ++i)
+        COM_METHOD(&list->base, i, list_metadata_unsupported);
+    COM_METHOD(&list->base, 69, list_flush_pipeline);
+    COM_METHOD(&list->base, 86, list_copy_resource_flags);
+    COM_METHOD(&list->base, 96, list_depth_bias);
+    COM_METHOD(&list->base, 131, list_flush_cache);
+    COM_METHOD(&list->base, 132, list_flush_cache);
+    COM_METHOD(&list->base, 11, list_clear_state);
+    COM_METHOD(&list->base, 15, list_copy_buffer);
+    COM_METHOD(&list->base, 17, list_copy_resource);
+    COM_METHOD(&list->base, 61, command_list_execute_indirect);
+    COM_METHOD(&list->base, 62, list_copy_memory);
+    COM_METHOD(&list->base, 63, list_fill32);
+    COM_METHOD(&list->base, 64, list_fill64);
+    COM_METHOD(&list->base, 65, list_fill128);
+    COM_METHOD(&list->base, 73, list_wait32);
+    COM_METHOD(&list->base, 80, list_dispatch_x);
+    COM_METHOD(&list->base, 90, list_write32_top);
+    COM_METHOD(&list->base, 91, list_write64_top);
+    COM_METHOD(&list->base, 92, list_write32_shader);
 }
 
-static void PE_MS_ABI command_list_driver_hint_x(
-    struct xbox_command_list *list,
-    uint32_t feature,
-    uint32_t value)
+static void PE_MS_ABI command_list_driver_hint_x(struct xbox_command_list *list,
+                                                 uint32_t feature,
+                                                 uint32_t value)
 {
     log_info("D3D12CommandList::DriverHintX: "
              "list=%p feature=%u value=%u",
-             (void *)list, feature, value);
+             (void *)list,
+             feature,
+             value);
 }
 
-static int32_t PE_MS_ABI device_create_command_list_x(
-    struct xbox_device *device,
-    const struct d3d12_command_list_desc_x *desc,
-    struct xbox_command_allocator *allocator,
-    void *pipeline_state,
-    const uint8_t *iid,
-    void **out)
+static int32_t PE_MS_ABI device_create_command_list_x(struct xbox_device *device,
+                                                      const struct d3d12_command_list_desc_x *desc,
+                                                      struct xbox_command_allocator *allocator,
+                                                      void *pipeline_state,
+                                                      const uint8_t *iid,
+                                                      void **out)
 {
     if (out == NULL)
         PATCH_RETURN_ERROR(E_POINTER);
@@ -2771,35 +5719,29 @@ static int32_t PE_MS_ABI device_create_command_list_x(
 
     log_iid("CreateCommandListX", iid);
 
-    log_info(
-        "D3D12Device::CreateCommandListX: "
-        "caller=%p type=%u "
-        "reserved=[0x%x, 0x%x, 0x%x] "
-        "allocator=%p pipeline=%p",
-        __builtin_return_address(0),
-        desc->type,
-        desc->reserved[0],
-        desc->reserved[1],
-        desc->reserved[2],
-        (void *)allocator,
-        pipeline_state
-    );
+    log_info("D3D12Device::CreateCommandListX: "
+             "caller=%p type=%u "
+             "reserved=[0x%x, 0x%x, 0x%x] "
+             "allocator=%p pipeline=%p",
+             __builtin_return_address(0),
+             desc->type,
+             desc->reserved[0],
+             desc->reserved[1],
+             desc->reserved[2],
+             (void *)allocator,
+             pipeline_state);
 
     bool is_extended = iid_equal(iid, command_list_x_iid);
 
-    if (!is_extended &&
-        !iid_equal(iid, graphics_command_list_iid))
+    if (!is_extended && !iid_equal(iid, graphics_command_list_iid))
         PATCH_RETURN_WARN(E_NOINTERFACE);
 
     struct xbox_command_list *list =
-        (struct xbox_command_list *)
-        com_create(
-            sizeof(*list),
-            is_extended ? "CommandListX" : "GraphicsCommandList",
-            iid,
-            &device->base,
-            false
-        );
+        (struct xbox_command_list *)com_create(sizeof(*list),
+                                               is_extended ? "CommandListX" : "GraphicsCommandList",
+                                               iid,
+                                               &device->base,
+                                               false);
 
     if (list == NULL)
         PATCH_RETURN_ERROR(E_OUTOFMEMORY);
@@ -2878,78 +5820,64 @@ static int32_t PE_MS_ABI device_create_command_list_x(
 }
 
 static int32_t PE_MS_ABI device_set_frame_interval_x(
-    struct xbox_device *device,
-    void *output,
-    uint32_t interval_us,
-    uint32_t period,
-    uint32_t flags)
+    struct xbox_device *device, void *output, uint32_t interval_us, uint32_t period, uint32_t flags)
 {
-    log_info(
-        "D3D12Device::SetFrameIntervalX: "
-        "caller=%p device=%p output=%p "
-        "interval_us=%u period=%u flags=0x%x",
-        __builtin_return_address(0),
-        (void *)device,
-        output,
-        interval_us,
-        period,
-        flags
-    );
+    log_info("D3D12Device::SetFrameIntervalX: "
+             "caller=%p device=%p output=%p "
+             "interval_us=%u period=%u flags=0x%x",
+             __builtin_return_address(0),
+             (void *)device,
+             output,
+             interval_us,
+             period,
+             flags);
 
     return S_OK;
 }
 
-static int32_t PE_MS_ABI device_schedule_frame_event_x(
-    struct xbox_device *device,
-    uint32_t type,
-    uint32_t offset_us,
-    const void *ancillary,
-    uint32_t flags)
+static int32_t PE_MS_ABI device_schedule_frame_event_x(struct xbox_device *device,
+                                                       uint32_t type,
+                                                       uint32_t offset_us,
+                                                       const void *ancillary,
+                                                       uint32_t flags)
 {
-    log_info(
-        "D3D12Device::ScheduleFrameEventX: "
-        "caller=%p device=%p type=%u "
-        "offset_us=%u ancillary=%p flags=0x%x",
-        __builtin_return_address(0),
-        (void *)device,
-        type,
-        offset_us,
-        ancillary,
-        flags
-    );
+    log_info("D3D12Device::ScheduleFrameEventX: "
+             "caller=%p device=%p type=%u "
+             "offset_us=%u ancillary=%p flags=0x%x",
+             __builtin_return_address(0),
+             (void *)device,
+             type,
+             offset_us,
+             ancillary,
+             flags);
 
     return S_OK;
 }
 
 static _Atomic uint64_t next_frame_token = 1;
 
-static int32_t PE_MS_ABI device_wait_frame_event_x(
-    struct xbox_device *device,
-    uint32_t event_type,
-    uint32_t timeout_ms,
-    void *ancillary,
-    uint32_t flags,
-    uint64_t *token)
+static int32_t PE_MS_ABI device_wait_frame_event_x(struct xbox_device *device,
+                                                   uint32_t event_type,
+                                                   uint32_t timeout_ms,
+                                                   void *ancillary,
+                                                   uint32_t flags,
+                                                   uint64_t *token)
 {
     (void)device;
 
     if (!token)
         PATCH_RETURN_ERROR(E_POINTER);
 
-    *token = atomic_fetch_add_explicit(
-        &next_frame_token, 1, memory_order_relaxed
-    );
+    *token = atomic_fetch_add_explicit(&next_frame_token, 1, memory_order_relaxed);
 
-    log_info(
-        "D3D12Device::WaitFrameEventX: "
-        "type=%u timeout=%u ancillary=%p "
-        "flags=0x%x token=%llu (synthetic)",
-        event_type,
-        timeout_ms,
-        ancillary,
-        flags,
-        (unsigned long long)*token
-    );
+    log_info("D3D12Device::WaitFrameEventX: "
+             "type=%u timeout=%u ancillary=%p "
+             "flags=0x%x token=%llu (synthetic)",
+             event_type,
+             timeout_ms,
+             ancillary,
+             flags,
+             (unsigned long long)*token);
 
     return S_OK;
 }
@@ -2976,28 +5904,38 @@ static uint32_t descriptor_increment_size(uint32_t type)
     }
 }
 
-static uint32_t PE_MS_ABI
-device_get_descriptor_handle_increment_size(
-    struct xbox_device *device,
-    uint32_t type)
+static uint32_t PE_MS_ABI device_get_descriptor_handle_increment_size(struct xbox_device *device,
+                                                                      uint32_t type)
 {
     uint32_t size = descriptor_increment_size(type);
 
-    log_info(
-        "D3D12Device::GetDescriptorHandleIncrementSize: "
-        "caller=%p device=%p type=%u size=%u",
-        __builtin_return_address(0),
-        (void *)device,
-        type,
-        size
-    );
+    log_info("D3D12Device::GetDescriptorHandleIncrementSize: "
+             "caller=%p device=%p type=%u size=%u",
+             __builtin_return_address(0),
+             (void *)device,
+             type,
+             size);
 
     return size;
 }
 
 static const uint8_t resource_iid[16] = {
-    0xbe, 0x42, 0x64, 0x69, 0x2e, 0xa7, 0x59, 0x40,
-    0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad,
+    0xbe,
+    0x42,
+    0x64,
+    0x69,
+    0x2e,
+    0xa7,
+    0x59,
+    0x40,
+    0xbc,
+    0x79,
+    0x5b,
+    0x5c,
+    0x98,
+    0x04,
+    0x0f,
+    0xad,
 };
 
 struct d3d12_resource_desc {
@@ -3019,8 +5957,7 @@ struct d3d12_resource_desc {
     uint32_t reserved;
 };
 
-_Static_assert(sizeof(struct d3d12_resource_desc) == 56,
-               "Invalid resource descriptor layout");
+_Static_assert(sizeof(struct d3d12_resource_desc) == 56, "Invalid resource descriptor layout");
 
 _Static_assert(offsetof(struct d3d12_resource_desc, width) == 16,
                "Invalid resource descriptor width offset");
@@ -3031,7 +5968,7 @@ _Static_assert(offsetof(struct d3d12_resource_desc, flags) == 48,
 /* Only the first two entries of the exported hook table are used here. */
 struct xmem_allocation_hooks {
     void *(PE_MS_ABI *allocate)(size_t size, uint64_t attributes);
-    void (PE_MS_ABI *release)(void *address, uint64_t attributes);
+    void(PE_MS_ABI *release)(void *address, uint64_t attributes);
 };
 
 /*
@@ -3048,63 +5985,79 @@ struct xbox_resource {
     void *owned_mapping;
     size_t owned_length;
     uint64_t owned_size; /* usable bytes from gpu_address */
-    void (PE_MS_ABI *release_display_memory)(void *, uint64_t);
+    void(PE_MS_ABI *release_display_memory)(void *, uint64_t);
     struct d3d12_resource_desc desc;
     uint32_t initial_state;
-    struct ng_image *native;
-    struct xbox_resource *native_next;
+    /* Shared backing survives guest resource destruction until the GPU retires. */
+    struct vulkan_image_backing *vulkan_image;
+    struct xbox_resource *resource_next;
 };
 
-static struct ng_image *native_image_get(struct xbox_device *,uint64_t);
+static struct vulkan_image_backing *device_get_vulkan_image(struct xbox_device *, uint64_t);
 static void PE_MS_ABI list_copy_buffer(struct xbox_command_list *list,
-    struct xbox_resource *dst, uint64_t doff, struct xbox_resource *src,
-    uint64_t soff, uint64_t size)
+                                       struct xbox_resource *dst,
+                                       uint64_t doff,
+                                       struct xbox_resource *src,
+                                       uint64_t soff,
+                                       uint64_t size)
 {
     if (!dst || !src || dst->desc.dimension != 1 || src->desc.dimension != 1 ||
-        doff > dst->desc.width || size > dst->desc.width-doff ||
-        soff > src->desc.width || size > src->desc.width-soff ||
-        doff > UINT64_MAX-dst->gpu_address || soff > UINT64_MAX-src->gpu_address) {
-        log_err("CopyBufferRegion: unsupported or out of bounds"); return;
-    }
-    if (size) command_list_record_memory_op(list,(struct deferred_gpu_write){
-        .address=dst->gpu_address+doff,.source=src->gpu_address+soff,.size=size,.bulk_kind=1});
-}
-static void PE_MS_ABI list_copy_resource(struct xbox_command_list *list,
-    struct xbox_resource *dst, struct xbox_resource *src)
-{
-    if(dst&&src&&dst->desc.dimension==3&&src->desc.dimension==3){
-        struct xbox_device *dev=(void *)list->base.parent;
-        struct ng_image *d=native_image_get(dev,dst->gpu_address),*s=native_image_get(dev,src->gpu_address);
-        struct ng_record *r=d&&s?native_record(list):NULL;
-        bool ok=r&&ng_copy_image(r,d,s);ng_image_release(d);ng_image_release(s);
-        if(!ok)log_warn("CopyResource: unsupported native image pair");
+        doff > dst->desc.width || size > dst->desc.width - doff || soff > src->desc.width ||
+        size > src->desc.width - soff || doff > UINT64_MAX - dst->gpu_address ||
+        soff > UINT64_MAX - src->gpu_address) {
+        log_err("CopyBufferRegion: unsupported or out of bounds");
         return;
     }
-    if (!dst || !src || dst->desc.width != src->desc.width ||
-        dst->desc.dimension != 1 || src->desc.dimension != 1) {
-        log_warn("CopyResource: only equal-sized buffers supported"); return;
+    if (size)
+        command_list_record_memory_op(
+            list,
+            (struct deferred_gpu_write){.address = dst->gpu_address + doff,
+                                        .source = src->gpu_address + soff,
+                                        .size = size,
+                                        .bulk_kind = 1});
+}
+static void PE_MS_ABI list_copy_resource(struct xbox_command_list *list,
+                                         struct xbox_resource *dst,
+                                         struct xbox_resource *src)
+{
+    if (dst && src && dst->desc.dimension == 3 && src->desc.dimension == 3) {
+        struct xbox_device *dev = (void *)list->base.parent;
+        struct vulkan_image_backing *d = device_get_vulkan_image(dev, dst->gpu_address),
+                                    *s = device_get_vulkan_image(dev, src->gpu_address);
+        struct vulkan_command_segment *r = d && s ? command_list_get_vulkan_segment(list) : NULL;
+        bool ok = r && command_segment_copy_image(r, d, s);
+        image_backing_release(d);
+        image_backing_release(s);
+        if (!ok)
+            log_warn("CopyResource: unsupported native image pair");
+        return;
     }
-    list_copy_buffer(list,dst,0,src,0,src->desc.width);
+    if (!dst || !src || dst->desc.width != src->desc.width || dst->desc.dimension != 1 ||
+        src->desc.dimension != 1) {
+        log_warn("CopyResource: only equal-sized buffers supported");
+        return;
+    }
+    list_copy_buffer(list, dst, 0, src, 0, src->desc.width);
 }
 
-static void native_resource_register(struct xbox_resource *);
-static void native_resource_unregister(struct xbox_resource *);
-static void placed_resource_destroy(struct com_object *object){native_resource_unregister((struct xbox_resource *)object);}
-
-static int32_t PE_MS_ABI queue_present_x(
-    struct xbox_command_queue *queue,
-    uint32_t plane_count,
-    const struct xbox_present_plane *planes,
-    const void *parameters)
+static void resource_register_vulkan_backing(struct xbox_resource *);
+static void resource_unregister_vulkan_backing(struct xbox_resource *);
+static void placed_resource_destroy(struct com_object *object)
 {
-    log_info(
-        "D3D12CommandQueue::PresentX: "
-        "caller=%p queue=%p planes=%u parameters=%p",
-        __builtin_return_address(0),
-        (void *)queue,
-        plane_count,
-        (const void *)parameters
-    );
+    resource_unregister_vulkan_backing((struct xbox_resource *)object);
+}
+
+static int32_t PE_MS_ABI queue_present_x(struct xbox_command_queue *queue,
+                                         uint32_t plane_count,
+                                         const struct xbox_present_plane *planes,
+                                         const void *parameters)
+{
+    log_info("D3D12CommandQueue::PresentX: "
+             "caller=%p queue=%p planes=%u parameters=%p",
+             __builtin_return_address(0),
+             (void *)queue,
+             plane_count,
+             (const void *)parameters);
 
     if (plane_count && !planes)
         PATCH_RETURN_ERROR(E_POINTER);
@@ -3112,16 +6065,14 @@ static int32_t PE_MS_ABI queue_present_x(
     for (uint32_t i = 0; i < plane_count; ++i) {
         const struct xbox_present_plane *plane = &planes[i];
 
-        log_info(
-            "Present plane[%u]: token=%llu resources=%u "
-            "color_space=%d scale_filter=%d flags=0x%x",
-            i,
-            (unsigned long long)plane->token,
-            plane->resource_count,
-            plane->color_space,
-            plane->scale_filter,
-            plane->flags
-        );
+        log_info("Present plane[%u]: token=%llu resources=%u "
+                 "color_space=%d scale_filter=%d flags=0x%x",
+                 i,
+                 (unsigned long long)plane->token,
+                 plane->resource_count,
+                 plane->color_space,
+                 plane->scale_filter,
+                 plane->flags);
 
         if (plane->resource_count && !plane->resources)
             PATCH_RETURN_ERROR(E_POINTER);
@@ -3132,71 +6083,88 @@ static int32_t PE_MS_ABI queue_present_x(
             if (!resource)
                 PATCH_RETURN_ERROR(E_POINTER);
 
-            log_info(
-                "Present resource[%u]: object=%p "
-                "address=0x%llx size=%llux%u format=%u",
-                j,
-                (void *)resource,
-                (unsigned long long)resource->gpu_address,
-                (unsigned long long)resource->desc.width,
-                resource->desc.height,
-                resource->desc.format
-            );
+            log_info("Present resource[%u]: object=%p "
+                     "address=0x%llx size=%llux%u format=%u",
+                     j,
+                     (void *)resource,
+                     (unsigned long long)resource->gpu_address,
+                     (unsigned long long)resource->desc.width,
+                     resource->desc.height,
+                     resource->desc.format);
         }
 
         if (plane->source_rects) {
             const struct d3d12_rect *rect = plane->source_rects;
 
-            log_info(
-                "Present source rectangle: [%d,%d,%d,%d]",
-                rect->left,
-                rect->top,
-                rect->right,
-                rect->bottom
-            );
+            log_info("Present source rectangle: [%d,%d,%d,%d]",
+                     rect->left,
+                     rect->top,
+                     rect->right,
+                     rect->bottom);
         }
     }
 
-    struct queue_job *job=calloc(1,sizeof(*job));
-    if(!job)return E_OUTOFMEMORY;
-    job->kind=QUEUE_JOB_PRESENT;job->bytes=sizeof(*job);job->has_plane=plane_count!=0;
-    if(plane_count){job->token=planes[0].token;if(planes[0].resource_count){job->present_address=planes[0].resources[0]->gpu_address;job->present_image=native_image_get((struct xbox_device *)queue->base.parent,job->present_address);}}
-    if(!queue_enqueue(queue,job)){queue_job_free(job);return E_FAIL;}
+    struct queue_job *job = calloc(1, sizeof(*job));
+    if (!job)
+        return E_OUTOFMEMORY;
+    job->kind = QUEUE_JOB_PRESENT;
+    job->bytes = sizeof(*job);
+    job->has_plane = plane_count != 0;
+    if (plane_count) {
+        job->token = planes[0].token;
+        if (planes[0].resource_count) {
+            job->present_address = planes[0].resources[0]->gpu_address;
+            job->present_image = device_get_vulkan_image((struct xbox_device *)queue->base.parent,
+                                                         job->present_address);
+        }
+    }
+    if (!queue_enqueue(queue, job)) {
+        queue_job_free(job);
+        return E_FAIL;
+    }
     return S_OK;
 }
 
-static void queue_publish_present(struct xbox_command_queue *queue,struct ng_image *image)
+static void queue_publish_present(struct xbox_command_queue *queue,
+                                  struct vulkan_image_backing *image)
 {
-    if(!image)return;
-    if(!ng_present(queue->native,image)){static atomic_uint misses;unsigned n=atomic_fetch_add(&misses,1)+1;if(n<=8||!(n&(n-1)))fprintf(stderr,"[native] PresentX failed (%u)\n",n);}
+    if (!image)
+        return;
+    if (!queue_present_vulkan(queue, image)) {
+        static atomic_uint misses;
+        unsigned n = atomic_fetch_add(&misses, 1) + 1;
+        if (n <= 8 || !(n & (n - 1)))
+            fprintf(stderr, "[native] PresentX failed (%u)\n", n);
+    }
 }
 
-static uint64_t PE_MS_ABI resource_get_gpu_virtual_address(
-    struct xbox_resource *resource)
+static uint64_t PE_MS_ABI resource_get_gpu_virtual_address(struct xbox_resource *resource)
 {
-    log_dbg(
-        "D3D12Resource::GetGPUVirtualAddress: "
-        "object=%p address=0x%llx",
-        (void *)resource,
-        (unsigned long long)resource->gpu_address
-    );
+    log_dbg("D3D12Resource::GetGPUVirtualAddress: "
+            "object=%p address=0x%llx",
+            (void *)resource,
+            (unsigned long long)resource->gpu_address);
 
     if (resource->base.debug_object_mapping_size) {
         long page_size = sysconf(_SC_PAGESIZE);
         log_info("Resource vtable watch: object=%p actual=%p expected=%p caller=%p",
-                 (void *)resource, (void *)resource->base.methods,
+                 (void *)resource,
+                 (void *)resource->base.methods,
                  (void *)resource->base.debug_expected_methods,
                  __builtin_return_address(0));
         if (resource->base.methods != resource->base.debug_expected_methods) {
-            log_err("Resource vtable watch: already corrupted before GetGPUVirtualAddress returned");
+            log_err(
+                "Resource vtable watch: already corrupted before GetGPUVirtualAddress returned");
             PATCH_ABORT();
         }
         if (page_size <= 0 || mprotect(resource, (size_t)page_size, PROT_READ) != 0) {
             log_err("Resource vtable watch: mprotect failed");
             PATCH_ABORT();
         }
-        log_info("Resource vtable watch: armed read-only page object=%p bytes=%ld (first write traps)",
-                 (void *)resource, page_size);
+        log_info(
+            "Resource vtable watch: armed read-only page object=%p bytes=%ld (first write traps)",
+            (void *)resource,
+            page_size);
     }
     return resource->gpu_address;
 }
@@ -3206,29 +6174,26 @@ struct d3d12_range {
     size_t end;
 };
 
-static int32_t PE_MS_ABI resource_map(
-    struct xbox_resource *resource,
-    uint32_t subresource,
-    const struct d3d12_range *range,
-    void **out)
+static int32_t PE_MS_ABI resource_map(struct xbox_resource *resource,
+                                      uint32_t subresource,
+                                      const struct d3d12_range *range,
+                                      void **out)
 {
     if (!out)
         PATCH_RETURN_ERROR(E_POINTER);
 
     *out = NULL;
 
-    log_info(
-        "D3D12Resource::Map: caller=%p object=%p "
-        "subresource=%u address=0x%llx "
-        "range=[0x%zx, 0x%zx] has_range=%d",
-        __builtin_return_address(0),
-        (void *)resource,
-        subresource,
-        (unsigned long long)resource->gpu_address,
-        range ? range->begin : 0,
-        range ? range->end : 0,
-        range != NULL
-    );
+    log_info("D3D12Resource::Map: caller=%p object=%p "
+             "subresource=%u address=0x%llx "
+             "range=[0x%zx, 0x%zx] has_range=%d",
+             __builtin_return_address(0),
+             (void *)resource,
+             subresource,
+             (unsigned long long)resource->gpu_address,
+             range ? range->begin : 0,
+             range ? range->end : 0,
+             range != NULL);
 
     if (subresource != 0)
         PATCH_RETURN_ERROR(E_NOTIMPL);
@@ -3239,8 +6204,7 @@ static int32_t PE_MS_ABI resource_map(
     if (range && range->end < range->begin)
         PATCH_RETURN_ERROR(E_INVALIDARG);
 
-    if (range && resource->owned_size &&
-        range->end > resource->owned_size)
+    if (range && resource->owned_size && range->end > resource->owned_size)
         PATCH_RETURN_ERROR(E_INVALIDARG);
 
     *out = (void *)(uintptr_t)resource->gpu_address;
@@ -3250,34 +6214,32 @@ static int32_t PE_MS_ABI resource_map(
 
 #include <stdio.h>
 
-static void PE_MS_ABI resource_unmap(
-    struct xbox_resource *resource,
-    uint32_t subresource,
-    const struct d3d12_range *range)
+static void PE_MS_ABI resource_unmap(struct xbox_resource *resource,
+                                     uint32_t subresource,
+                                     const struct d3d12_range *range)
 {
-    log_info(
-        "D3D12Resource::Unmap: caller=%p object=%p "
-        "subresource=%u range=[0x%zx, 0x%zx] "
-        "has_range=%d",
-        __builtin_return_address(0),
-        (void *)resource,
-        subresource,
-        range ? range->begin : 0,
-        range ? range->end : 0,
-        range != NULL
-    );
+    log_info("D3D12Resource::Unmap: caller=%p object=%p "
+             "subresource=%u range=[0x%zx, 0x%zx] "
+             "has_range=%d",
+             __builtin_return_address(0),
+             (void *)resource,
+             subresource,
+             range ? range->begin : 0,
+             range ? range->end : 0,
+             range != NULL);
 }
 
 /* Microsoft C++ instance-method ABI: RCX=this, RDX=hidden result
  * storage. Return the caller's result pointer in RAX. This is not the
  * free-function aggregate-return ABI. The reverse argument order wrote
  * a 56-byte descriptor over the COM object, including its vtable. */
-static struct d3d12_resource_desc *PE_MS_ABI resource_get_desc(
-    struct xbox_resource *resource,
-    struct d3d12_resource_desc *out)
+static struct d3d12_resource_desc *PE_MS_ABI resource_get_desc(struct xbox_resource *resource,
+                                                               struct d3d12_resource_desc *out)
 {
     log_dbg("D3D12Resource::GetDesc: caller=%p object=%p out=%p",
-            __builtin_return_address(0), (void *)resource, (void *)out);
+            __builtin_return_address(0),
+            (void *)resource,
+            (void *)out);
 
     *out = resource->desc;
 
@@ -3291,28 +6253,28 @@ static struct d3d12_resource_desc *PE_MS_ABI resource_get_desc(
 static bool resource_watch_profile(const struct d3d12_resource_desc *desc)
 {
     const char *enabled = getenv("LOADER_D3D12_WATCH_RESOURCE");
-    return enabled && strcmp(enabled, "1") == 0 &&
-           desc->dimension == 3 && desc->width == 2048 &&
-           desc->height == 456 && desc->depth_or_array_size == 1 &&
-           desc->mip_levels == 4 && desc->format == 42 &&
-           desc->layout == 0x102;
+    return enabled && strcmp(enabled, "1") == 0 && desc->dimension == 3 && desc->width == 2048 &&
+           desc->height == 456 && desc->depth_or_array_size == 1 && desc->mip_levels == 4 &&
+           desc->format == 42 && desc->layout == 0x102;
 }
 
-static int32_t create_resource(struct xbox_device *device, uint64_t address, const struct d3d12_resource_desc *desc, uint32_t initial_state, const uint8_t *iid, void **out)
+static int32_t create_resource(struct xbox_device *device,
+                               uint64_t address,
+                               const struct d3d12_resource_desc *desc,
+                               uint32_t initial_state,
+                               const uint8_t *iid,
+                               void **out)
 {
     if (!iid_equal(iid, resource_iid))
         PATCH_RETURN_WARN(E_NOINTERFACE);
 
     struct xbox_resource *resource =
-        (struct xbox_resource *)
-        com_create_internal(
-            sizeof(*resource),
-            "Resource",
-            resource_iid,
-            &device->base,
-            true,
-            resource_watch_profile(desc)
-        );
+        (struct xbox_resource *)com_create_internal(sizeof(*resource),
+                                                    "Resource",
+                                                    resource_iid,
+                                                    &device->base,
+                                                    true,
+                                                    resource_watch_profile(desc));
 
     if (resource == NULL)
         PATCH_RETURN_ERROR(E_OUTOFMEMORY);
@@ -3320,8 +6282,8 @@ static int32_t create_resource(struct xbox_device *device, uint64_t address, con
     resource->gpu_address = address;
     resource->desc = *desc;
     resource->initial_state = initial_state;
-    resource->base.destroy=placed_resource_destroy;
-    native_resource_register(resource);
+    resource->base.destroy = placed_resource_destroy;
+    resource_register_vulkan_backing(resource);
 
     COM_METHOD(&resource->base, 8, resource_map);
     COM_METHOD(&resource->base, 9, resource_unmap);
@@ -3335,14 +6297,13 @@ static int32_t create_resource(struct xbox_device *device, uint64_t address, con
     return S_OK;
 }
 
-static int32_t PE_MS_ABI device_create_placed_resource_x(
-    struct xbox_device *device,
-    uint64_t address,
-    const struct d3d12_resource_desc *desc,
-    uint32_t initial_state,
-    const void *clear_value,
-    const uint8_t *iid,
-    void **out)
+static int32_t PE_MS_ABI device_create_placed_resource_x(struct xbox_device *device,
+                                                         uint64_t address,
+                                                         const struct d3d12_resource_desc *desc,
+                                                         uint32_t initial_state,
+                                                         const void *clear_value,
+                                                         const uint8_t *iid,
+                                                         void **out)
 {
     if (out == NULL)
         PATCH_RETURN_ERROR(E_POINTER);
@@ -3354,40 +6315,50 @@ static int32_t PE_MS_ABI device_create_placed_resource_x(
 
     log_iid("CreatePlacedResourceX", iid);
 
-    log_info(
-        "D3D12Device::CreatePlacedResourceX: "
-        "caller=%p address=0x%llx state=0x%x clear=%p",
-        __builtin_return_address(0),
-        (unsigned long long)address,
-        initial_state,
-        clear_value
-    );
+    log_info("D3D12Device::CreatePlacedResourceX: "
+             "caller=%p address=0x%llx state=0x%x clear=%p",
+             __builtin_return_address(0),
+             (unsigned long long)address,
+             initial_state,
+             clear_value);
 
-    log_info(
-        "ResourceDesc: dimension=%u alignment=0x%llx "
-        "width=0x%llx height=%u depth=%u mips=%u "
-        "format=%u samples=%u quality=%u "
-        "layout=0x%x flags=0x%x reserved=0x%x",
-        desc->dimension,
-        (unsigned long long)desc->alignment,
-        (unsigned long long)desc->width,
-        desc->height,
-        (unsigned int)desc->depth_or_array_size,
-        (unsigned int)desc->mip_levels,
-        desc->format,
-        desc->sample_count,
-        desc->sample_quality,
-        desc->layout,
-        desc->flags,
-        desc->reserved
-    );
+    log_info("ResourceDesc: dimension=%u alignment=0x%llx "
+             "width=0x%llx height=%u depth=%u mips=%u "
+             "format=%u samples=%u quality=%u "
+             "layout=0x%x flags=0x%x reserved=0x%x",
+             desc->dimension,
+             (unsigned long long)desc->alignment,
+             (unsigned long long)desc->width,
+             desc->height,
+             (unsigned int)desc->depth_or_array_size,
+             (unsigned int)desc->mip_levels,
+             desc->format,
+             desc->sample_count,
+             desc->sample_quality,
+             desc->layout,
+             desc->flags,
+             desc->reserved);
 
     return create_resource(device, address, desc, initial_state, iid, out);
 }
 
 static const uint8_t descriptor_heap_iid[16] = {
-    0x1d, 0x47, 0xfb, 0x8e, 0x6c, 0x61, 0x49, 0x4f,
-    0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51,
+    0x1d,
+    0x47,
+    0xfb,
+    0x8e,
+    0x6c,
+    0x61,
+    0x49,
+    0x4f,
+    0x90,
+    0xf7,
+    0x12,
+    0x7b,
+    0xb7,
+    0x63,
+    0xfa,
+    0x51,
 };
 
 struct d3d12_descriptor_heap_desc {
@@ -3403,8 +6374,7 @@ struct d3d12_descriptor_heap_desc {
 _Static_assert(sizeof(struct d3d12_descriptor_heap_desc) == 32,
                "Invalid Xbox descriptor heap descriptor layout");
 
-_Static_assert(offsetof(struct d3d12_descriptor_heap_desc,
-                       backing_address) == 0x10,
+_Static_assert(offsetof(struct d3d12_descriptor_heap_desc, backing_address) == 0x10,
                "Invalid descriptor backing address offset");
 
 struct xbox_descriptor_heap {
@@ -3421,51 +6391,42 @@ struct xbox_descriptor_heap {
 
 static void descriptor_heap_destroy(struct com_object *object)
 {
-    struct xbox_descriptor_heap *heap =
-        (struct xbox_descriptor_heap *)object;
+    struct xbox_descriptor_heap *heap = (struct xbox_descriptor_heap *)object;
 
     if (heap->owns_memory && heap->memory != NULL)
         munmap(heap->memory, heap->memory_size);
 }
 
-static uint64_t PE_MS_ABI
-descriptor_heap_get_cpu_start(
-    struct xbox_descriptor_heap *heap)
+static uint64_t PE_MS_ABI descriptor_heap_get_cpu_start(struct xbox_descriptor_heap *heap)
 {
-    log_dbg(
-        "DescriptorHeap::GetCPUDescriptorHandleForHeapStart: "
-        "object=%p address=%p",
-        (void *)heap,
-        heap->memory
-    );
+    log_dbg("DescriptorHeap::GetCPUDescriptorHandleForHeapStart: "
+            "object=%p address=%p",
+            (void *)heap,
+            heap->memory);
 
     return (uintptr_t)heap->memory;
 }
 
-static uint64_t PE_MS_ABI
-descriptor_heap_get_gpu_start(
-    struct xbox_descriptor_heap *heap)
+static uint64_t PE_MS_ABI descriptor_heap_get_gpu_start(struct xbox_descriptor_heap *heap)
 {
     uint64_t address = 0;
 
     if (heap->desc.flags & 1)
         address = (uintptr_t)heap->memory;
 
-    log_dbg(
-        "DescriptorHeap::GetGPUDescriptorHandleForHeapStart: "
-        "object=%p address=0x%llx",
-        (void *)heap,
-        (unsigned long long)address
-    );
+    log_dbg("DescriptorHeap::GetGPUDescriptorHandleForHeapStart: "
+            "object=%p address=0x%llx",
+            (void *)heap,
+            (unsigned long long)address);
 
     return address;
 }
 
-static int32_t PE_MS_ABI device_create_descriptor_heap(
-    struct xbox_device *device,
-    const struct d3d12_descriptor_heap_desc *desc,
-    const uint8_t *iid,
-    void **out)
+static int32_t PE_MS_ABI
+device_create_descriptor_heap(struct xbox_device *device,
+                              const struct d3d12_descriptor_heap_desc *desc,
+                              const uint8_t *iid,
+                              void **out)
 {
     if (out == NULL)
         PATCH_RETURN_ERROR(E_POINTER);
@@ -3477,56 +6438,42 @@ static int32_t PE_MS_ABI device_create_descriptor_heap(
 
     log_iid("CreateDescriptorHeap", iid);
 
-    log_info(
-        "D3D12Device::CreateDescriptorHeap: "
-        "caller=%p type=%u count=%u "
-        "flags=0x%x node_mask=0x%x",
-        __builtin_return_address(0),
-        desc->type,
-        desc->num_descriptors,
-        desc->flags,
-        desc->node_mask
-    );
+    log_info("D3D12Device::CreateDescriptorHeap: "
+             "caller=%p type=%u count=%u "
+             "flags=0x%x node_mask=0x%x",
+             __builtin_return_address(0),
+             desc->type,
+             desc->num_descriptors,
+             desc->flags,
+             desc->node_mask);
 
     if (!iid_equal(iid, descriptor_heap_iid))
         PATCH_RETURN_WARN(E_NOINTERFACE);
 
-    uint32_t increment =
-        descriptor_increment_size(desc->type);
+    uint32_t increment = descriptor_increment_size(desc->type);
 
-    if (!increment || !desc->num_descriptors ||
-        desc->num_descriptors > SIZE_MAX / increment)
+    if (!increment || !desc->num_descriptors || desc->num_descriptors > SIZE_MAX / increment)
         PATCH_RETURN_ERROR(E_INVALIDARG);
 
-    struct xbox_descriptor_heap *heap =
-        (struct xbox_descriptor_heap *)
-        com_create(
-            sizeof(*heap),
-            "DescriptorHeap",
-            descriptor_heap_iid,
-            &device->base,
-            true
-        );
+    struct xbox_descriptor_heap *heap = (struct xbox_descriptor_heap *)com_create(
+        sizeof(*heap), "DescriptorHeap", descriptor_heap_iid, &device->base, true);
 
     if (heap == NULL)
         PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     heap->desc = *desc;
     heap->increment_size = increment;
-    heap->memory_size =
-        (size_t)desc->num_descriptors * increment;
+    heap->memory_size = (size_t)desc->num_descriptors * increment;
 
-    log_info(
-        "DescriptorHeap backing validation: "
-        "flags=0x%x address=%p "
-        "provided_size=0x%llx required_size=0x%zx",
-        desc->flags,
-        desc->backing_address,
-        (unsigned long long)desc->backing_size,
-        heap->memory_size
-    );
+    log_info("DescriptorHeap backing validation: "
+             "flags=0x%x address=%p "
+             "provided_size=0x%llx required_size=0x%zx",
+             desc->flags,
+             desc->backing_address,
+             (unsigned long long)desc->backing_size,
+             heap->memory_size);
 
-   if (desc->backing_address != NULL && desc->backing_size != 0) {
+    if (desc->backing_address != NULL && desc->backing_size != 0) {
         if (desc->backing_size < heap->memory_size) {
             com_release(&heap->base);
             PATCH_RETURN_ERROR(E_INVALIDARG);
@@ -3538,14 +6485,12 @@ static int32_t PE_MS_ABI device_create_descriptor_heap(
         heap->desc.backing_address = NULL;
         heap->desc.backing_size = 0;
 
-        heap->memory = mmap(
-            NULL,
-            heap->memory_size,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-            -1,
-            0
-        );
+        heap->memory = mmap(NULL,
+                            heap->memory_size,
+                            PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                            -1,
+                            0);
 
         if (heap->memory == MAP_FAILED) {
             heap->memory = NULL;
@@ -3563,16 +6508,14 @@ static int32_t PE_MS_ABI device_create_descriptor_heap(
 
     *out = heap;
 
-    log_info(
-        "DescriptorHeap backing: address=%p "
-        "size=0x%zx requested=%p requested_size=0x%llx "
-        "owns_memory=%d",
-        heap->memory,
-        heap->memory_size,
-        desc->backing_address,
-        (unsigned long long)desc->backing_size,
-        heap->owns_memory
-    );
+    log_info("DescriptorHeap backing: address=%p "
+             "size=0x%zx requested=%p requested_size=0x%llx "
+             "owns_memory=%d",
+             heap->memory,
+             heap->memory_size,
+             desc->backing_address,
+             (unsigned long long)desc->backing_size,
+             heap->owns_memory);
 
     com_log_created(&heap->base);
 
@@ -3593,50 +6536,105 @@ static bool gfx10_buffer_views_enabled(void)
 static bool gfx10_buffer_format(uint32_t dxgi, uint32_t *bytes, uint32_t *code)
 {
     switch (dxgi) {
-    case 2:  *bytes = 16; *code = 77; return true; /* RGBA32_FLOAT */
-    case 3:  *bytes = 16; *code = 75; return true;
-    case 4:  *bytes = 16; *code = 76; return true;
-    case 10: *bytes = 8;  *code = 71; return true; /* RGBA16_FLOAT */
-    case 12: *bytes = 8;  *code = 69; return true; /* RGBA16_UINT */
-    case 57: *bytes = 2;  *code = 11; return true; /* R16_UINT */
-    case 16: *bytes = 8;  *code = 64; return true;
-    case 17: *bytes = 8;  *code = 62; return true;
-    case 18: *bytes = 8;  *code = 63; return true;
-    case 36: *bytes = 4;  *code = 27; return true; /* RG16_UINT */
-    case 41: *bytes = 4;  *code = 22; return true;
-    case 42: *bytes = 4;  *code = 20; return true;
-    case 43: *bytes = 4;  *code = 21; return true;
-    default: return false;
+    case 2:
+        *bytes = 16;
+        *code = 77;
+        return true; /* RGBA32_FLOAT */
+    case 3:
+        *bytes = 16;
+        *code = 75;
+        return true;
+    case 4:
+        *bytes = 16;
+        *code = 76;
+        return true;
+    case 10:
+        *bytes = 8;
+        *code = 71;
+        return true; /* RGBA16_FLOAT */
+    case 12:
+        *bytes = 8;
+        *code = 69;
+        return true; /* RGBA16_UINT */
+    case 57:
+        *bytes = 2;
+        *code = 11;
+        return true; /* R16_UINT */
+    case 16:
+        *bytes = 8;
+        *code = 64;
+        return true;
+    case 17:
+        *bytes = 8;
+        *code = 62;
+        return true;
+    case 18:
+        *bytes = 8;
+        *code = 63;
+        return true;
+    case 36:
+        *bytes = 4;
+        *code = 27;
+        return true; /* RG16_UINT */
+    case 41:
+        *bytes = 4;
+        *code = 22;
+        return true;
+    case 42:
+        *bytes = 4;
+        *code = 20;
+        return true;
+    case 43:
+        *bytes = 4;
+        *code = 21;
+        return true;
+    default:
+        return false;
     }
 }
 
 static bool gfx10_build_buffer_view(const struct xbox_resource *resource,
-    uint32_t format, uint32_t mapping, uint64_t first, uint32_t count,
-    uint32_t structure_stride, uint32_t flags, uint32_t words[8])
+                                    uint32_t format,
+                                    uint32_t mapping,
+                                    uint64_t first,
+                                    uint32_t count,
+                                    uint32_t structure_stride,
+                                    uint32_t flags,
+                                    uint32_t words[8])
 {
-    if (!resource || resource->desc.dimension != 1 || !resource->gpu_address ||
-        !count || !(mapping & 0x1000) || (mapping & ~0x1fffu))
+    if (!resource || resource->desc.dimension != 1 || !resource->gpu_address || !count ||
+        !(mapping & 0x1000) || (mapping & ~0x1fffu))
         return false;
 
     uint32_t bytes, code, stride, records, oob;
     if (flags == 1 && format == 39 && structure_stride == 0) {
         /* Raw R32_TYPELESS: API elements are DWORDs; V# bounds are bytes. */
-        if (count > UINT32_MAX / 4u) return false;
-        bytes = 4; code = 22; stride = 0; records = count * 4u; oob = 3;
-    } else if (flags == 0 && format == 0 && structure_stride &&
-               structure_stride <= 0x3fff && !(structure_stride & 3u)) {
+        if (count > UINT32_MAX / 4u)
+            return false;
+        bytes = 4;
+        code = 22;
+        stride = 0;
+        records = count * 4u;
+        oob = 3;
+    } else if (flags == 0 && format == 0 && structure_stride && structure_stride <= 0x3fff &&
+               !(structure_stride & 3u)) {
         /* Structured views use unformatted buffer operations. */
-        bytes = structure_stride; code = 22; stride = bytes;
-        records = count; oob = 0;
-    } else if (flags == 0 && structure_stride == 0 &&
-               gfx10_buffer_format(format, &bytes, &code)) {
-        stride = bytes; records = count; oob = 0;
+        bytes = structure_stride;
+        code = 22;
+        stride = bytes;
+        records = count;
+        oob = 0;
+    } else if (flags == 0 && structure_stride == 0 && gfx10_buffer_format(format, &bytes, &code)) {
+        stride = bytes;
+        records = count;
+        oob = 0;
     } else {
         return false;
     }
 
     uint64_t width = resource->desc.width;
-    if (first > width / bytes) return false;
+    if (first > width / bytes)
+        return false;
     uint64_t offset = first * bytes;
     uint64_t span = (uint64_t)count * bytes;
     if (span > width - offset || offset > UINT64_MAX - resource->gpu_address)
@@ -3648,7 +6646,8 @@ static bool gfx10_build_buffer_view(const struct xbox_resource *resource,
     uint32_t selectors = 0;
     for (unsigned i = 0; i < 4; ++i) {
         uint32_t component = (mapping >> (3 * i)) & 7u;
-        if (component > 5) return false;
+        if (component > 5)
+            return false;
         uint32_t selector = component < 4 ? component + 4 : component - 4;
         selectors |= selector << (3 * i);
     }
@@ -3661,13 +6660,12 @@ static bool gfx10_build_buffer_view(const struct xbox_resource *resource,
     return true;
 }
 
-
 /* Experimental GFX10.3 T# descriptors for explicit, non-XOR
- * color surfaces (including 256-byte microtiled mip chains). References: Mesa gfx10-rsrc.json (SQ_IMG_RSRC)
- * and ac_descriptors.c (GFX10 texture descriptors and linear pitch).
- * Guest VA is not a Vulkan device address. Never submit these to a GPU.
- * Layout 0, depth/stencil, MSAA and macrotiled mip chains require additional
- * surface metadata; do not guess their addressing or compression. */
+ * color surfaces (including 256-byte microtiled mip chains). References: Mesa gfx10-rsrc.json
+ * (SQ_IMG_RSRC) and ac_descriptors.c (GFX10 texture descriptors and linear pitch). Guest VA is not
+ * a Vulkan device address. Never submit these to a GPU. Layout 0, depth/stencil, MSAA and
+ * macrotiled mip chains require additional surface metadata; do not guess their addressing or
+ * compression. */
 static bool gfx10_image_views_enabled(void)
 {
     /* Enabled by default; explicit 0 retains the discovery-only path. */
@@ -3675,34 +6673,167 @@ static bool gfx10_image_views_enabled(void)
     return !v || strcmp(v, "0") != 0;
 }
 
-static bool gfx10_image_format(uint32_t dxgi, uint32_t *bytes,
-                              uint32_t *code, uint32_t *channels)
+static bool gfx10_image_format(uint32_t dxgi, uint32_t *bytes, uint32_t *code, uint32_t *channels)
 {
     switch (dxgi) {
-    case 2:  *bytes=16; *code=77; *channels=4; return true;
-    case 10: *bytes=8;  *code=71; *channels=4; return true;
-    case 16: *bytes=8;  *code=64; *channels=2; return true;
-    case 26: *bytes=4;  *code=43; *channels=3; return true;
-    case 28: *bytes=4;  *code=56; *channels=4; return true;
-    case 29: *bytes=4;  *code=130; *channels=4; return true;
-    case 49: *bytes=2; *code=14; *channels=2; return true; /* RG8 UNORM */
-    case 56: *bytes=2; *code=8; *channels=1; return true; /* R16 UNORM */
-    case 71: *bytes=8; *code=169; *channels=4; return true;
-    case 72: *bytes=8; *code=170; *channels=4; return true;
-    case 74: *bytes=16; *code=171; *channels=4; return true;
-    case 75: *bytes=16; *code=172; *channels=4; return true;
-    case 77: *bytes=16; *code=173; *channels=4; return true;
-    case 78: *bytes=16; *code=174; *channels=4; return true;
-    case 80: *bytes=8; *code=175; *channels=1; return true;
-    case 83: *bytes=16; *code=177; *channels=2; return true;
-    case 34: *bytes=4;  *code=29; *channels=2; return true;
-    case 41: *bytes=4;  *code=22; *channels=1; return true;
-    case 42: *bytes=4;  *code=20; *channels=1; return true;
-    case 57: *bytes=2;  *code=11; *channels=1; return true;
-    case 61: case 65:
-        *bytes=1; *code=1; *channels=1; return true;
-    case 62: *bytes=1;  *code=5; *channels=1; return true;
-    default: return false;
+    case 2:
+        *bytes = 16;
+        *code = 77;
+        *channels = 4;
+        return true;
+    case 10:
+        *bytes = 8;
+        *code = 71;
+        *channels = 4;
+        return true;
+    case 16:
+        *bytes = 8;
+        *code = 64;
+        *channels = 2;
+        return true;
+    case 26:
+        *bytes = 4;
+        *code = 43;
+        *channels = 3;
+        return true;
+    case 28:
+        *bytes = 4;
+        *code = 56;
+        *channels = 4;
+        return true;
+    case 29:
+        *bytes = 4;
+        *code = 130;
+        *channels = 4;
+        return true;
+    case 49:
+        *bytes = 2;
+        *code = 14;
+        *channels = 2;
+        return true; /* RG8 UNORM */
+    case 56:
+        *bytes = 2;
+        *code = 7;
+        *channels = 1;
+        return true; /* R16 UNORM */
+    case 58:
+        *bytes = 2;
+        *code = 8;
+        *channels = 1;
+        return true; /* R16 SNORM */
+    case 54:
+        *bytes = 2;
+        *code = 13;
+        *channels = 1;
+        return true; /* R16 FLOAT */
+    case 35:
+        *bytes = 4;
+        *code = 23;
+        *channels = 2;
+        return true; /* RG16 UNORM */
+    case 71:
+        *bytes = 8;
+        *code = 169;
+        *channels = 4;
+        return true;
+    case 72:
+        *bytes = 8;
+        *code = 170;
+        *channels = 4;
+        return true;
+    case 74:
+        *bytes = 16;
+        *code = 171;
+        *channels = 4;
+        return true;
+    case 75:
+        *bytes = 16;
+        *code = 172;
+        *channels = 4;
+        return true;
+    case 77:
+        *bytes = 16;
+        *code = 173;
+        *channels = 4;
+        return true;
+    case 78:
+        *bytes = 16;
+        *code = 174;
+        *channels = 4;
+        return true;
+    case 80:
+        *bytes = 8;
+        *code = 175;
+        *channels = 1;
+        return true;
+    case 81:
+        *bytes = 8;
+        *code = 176;
+        *channels = 1;
+        return true;
+    case 83:
+        *bytes = 16;
+        *code = 177;
+        *channels = 2;
+        return true;
+    case 84:
+        *bytes = 16;
+        *code = 178;
+        *channels = 2;
+        return true;
+    case 95:
+        *bytes = 16;
+        *code = 179;
+        *channels = 3;
+        return true;
+    case 96:
+        *bytes = 16;
+        *code = 180;
+        *channels = 3;
+        return true;
+    case 98:
+        *bytes = 16;
+        *code = 181;
+        *channels = 4;
+        return true;
+    case 99:
+        *bytes = 16;
+        *code = 182;
+        *channels = 4;
+        return true;
+    case 34:
+        *bytes = 4;
+        *code = 29;
+        *channels = 2;
+        return true;
+    case 41:
+        *bytes = 4;
+        *code = 22;
+        *channels = 1;
+        return true;
+    case 42:
+        *bytes = 4;
+        *code = 20;
+        *channels = 1;
+        return true;
+    case 57:
+        *bytes = 2;
+        *code = 11;
+        *channels = 1;
+        return true;
+    case 61:
+    case 65:
+        *bytes = 1;
+        *code = 1;
+        *channels = 1;
+        return true;
+    case 62:
+        *bytes = 1;
+        *code = 5;
+        *channels = 1;
+        return true;
+    default:
+        return false;
     }
 }
 
@@ -3710,23 +6841,26 @@ static bool gfx10_image_format(uint32_t dxgi, uint32_t *bytes,
  * each level is padded to a 256-byte microtile, smallest level first.
  * ShiftCeil dimensions are used for storage, not logical view dimensions.
  * Restricted here to uncompressed 2D color surfaces. */
-static bool gfx10_micro_mip_size(uint64_t width, uint32_t height,
-    uint32_t bytes, uint32_t levels, uint64_t *out)
+static bool gfx10_micro_mip_size(
+    uint64_t width, uint32_t height, uint32_t bytes, uint32_t levels, uint64_t *out)
 {
-    static const uint8_t tw[] = {16,16,8,8,4};
-    static const uint8_t th[] = {16,8,8,4,4};
-    if (!width || width > 16384 || !height || height > 16384 ||
-        !bytes || bytes > 16 || (bytes & (bytes - 1)) || !levels)
+    static const uint8_t tw[] = {16, 16, 8, 8, 4};
+    static const uint8_t th[] = {16, 8, 8, 4, 4};
+    if (!width || width > 16384 || !height || height > 16384 || !bytes || bytes > 16 ||
+        (bytes & (bytes - 1)) || !levels)
         return false;
     uint32_t extent = width > height ? (uint32_t)width : height;
     uint32_t max_levels = 1;
-    while (extent > 1) { extent >>= 1; ++max_levels; }
-    if (levels > max_levels) return false;
+    while (extent > 1) {
+        extent >>= 1;
+        ++max_levels;
+    }
+    if (levels > max_levels)
+        return false;
     unsigned b = (unsigned)__builtin_ctz(bytes);
     uint64_t total = 0, w = width, h = height;
     for (uint32_t i = 0; i < levels; ++i) {
-        total += ((w + tw[b] - 1) / tw[b]) *
-                 ((h + th[b] - 1) / th[b]) * 256u;
+        total += ((w + tw[b] - 1) / tw[b]) * ((h + th[b] - 1) / th[b]) * 256u;
         w = (w + 1) / 2;
         h = (h + 1) / 2;
     }
@@ -3737,22 +6871,18 @@ static bool gfx10_micro_mip_size(uint64_t width, uint32_t height,
 /* AddrLib Gfx10Lib::Block4K_Log2_3d: thick non-XOR 4 KiB blocks.
  * Single mip, uncompressed storage, bounded to D3D12 3D extents.
  * This describes allocation geometry, not a CPU swizzle implementation. */
-static bool gfx10_volume_4k_size(uint64_t width, uint32_t height,
-    uint32_t depth, uint32_t bytes, uint64_t *out)
+static bool
+gfx10_volume_4k_size(uint64_t width, uint32_t height, uint32_t depth, uint32_t bytes, uint64_t *out)
 {
-    static const uint8_t log2_block[5][3] = {
-        {4,4,4}, {3,4,4}, {3,4,3}, {3,3,3}, {2,3,3}
-    };
-    if (!width || width > 2048 || !height || height > 2048 ||
-        !depth || depth > 2048 || !bytes || bytes > 16 ||
-        (bytes & (bytes - 1)))
+    static const uint8_t log2_block[5][3] = {{4, 4, 4}, {3, 4, 4}, {3, 4, 3}, {3, 3, 3}, {2, 3, 3}};
+    if (!width || width > 2048 || !height || height > 2048 || !depth || depth > 2048 || !bytes ||
+        bytes > 16 || (bytes & (bytes - 1)))
         return false;
     unsigned b = (unsigned)__builtin_ctz(bytes);
     uint32_t x = 1u << log2_block[b][0];
     uint32_t y = 1u << log2_block[b][1];
     uint32_t z = 1u << log2_block[b][2];
-    *out = ((width + x - 1) / x) * ((height + y - 1) / y) *
-           ((depth + z - 1) / z) * UINT64_C(4096);
+    *out = ((width + x - 1) / x) * ((height + y - 1) / y) * ((depth + z - 1) / z) * UINT64_C(4096);
     return true;
 }
 
@@ -3766,56 +6896,71 @@ static uint32_t gfx10_view_dword(const void *data, unsigned index)
 /* Return a reason on failure, NULL on success. The union is decoded by
  * view dimension: in particular, unused UAV union words are not inputs. */
 static const char *gfx10_build_image_view(const struct xbox_resource *r,
-    uint32_t format, uint32_t dim, uint32_t mapping, const void *data,
-    bool uav, uint32_t words[8])
+                                          uint32_t format,
+                                          uint32_t dim,
+                                          uint32_t mapping,
+                                          const void *data,
+                                          bool uav,
+                                          uint32_t words[8])
 {
-    if (!gfx10_image_views_enabled()) return "image encoder disabled";
-    if (!r || !data) return "missing image resource or view";
+    if (!gfx10_image_views_enabled())
+        return "image encoder disabled";
+    if (!r || !data)
+        return "missing image resource or view";
     const struct d3d12_resource_desc *d = &r->desc;
-    if (d->layout == 0) return "opaque image layout";
-    if (d->flags & 2u) return "depth stencil image";
+    if (d->layout == 0)
+        return "opaque image layout";
+    if (d->flags & 2u)
+        return "depth stencil image";
     if (d->sample_count != 1 || dim == 6 || dim == 7)
         return "multisample image";
     bool volume = d->dimension == 4;
-    if (volume && (dim != 8 || d->layout != 0x105 || d->mip_levels != 1 ||
-                   (d->flags & 3u)))
+    if (volume && (dim != 8 || d->layout != 0x105 || d->mip_levels != 1 || (d->flags & 3u)))
         return "volume image layout";
     if (!d->mip_levels || d->mip_levels > 15 ||
         (d->mip_levels != 1 && (d->layout != 0x102 || (d->flags & 3u))))
         return "image mip chain layout";
-    if (!volume && (d->depth_or_array_size != 1 ||
-        !((dim == 2 && d->dimension == 2 && d->height == 1) ||
-          (dim == 4 && d->dimension == 3))))
+    if (!volume &&
+        (d->depth_or_array_size != 1 ||
+         !((dim == 2 && d->dimension == 2 && d->height == 1) || (dim == 4 && d->dimension == 3))))
         return "image view dimension";
 
     uint32_t mode;
-    if (d->layout == 0x100 || d->layout == 1) mode = 0;
-    else if (d->layout == 0x102 && dim == 4) mode = 2;
-    else if (d->layout == 0x105 && (dim == 4 || volume)) mode = 5;
-    else return "unsupported image swizzle";
+    if (d->layout == 0x100 || d->layout == 1)
+        mode = 0;
+    else if (d->layout == 0x102 && dim == 4)
+        mode = 2;
+    else if (d->layout == 0x105 && (dim == 4 || volume))
+        mode = 5;
+    else
+        return "unsupported image swizzle";
 
     uint32_t bytes, code, channels;
-    if (format != d->format ||
-        !gfx10_image_format(format, &bytes, &code, &channels))
+    if (format != d->format || !gfx10_image_format(format, &bytes, &code, &channels))
         return "unsupported image format";
-    bool bc=code>=169&&code<=177;
-    if(bc&&(uav||volume||!mode))return "BC image layout unsupported";
+    bool bc = code >= 169 && code <= 182;
+    if (bc && (uav || volume || !mode))
+        return "BC image layout unsupported";
     if (uav && (!(d->flags & 4u) || format == 29))
         return "unsupported image UAV format or flags";
 
     uint32_t mip = gfx10_view_dword(data, 0);
-    if (mip >= d->mip_levels) return "image mip out of range";
+    if (mip >= d->mip_levels)
+        return "image mip out of range";
     uint32_t last_mip = mip;
     uint32_t first_slice = 0, last_slice = 0;
     if (volume) {
         uint32_t depth = d->depth_or_array_size;
-        if (!depth || depth > 2048) return "volume depth unsupported";
+        if (!depth || depth > 2048)
+            return "volume depth unsupported";
         last_slice = depth - 1;
         if (uav) {
             first_slice = gfx10_view_dword(data, 1);
             uint32_t count = gfx10_view_dword(data, 2);
-            if (first_slice >= depth) return "volume first slice out of range";
-            if (count == UINT32_MAX) count = depth - first_slice;
+            if (first_slice >= depth)
+                return "volume first slice out of range";
+            if (count == UINT32_MAX)
+                count = depth - first_slice;
             if (!count || count > depth - first_slice)
                 return "volume slice count out of range";
             last_slice = first_slice + count - 1;
@@ -3826,7 +6971,8 @@ static const char *gfx10_build_image_view(const struct xbox_resource *r,
             return "image plane unsupported";
     } else {
         uint32_t levels = gfx10_view_dword(data, 1);
-        if (levels == UINT32_MAX) levels = d->mip_levels - mip;
+        if (levels == UINT32_MAX)
+            levels = d->mip_levels - mip;
         if (!levels || levels > d->mip_levels - mip)
             return "image mip range unsupported";
         last_mip = mip + levels - 1;
@@ -3842,11 +6988,16 @@ static const char *gfx10_build_image_view(const struct xbox_resource *r,
     uint32_t selectors = 0;
     for (unsigned i = 0; i < 4; ++i) {
         uint32_t c = (mapping >> (3 * i)) & 7u, sel;
-        if (c > 5) return "invalid image component selector";
-        if (c >= 4) sel = c - 4; /* constant 0 / 1 */
-        else if (format == 65) sel = c == 3 ? 4 : 0; /* A8 stored in R */
-        else if (c < channels) sel = c + 4;
-        else sel = c == 3 ? 1 : 0;
+        if (c > 5)
+            return "invalid image component selector";
+        if (c >= 4)
+            sel = c - 4; /* constant 0 / 1 */
+        else if (format == 65)
+            sel = c == 3 ? 4 : 0; /* A8 stored in R */
+        else if (c < channels)
+            sel = c + 4;
+        else
+            sel = c == 3 ? 1 : 0;
         selectors |= sel << (3 * i);
     }
 
@@ -3862,31 +7013,38 @@ static const char *gfx10_build_image_view(const struct xbox_resource *r,
     uint32_t pitch = 0;
     uint64_t footprint;
     if (volume) {
-        if (!gfx10_volume_4k_size(width, height, d->depth_or_array_size,
-                                  bytes, &footprint))
+        if (!gfx10_volume_4k_size(width, height, d->depth_or_array_size, bytes, &footprint))
             return "volume footprint unsupported";
     } else if (!mode) {
         pitch = ((width * bytes + 255u) & ~255u) / bytes;
         /* Restrict to low pitch bits; no GFX10.3 PITCH_MSB needed. */
-        if (pitch > 8192) return "linear image pitch unsupported";
+        if (pitch > 8192)
+            return "linear image pitch unsupported";
         footprint = (uint64_t)pitch * bytes * height;
     } else if (mode == 2) {
-        if(bc){
-            unsigned b=(unsigned)__builtin_ctz(bytes);static const unsigned tw[]={16,16,8,8,4},th[]={16,8,8,4,4};
-            footprint=0;unsigned w=width,h=height;
-            for(unsigned m=0;m<d->mip_levels;++m){unsigned ew=(w+3)/4,eh=(h+3)/4;footprint+=(uint64_t)((ew+tw[b]-1)/tw[b])*((eh+th[b]-1)/th[b])*256;w=(w+1)/2;h=(h+1)/2;}
-        }else if (!gfx10_micro_mip_size(width, height, bytes, d->mip_levels, &footprint))
+        if (bc) {
+            unsigned b = (unsigned)__builtin_ctz(bytes);
+            static const unsigned tw[] = {16, 16, 8, 8, 4}, th[] = {16, 8, 8, 4, 4};
+            footprint = 0;
+            unsigned w = width, h = height;
+            for (unsigned m = 0; m < d->mip_levels; ++m) {
+                unsigned ew = (w + 3) / 4, eh = (h + 3) / 4;
+                footprint +=
+                    (uint64_t)((ew + tw[b] - 1) / tw[b]) * ((eh + th[b] - 1) / th[b]) * 256;
+                w = (w + 1) / 2;
+                h = (h + 1) / 2;
+            }
+        } else if (!gfx10_micro_mip_size(width, height, bytes, d->mip_levels, &footprint))
             return "image mip footprint unsupported";
     } else {
-        static const uint8_t tw[2][5] = {{16,16,8,8,4},{64,64,32,32,16}};
-        static const uint8_t th[2][5] = {{16,8,8,4,4},{64,32,32,16,16}};
+        static const uint8_t tw[2][5] = {{16, 16, 8, 8, 4}, {64, 64, 32, 32, 16}};
+        static const uint8_t th[2][5] = {{16, 8, 8, 4, 4}, {64, 32, 32, 16, 16}};
         unsigned m = mode == 5, b = (unsigned)__builtin_ctz(bytes);
-        unsigned ew=bc?(width+3)/4:width,eh=bc?(height+3)/4:height;
-        footprint = (uint64_t)((ew + tw[m][b]-1)/tw[m][b]) *
-                    ((eh + th[m][b]-1)/th[m][b]) * alignment;
+        unsigned ew = bc ? (width + 3) / 4 : width, eh = bc ? (height + 3) / 4 : height;
+        footprint = (uint64_t)((ew + tw[m][b] - 1) / tw[m][b]) * ((eh + th[m][b] - 1) / th[m][b]) *
+                    alignment;
     }
-    if (footprint > (UINT64_C(1) << 48) - va ||
-        (r->owned_size && footprint > r->owned_size))
+    if (footprint > (UINT64_C(1) << 48) - va || (r->owned_size && footprint > r->owned_size))
         return "image footprint out of bounds";
 
     uint32_t w = width - 1, h = height - 1;
@@ -3895,44 +7053,83 @@ static const char *gfx10_build_image_view(const struct xbox_resource *r,
     words[1] = (uint32_t)(va >> 40) | (code << 20) | ((w & 3u) << 30);
     words[2] = (w >> 2) | (h << 14) | (1u << 31);
     /* Base VA and dimensions describe the entire surface, not the selected mip. */
-    words[3] = selectors | (mip << 12) | (last_mip << 16) |
-               (mode << 20) | ((volume ? 10u : dim == 2 ? 8u : 9u) << 28);
-    words[4] = volume ? (last_slice | (first_slice << 16)) :
-                         (mode ? 0 : pitch - 1);
+    words[3] = selectors | (mip << 12) | (last_mip << 16) | (mode << 20) |
+               ((volume     ? 10u
+                 : dim == 2 ? 8u
+                            : 9u)
+                << 28);
+    words[4] = volume ? (last_slice | (first_slice << 16)) : (mode ? 0 : pitch - 1);
     /* GFX10 ARRAY_PITCH bit 0 selects UAV slice semantics for 3D. */
-    words[5] = (4u << 20) | ((d->mip_levels - 1u) << 4) |
-               (volume && uav ? 1u : 0u);
+    words[5] = (4u << 20) | ((d->mip_levels - 1u) << 4) | (volume && uav ? 1u : 0u);
     return NULL;
 }
 
-static void gfx10_store_image_view(const char *kind, uint64_t destination,
-    const uint32_t words[8])
+static void gfx10_store_image_view(const char *kind, uint64_t destination, const uint32_t words[8])
 {
     memcpy((void *)(uintptr_t)destination, words, 32);
     log_dbg("GFX10 image %s: dst=%#llx words=%08x %08x %08x %08x "
             "%08x %08x %08x %08x (experimental)",
-            kind, (unsigned long long)destination,
-            words[0], words[1], words[2], words[3],
-            words[4], words[5], words[6], words[7]);
+            kind,
+            (unsigned long long)destination,
+            words[0],
+            words[1],
+            words[2],
+            words[3],
+            words[4],
+            words[5],
+            words[6],
+            words[7]);
 }
 
-static void gfx10_log_view(const char *kind, const struct xbox_resource *r,
-    uint32_t format, uint32_t dimension, uint64_t destination, const char *reason)
+static void gfx10_log_view(const char *kind,
+                           const struct xbox_resource *r,
+                           uint32_t format,
+                           uint32_t dimension,
+                           uint64_t destination,
+                           const char *reason)
 {
-    const char *dbg=getenv("LOADER_UI_SHADER_DEBUG");
-    if(dbg&&!strcmp(dbg,"1")&&r){static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;static uint64_t keys[64];static unsigned used;
-        uint64_t key=((uint64_t)format<<32)|((uint64_t)dimension<<24)|r->desc.layout;
-        pthread_mutex_lock(&lock);unsigned i;for(i=0;i<used;++i)if(keys[i]==key)break;
-        if(i==used&&used<64){keys[used++]=key;fprintf(stderr,"UI shader image view rejected: %s format=%u dim=%u layout=%#x mips=%u size=%llux%u\n",reason,format,dimension,r->desc.layout,r->desc.mip_levels,(unsigned long long)r->desc.width,r->desc.height);}pthread_mutex_unlock(&lock);
+    const char *dbg = getenv("LOADER_UI_SHADER_DEBUG");
+    if (dbg && !strcmp(dbg, "1") && r) {
+        static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+        static uint64_t keys[64];
+        static unsigned used;
+        uint64_t key = ((uint64_t)format << 32) | ((uint64_t)dimension << 24) | r->desc.layout;
+        pthread_mutex_lock(&lock);
+        unsigned i;
+        for (i = 0; i < used; ++i)
+            if (keys[i] == key)
+                break;
+        if (i == used && used < 64) {
+            keys[used++] = key;
+            fprintf(stderr,
+                    "UI shader image view rejected: %s format=%u dim=%u layout=%#x mips=%u "
+                    "size=%llux%u\n",
+                    reason,
+                    format,
+                    dimension,
+                    r->desc.layout,
+                    r->desc.mip_levels,
+                    (unsigned long long)r->desc.width,
+                    r->desc.height);
+        }
+        pthread_mutex_unlock(&lock);
     }
     log_err("Non-null %s encoding not implemented: reason=%s format=%u view_dim=%u "
             "resource_dim=%u resource_format=%u width=%llu height=%u depth=%u "
             "mips=%u layout=%#x resource_flags=%#x va=%#llx destination=%#llx",
-            kind, reason, format, dimension, r ? r->desc.dimension : 0,
-            r ? r->desc.format : 0, (unsigned long long)(r ? r->desc.width : 0),
-            r ? r->desc.height : 0, r ? r->desc.depth_or_array_size : 0,
-            r ? r->desc.mip_levels : 0, r ? r->desc.layout : 0,
-            r ? r->desc.flags : 0, (unsigned long long)(r ? r->gpu_address : 0),
+            kind,
+            reason,
+            format,
+            dimension,
+            r ? r->desc.dimension : 0,
+            r ? r->desc.format : 0,
+            (unsigned long long)(r ? r->desc.width : 0),
+            r ? r->desc.height : 0,
+            r ? r->desc.depth_or_array_size : 0,
+            r ? r->desc.mip_levels : 0,
+            r ? r->desc.layout : 0,
+            r ? r->desc.flags : 0,
+            (unsigned long long)(r ? r->gpu_address : 0),
             (unsigned long long)destination);
 }
 
@@ -3945,40 +7142,55 @@ struct d3d12_srv_desc {
     uint64_t data[3];
 };
 
-_Static_assert(sizeof(struct d3d12_srv_desc) == 40,
-               "Invalid SRV descriptor layout");
+_Static_assert(sizeof(struct d3d12_srv_desc) == 40, "Invalid SRV descriptor layout");
 
 /* Private image-reference descriptor for the native compatibility backend.
  * It travels through the same guest descriptor copies as a T# but is never
  * submitted as an AMD hardware descriptor. Opaque RT memory is owned by
- * vkd3d, so no Xbox tiling or pitch is needed to sample its native image. */
+ * Vulkan, so no Xbox tiling or pitch is needed to sample its native image. */
 #define NATIVE_RT_SRV_TAG UINT32_C(0x4e525456)
 static bool native_rt_srv_reference(const struct xbox_resource *r,
-    const struct d3d12_srv_desc *v, uint32_t words[8])
+                                    const struct d3d12_srv_desc *v,
+                                    uint32_t words[8])
 {
     const struct d3d12_resource_desc *d = &r->desc;
     uint64_t va = r->gpu_address;
-    if (d->dimension != 3 || !(d->flags & 1u) || (d->flags & 2u) ||
-        d->depth_or_array_size != 1 || d->sample_count != 1 ||
-        !d->width || d->width > 16384 || !d->height || d->height > 16384 ||
-        !va || (va & 255u) || va >= (UINT64_C(1) << 48) ||
-        v->dimension != 4 || v->format != d->format ||
-        gfx10_view_dword(v->data, 0) || gfx10_view_dword(v->data, 2) ||
-        (gfx10_view_dword(v->data, 3) & 0x7fffffffu) ||
-        !(v->component_mapping & 0x1000u) || (v->component_mapping & ~0x1fffu))
+    if (d->dimension != 3 || !(d->flags & 1u) || (d->flags & 2u) || d->depth_or_array_size != 1 ||
+        d->sample_count != 1 || !d->width || d->width > 16384 || !d->height || d->height > 16384 ||
+        !va || (va & 255u) || va >= (UINT64_C(1) << 48) || v->dimension != 4 ||
+        v->format != d->format || gfx10_view_dword(v->data, 0) || gfx10_view_dword(v->data, 2) ||
+        (gfx10_view_dword(v->data, 3) & 0x7fffffffu) || !(v->component_mapping & 0x1000u) ||
+        (v->component_mapping & ~0x1fffu))
         return false;
     /* Only float/normalized color views, not integer/depth/MSAA views. */
     switch (v->format) {
-    case 2: case 10: case 16: case 26: case 28: case 29: case 34:
-    case 35: case 41: case 49: case 54: case 56: case 61: case 65:
-    case 67: case 87: case 91: break;
-    default: return false;
+    case 2:
+    case 10:
+    case 16:
+    case 26:
+    case 28:
+    case 29:
+    case 34:
+    case 35:
+    case 41:
+    case 49:
+    case 54:
+    case 56:
+    case 61:
+    case 65:
+    case 67:
+    case 87:
+    case 91:
+        break;
+    default:
+        return false;
     }
     uint32_t selectors = 0;
     for (unsigned i = 0; i < 4; ++i) {
-        unsigned c = (v->component_mapping >> (3*i)) & 7u;
-        if (c > 5) return false;
-        selectors |= (c < 4 ? c + 4 : c - 4) << (3*i);
+        unsigned c = (v->component_mapping >> (3 * i)) & 7u;
+        if (c > 5)
+            return false;
+        selectors |= (c < 4 ? c + 4 : c - 4) << (3 * i);
     }
     uint32_t bytes = 0, code = 0, channels = 0;
     (void)gfx10_image_format(v->format, &bytes, &code, &channels);
@@ -3993,36 +7205,43 @@ static bool native_rt_srv_reference(const struct xbox_resource *r,
     return true;
 }
 
-static void PE_MS_ABI device_create_shader_resource_view(
-    struct xbox_device *device,
-    struct xbox_resource *resource,
-    const struct d3d12_srv_desc *desc,
-    uint64_t destination)
+static void PE_MS_ABI device_create_shader_resource_view(struct xbox_device *device,
+                                                         struct xbox_resource *resource,
+                                                         const struct d3d12_srv_desc *desc,
+                                                         uint64_t destination)
 {
-    log_info(
-        "D3D12Device::CreateShaderResourceView: "
-        "caller=%p device=%p resource=%p destination=0x%llx",
-        __builtin_return_address(0),
-        (void *)device,
-        (void *)resource,
-        (unsigned long long)destination
-    );
+    log_info("D3D12Device::CreateShaderResourceView: "
+             "caller=%p device=%p resource=%p destination=0x%llx",
+             __builtin_return_address(0),
+             (void *)device,
+             (void *)resource,
+             (unsigned long long)destination);
 
     if (desc != NULL) {
         if (desc->dimension == 1) {
-            log_info("SRVDesc: format=%u dimension=1 mapping=%#x first=%#llx count=%u stride=%u flags=%#x",
-                desc->format, desc->component_mapping, (unsigned long long)desc->data[0],
-                gfx10_view_dword(desc->data, 2), gfx10_view_dword(desc->data, 3),
-                gfx10_view_dword(desc->data, 4));
+            log_info("SRVDesc: format=%u dimension=1 mapping=%#x first=%#llx count=%u stride=%u "
+                     "flags=%#x",
+                     desc->format,
+                     desc->component_mapping,
+                     (unsigned long long)desc->data[0],
+                     gfx10_view_dword(desc->data, 2),
+                     gfx10_view_dword(desc->data, 3),
+                     gfx10_view_dword(desc->data, 4));
         } else if (desc->dimension == 2 || desc->dimension == 4 || desc->dimension == 8) {
-            log_info("SRVDesc: format=%u dimension=%u mapping=%#x first_mip=%u mip_count=%u plane=%u min_lod_bits=%#x",
-                desc->format, desc->dimension, desc->component_mapping,
-                gfx10_view_dword(desc->data, 0), gfx10_view_dword(desc->data, 1),
-                desc->dimension == 4 ? gfx10_view_dword(desc->data, 2) : 0,
-                gfx10_view_dword(desc->data, desc->dimension == 4 ? 3 : 2));
+            log_info("SRVDesc: format=%u dimension=%u mapping=%#x first_mip=%u mip_count=%u "
+                     "plane=%u min_lod_bits=%#x",
+                     desc->format,
+                     desc->dimension,
+                     desc->component_mapping,
+                     gfx10_view_dword(desc->data, 0),
+                     gfx10_view_dword(desc->data, 1),
+                     desc->dimension == 4 ? gfx10_view_dword(desc->data, 2) : 0,
+                     gfx10_view_dword(desc->data, desc->dimension == 4 ? 3 : 2));
         } else {
             log_info("SRVDesc: format=%u dimension=%u mapping=%#x",
-                desc->format, desc->dimension, desc->component_mapping);
+                     desc->format,
+                     desc->dimension,
+                     desc->component_mapping);
         }
     }
 
@@ -4037,35 +7256,54 @@ static void PE_MS_ABI device_create_shader_resource_view(
 
     uint32_t words[8];
     if (gfx10_buffer_views_enabled() && resource && desc && desc->dimension == 1 &&
-        gfx10_build_buffer_view(resource, desc->format, desc->component_mapping,
-            desc->data[0], (uint32_t)desc->data[1], (uint32_t)(desc->data[1] >> 32),
-            gfx10_view_dword(desc->data, 4), words)) {
+        gfx10_build_buffer_view(resource,
+                                desc->format,
+                                desc->component_mapping,
+                                desc->data[0],
+                                (uint32_t)desc->data[1],
+                                (uint32_t)(desc->data[1] >> 32),
+                                gfx10_view_dword(desc->data, 4),
+                                words)) {
         memcpy((void *)(uintptr_t)destination, words, sizeof(words));
         log_dbg("GFX10 buffer SRV: dst=%#llx words=%08x %08x %08x %08x (experimental)",
-                (unsigned long long)destination, words[0], words[1], words[2], words[3]);
+                (unsigned long long)destination,
+                words[0],
+                words[1],
+                words[2],
+                words[3]);
         return;
     }
     if (resource && desc && desc->dimension != 1) {
-        const char *reason = gfx10_build_image_view(resource, desc->format,
-            desc->dimension, desc->component_mapping, desc->data, false, words);
+        const char *reason = gfx10_build_image_view(resource,
+                                                    desc->format,
+                                                    desc->dimension,
+                                                    desc->component_mapping,
+                                                    desc->data,
+                                                    false,
+                                                    words);
         if (!reason)
             gfx10_store_image_view("SRV", destination, words);
         else if (native_rt_srv_reference(resource, desc, words)) {
             memcpy((void *)(uintptr_t)destination, words, sizeof(words));
             log_info("Native RT SRV: va=%#llx dst=%#llx format=%u (opaque layout reference)",
-                (unsigned long long)resource->gpu_address,
-                (unsigned long long)destination, desc->format);
+                     (unsigned long long)resource->gpu_address,
+                     (unsigned long long)destination,
+                     desc->format);
         } else {
             memset((void *)(uintptr_t)destination, 0, sizeof(words));
-            gfx10_log_view("SRV", resource, desc->format, desc->dimension,
-                           destination, reason);
+            gfx10_log_view("SRV", resource, desc->format, desc->dimension, destination, reason);
         }
         return;
     }
-    gfx10_log_view("SRV", resource, desc ? desc->format : 0,
-                   desc ? desc->dimension : 0, destination,
-                   !desc ? "default view unimplemented" : desc->dimension != 1 ? "image view" :
-                   !gfx10_buffer_views_enabled() ? "buffer encoder disabled" : "unsupported buffer profile");
+    gfx10_log_view("SRV",
+                   resource,
+                   desc ? desc->format : 0,
+                   desc ? desc->dimension : 0,
+                   destination,
+                   !desc                           ? "default view unimplemented"
+                   : desc->dimension != 1          ? "image view"
+                   : !gfx10_buffer_views_enabled() ? "buffer encoder disabled"
+                                                   : "unsupported buffer profile");
 }
 
 /*
@@ -4085,22 +7323,19 @@ struct software_rtv {
 
 _Static_assert(sizeof(struct software_rtv) == 32, "RTV must fit the type-2 descriptor increment");
 
-static void PE_MS_ABI device_create_render_target_view(
-    struct xbox_device *device,
-    struct xbox_resource *resource,
-    const uint32_t *desc,
-    uintptr_t destination)
+static void PE_MS_ABI device_create_render_target_view(struct xbox_device *device,
+                                                       struct xbox_resource *resource,
+                                                       const uint32_t *desc,
+                                                       uintptr_t destination)
 {
     (void)device;
 
     if (!destination || !desc || !resource) {
-        log_err(
-            "CreateRenderTargetView: invalid arguments "
-            "resource=%p desc=%p destination=%p",
-            (void *)resource,
-            (const void *)desc,
-            (void *)destination
-        );
+        log_err("CreateRenderTargetView: invalid arguments "
+                "resource=%p desc=%p destination=%p",
+                (void *)resource,
+                (const void *)desc,
+                (void *)destination);
         return;
     }
 
@@ -4130,47 +7365,44 @@ static void PE_MS_ABI device_create_render_target_view(
             return;
         }
         uint32_t depth = resource->desc.depth_or_array_size >> view.mip;
-        if (!depth) depth = 1;
+        if (!depth)
+            depth = 1;
         if (view.first_w_slice >= depth) {
             log_err("CreateRenderTargetView: invalid first W slice=%u depth=%u",
-                view.first_w_slice, depth);
+                    view.first_w_slice,
+                    depth);
             return;
         }
         uint32_t remaining = depth - view.first_w_slice;
         view.w_size = desc[4] == UINT32_MAX ? remaining : desc[4];
         if (!view.w_size || view.w_size > remaining) {
-            log_err("CreateRenderTargetView: invalid WSize=%u remaining=%u",
-                view.w_size, remaining);
+            log_err(
+                "CreateRenderTargetView: invalid WSize=%u remaining=%u", view.w_size, remaining);
             return;
         }
         break;
     }
 
     default:
-        log_err(
-            "CreateRenderTargetView: unsupported dimension=%u "
-            "format=%u destination=%p",
-            view.dimension,
-            view.format,
-            (void *)destination
-        );
+        log_err("CreateRenderTargetView: unsupported dimension=%u "
+                "format=%u destination=%p",
+                view.dimension,
+                view.format,
+                (void *)destination);
         return;
     }
 
     memcpy((void *)destination, &view, sizeof(view));
 
-
-    log_dbg(
-        "CreateRenderTargetView: format=%u dimension=%u "
-        "mip=%u plane=%u first_w_slice=%u w_size=%u destination=%p (software)",
-        view.format,
-        view.dimension,
-        view.mip,
-        view.plane,
-        view.first_w_slice,
-        view.w_size,
-        (void *)destination
-    );
+    log_dbg("CreateRenderTargetView: format=%u dimension=%u "
+            "mip=%u plane=%u first_w_slice=%u w_size=%u destination=%p (software)",
+            view.format,
+            view.dimension,
+            view.mip,
+            view.plane,
+            view.first_w_slice,
+            view.w_size,
+            (void *)destination);
 }
 
 struct d3d12_dsv_desc {
@@ -4180,8 +7412,7 @@ struct d3d12_dsv_desc {
     uint32_t data[3];
 };
 
-_Static_assert(sizeof(struct d3d12_dsv_desc) == 24,
-               "Invalid DSV descriptor layout");
+_Static_assert(sizeof(struct d3d12_dsv_desc) == 24, "Invalid DSV descriptor layout");
 
 struct software_dsv {
     uint64_t resource_address;
@@ -4191,21 +7422,17 @@ struct software_dsv {
     uint32_t data[3];
 };
 
-_Static_assert(sizeof(struct software_dsv) == 32,
-               "Invalid software DSV size");
+_Static_assert(sizeof(struct software_dsv) == 32, "Invalid software DSV size");
 
-static void PE_MS_ABI device_create_depth_stencil_view(
-    struct xbox_device *device,
-    struct xbox_resource *resource,
-    const struct d3d12_dsv_desc *desc,
-    uintptr_t destination)
+static void PE_MS_ABI device_create_depth_stencil_view(struct xbox_device *device,
+                                                       struct xbox_resource *resource,
+                                                       const struct d3d12_dsv_desc *desc,
+                                                       uintptr_t destination)
 {
     (void)device;
 
     if (!destination || !resource || !desc) {
-        log_err(
-            "CreateDepthStencilView: unsupported arguments"
-        );
+        log_err("CreateDepthStencilView: unsupported arguments");
         return;
     }
 
@@ -4236,28 +7463,23 @@ static void PE_MS_ABI device_create_depth_stencil_view(
         break;
 
     default:
-        log_err(
-            "CreateDepthStencilView: unsupported dimension=%u",
-            desc->dimension
-        );
+        log_err("CreateDepthStencilView: unsupported dimension=%u", desc->dimension);
         return;
     }
 
     memcpy((void *)destination, &view, sizeof(view));
 
-    log_info(
-        "D3D12Device::CreateDepthStencilView: "
-        "caller=%p resource=%p address=0x%llx "
-        "format=%u dimension=%u flags=0x%x "
-        "destination=%p (software)",
-        __builtin_return_address(0),
-        (void *)resource,
-        (unsigned long long)view.resource_address,
-        view.format,
-        view.dimension,
-        view.flags,
-        (void *)destination
-    );
+    log_info("D3D12Device::CreateDepthStencilView: "
+             "caller=%p resource=%p address=0x%llx "
+             "format=%u dimension=%u flags=0x%x "
+             "destination=%p (software)",
+             __builtin_return_address(0),
+             (void *)resource,
+             (unsigned long long)view.resource_address,
+             view.format,
+             view.dimension,
+             view.flags,
+             (void *)destination);
 }
 
 struct d3d12_uav_desc {
@@ -4267,41 +7489,45 @@ struct d3d12_uav_desc {
     uint64_t data[4];
 };
 
-_Static_assert(sizeof(struct d3d12_uav_desc) == 40,
-               "Invalid UAV descriptor layout");
+_Static_assert(sizeof(struct d3d12_uav_desc) == 40, "Invalid UAV descriptor layout");
 
-static void PE_MS_ABI device_create_unordered_access_view(
-    struct xbox_device *device,
-    struct xbox_resource *resource,
-    struct xbox_resource *counter_resource,
-    const struct d3d12_uav_desc *desc,
-    uint64_t destination)
+static void PE_MS_ABI device_create_unordered_access_view(struct xbox_device *device,
+                                                          struct xbox_resource *resource,
+                                                          struct xbox_resource *counter_resource,
+                                                          const struct d3d12_uav_desc *desc,
+                                                          uint64_t destination)
 {
-    log_info(
-        "D3D12Device::CreateUnorderedAccessView: "
-        "caller=%p device=%p resource=%p "
-        "counter=%p destination=0x%llx",
-        __builtin_return_address(0),
-        (void *)device,
-        (void *)resource,
-        (void *)counter_resource,
-        (unsigned long long)destination
-    );
+    log_info("D3D12Device::CreateUnorderedAccessView: "
+             "caller=%p device=%p resource=%p "
+             "counter=%p destination=0x%llx",
+             __builtin_return_address(0),
+             (void *)device,
+             (void *)resource,
+             (void *)counter_resource,
+             (unsigned long long)destination);
 
     if (desc != NULL) {
         if (desc->dimension == 1) {
-            log_info("UAVDesc: format=%u dimension=1 first=%#llx count=%u stride=%u counter_offset=%#llx flags=%#x",
-                desc->format, (unsigned long long)desc->data[0],
-                gfx10_view_dword(desc->data, 2), gfx10_view_dword(desc->data, 3),
-                (unsigned long long)desc->data[2], gfx10_view_dword(desc->data, 6));
+            log_info("UAVDesc: format=%u dimension=1 first=%#llx count=%u stride=%u "
+                     "counter_offset=%#llx flags=%#x",
+                     desc->format,
+                     (unsigned long long)desc->data[0],
+                     gfx10_view_dword(desc->data, 2),
+                     gfx10_view_dword(desc->data, 3),
+                     (unsigned long long)desc->data[2],
+                     gfx10_view_dword(desc->data, 6));
         } else if (desc->dimension == 2 || desc->dimension == 4) {
             log_info("UAVDesc: format=%u dimension=%u mip=%u plane=%u",
-                desc->format, desc->dimension, gfx10_view_dword(desc->data, 0),
-                desc->dimension == 4 ? gfx10_view_dword(desc->data, 1) : 0);
+                     desc->format,
+                     desc->dimension,
+                     gfx10_view_dword(desc->data, 0),
+                     desc->dimension == 4 ? gfx10_view_dword(desc->data, 1) : 0);
         } else if (desc->dimension == 8) {
             log_info("UAVDesc: format=%u dimension=8 mip=%u first_w_slice=%u w_size=%u",
-                desc->format, gfx10_view_dword(desc->data, 0),
-                gfx10_view_dword(desc->data, 1), gfx10_view_dword(desc->data, 2));
+                     desc->format,
+                     gfx10_view_dword(desc->data, 0),
+                     gfx10_view_dword(desc->data, 1),
+                     gfx10_view_dword(desc->data, 2));
         } else {
             log_info("UAVDesc: format=%u dimension=%u", desc->format, desc->dimension);
         }
@@ -4310,9 +7536,7 @@ static void PE_MS_ABI device_create_unordered_access_view(
     if (!destination)
         return;
 
-    if (resource == NULL &&
-        counter_resource == NULL &&
-        desc != NULL) {
+    if (resource == NULL && counter_resource == NULL && desc != NULL) {
         /* Provisional null UAV representation. */
         memset((void *)(uintptr_t)destination, 0, 32);
         return;
@@ -4321,70 +7545,80 @@ static void PE_MS_ABI device_create_unordered_access_view(
     uint32_t words[8];
     if (gfx10_buffer_views_enabled() && resource && desc && desc->dimension == 1 &&
         !counter_resource && desc->data[2] == 0 &&
-        gfx10_build_buffer_view(resource, desc->format, 0x1688,
-            desc->data[0], (uint32_t)desc->data[1], (uint32_t)(desc->data[1] >> 32),
-            gfx10_view_dword(desc->data, 6), words)) {
+        gfx10_build_buffer_view(resource,
+                                desc->format,
+                                0x1688,
+                                desc->data[0],
+                                (uint32_t)desc->data[1],
+                                (uint32_t)(desc->data[1] >> 32),
+                                gfx10_view_dword(desc->data, 6),
+                                words)) {
         memcpy((void *)(uintptr_t)destination, words, sizeof(words));
         log_dbg("GFX10 buffer UAV: dst=%#llx words=%08x %08x %08x %08x (experimental)",
-                (unsigned long long)destination, words[0], words[1], words[2], words[3]);
+                (unsigned long long)destination,
+                words[0],
+                words[1],
+                words[2],
+                words[3]);
         return;
     }
     if (resource && desc && desc->dimension != 1 && !counter_resource) {
-        const char *reason = gfx10_build_image_view(resource, desc->format,
-            desc->dimension, 0x1688u, desc->data, true, words);
+        const char *reason = gfx10_build_image_view(
+            resource, desc->format, desc->dimension, 0x1688u, desc->data, true, words);
         if (!reason)
             gfx10_store_image_view("UAV", destination, words);
         else
-            gfx10_log_view("UAV", resource, desc->format, desc->dimension,
-                           destination, reason);
+            gfx10_log_view("UAV", resource, desc->format, desc->dimension, destination, reason);
         return;
     }
-    gfx10_log_view("UAV", resource, desc ? desc->format : 0,
-                   desc ? desc->dimension : 0, destination,
-                   counter_resource ? "counter resource" : !desc ? "default view unimplemented" :
-                   desc->dimension != 1 ? "image view" : !gfx10_buffer_views_enabled() ?
-                   "buffer encoder disabled" : "unsupported buffer profile");
+    gfx10_log_view("UAV",
+                   resource,
+                   desc ? desc->format : 0,
+                   desc ? desc->dimension : 0,
+                   destination,
+                   counter_resource                ? "counter resource"
+                   : !desc                         ? "default view unimplemented"
+                   : desc->dimension != 1          ? "image view"
+                   : !gfx10_buffer_views_enabled() ? "buffer encoder disabled"
+                                                   : "unsupported buffer profile");
 }
 
-static void PE_MS_ABI device_create_raw_srv_x(
-    struct xbox_device *device,
-    const void *resource_desc,
-    const void *view_desc,
-    uint64_t destination)
+static void PE_MS_ABI device_create_raw_srv_x(struct xbox_device *device,
+                                              const void *resource_desc,
+                                              const void *view_desc,
+                                              uint64_t destination)
 {
-    log_info(
-        "D3D12Device::CreateRawSRVX: "
-        "caller=%p device=%p resource_desc=%p "
-        "view_desc=%p destination=0x%llx",
-        __builtin_return_address(0),
-        (void *)device,
-        resource_desc,
-        view_desc,
-        (unsigned long long)destination
-    );
+    log_info("D3D12Device::CreateRawSRVX: "
+             "caller=%p device=%p resource_desc=%p "
+             "view_desc=%p destination=0x%llx",
+             __builtin_return_address(0),
+             (void *)device,
+             resource_desc,
+             view_desc,
+             (unsigned long long)destination);
 
     if (resource_desc != NULL) {
         uint32_t words[4];
         memcpy(words, resource_desc, sizeof(words));
 
-        log_info(
-            "RawSRVX resource: "
-            "%08x %08x %08x %08x",
-            words[0], words[1],
-            words[2], words[3]
-        );
+        log_info("RawSRVX resource: "
+                 "%08x %08x %08x %08x",
+                 words[0],
+                 words[1],
+                 words[2],
+                 words[3]);
     }
 
     if (view_desc != NULL) {
         uint32_t words[4];
         memcpy(words, view_desc, sizeof(words));
 
-        log_info(
-            "RawSRVX view: "
-            "%08x %08x %08x %08x",
-            words[0], words[1],
-            words[2], words[3]
-        );
+        log_info("RawSRVX view: "
+                 "%08x %08x %08x %08x",
+                 words[0],
+                 words[1],
+                 words[2],
+                 words[3]);
     }
 
     if (destination != 0)
@@ -4396,8 +7630,7 @@ struct d3d12_resource_allocation_info {
     uint64_t alignment;
 };
 
-_Static_assert(sizeof(struct d3d12_resource_allocation_info) == 16,
-               "Invalid allocation info ABI");
+_Static_assert(sizeof(struct d3d12_resource_allocation_info) == 16, "Invalid allocation info ABI");
 
 struct d3d12_format_block {
     uint32_t width;
@@ -4405,8 +7638,7 @@ struct d3d12_format_block {
     uint32_t bytes;
 };
 
-static bool format_block_info(uint32_t format,
-                              struct d3d12_format_block *block)
+static bool format_block_info(uint32_t format, struct d3d12_format_block *block)
 {
     if (format >= 1 && format <= 4)
         *block = (struct d3d12_format_block){1, 1, 16};
@@ -4414,16 +7646,13 @@ static bool format_block_info(uint32_t format,
         *block = (struct d3d12_format_block){1, 1, 12};
     else if (format >= 9 && format <= 22)
         *block = (struct d3d12_format_block){1, 1, 8};
-    else if ((format >= 23 && format <= 47) || format == 67 ||
-             (format >= 87 && format <= 93) || format == 100 || format == 101)
+    else if ((format >= 23 && format <= 47) || format == 67 || (format >= 87 && format <= 93) ||
+             format == 100 || format == 101)
         *block = (struct d3d12_format_block){1, 1, 4};
-    else if ((format >= 48 && format <= 52) ||
-             (format >= 53 && format <= 59) ||
-             format == 85 || format == 86 ||
-             (format >= 114 && format <= 115))
+    else if ((format >= 48 && format <= 52) || (format >= 53 && format <= 59) || format == 85 ||
+             format == 86 || (format >= 114 && format <= 115))
         *block = (struct d3d12_format_block){1, 1, 2};
-    else if ((format >= 60 && format <= 65) ||
-             (format >= 111 && format <= 113))
+    else if ((format >= 60 && format <= 65) || (format >= 111 && format <= 113))
         *block = (struct d3d12_format_block){1, 1, 1};
     else if (format == 66)
         *block = (struct d3d12_format_block){8, 1, 1};
@@ -4433,11 +7662,10 @@ static bool format_block_info(uint32_t format,
         *block = (struct d3d12_format_block){1, 1, 8};
     else if (format == 108 || format == 109)
         *block = (struct d3d12_format_block){2, 1, 8};
-    else if ((format >= 70 && format <= 72) ||
-             (format >= 79 && format <= 81))
+    else if ((format >= 70 && format <= 72) || (format >= 79 && format <= 81))
         *block = (struct d3d12_format_block){4, 4, 8};
-    else if ((format >= 73 && format <= 78) ||
-             (format >= 82 && format <= 84) || (format >= 94 && format <= 99))
+    else if ((format >= 73 && format <= 78) || (format >= 82 && format <= 84) ||
+             (format >= 94 && format <= 99))
         *block = (struct d3d12_format_block){4, 4, 16};
     else
         return false;
@@ -4463,8 +7691,7 @@ static bool add_u64(uint64_t *value, uint64_t amount)
     return true;
 }
 
-static bool align_up_u64(uint64_t value, uint64_t alignment,
-                         uint64_t *result)
+static bool align_up_u64(uint64_t value, uint64_t alignment, uint64_t *result)
 {
     uint64_t remainder = value % alignment;
 
@@ -4487,12 +7714,10 @@ static bool resource_xbox_depth_format(uint32_t format)
  * region and per array slice, with no mip-tail packing. HTILE is estimated
  * separately. This is NOT a verified Scarlett swizzle/metadata layout.
  * Keep it separate from the linear copy-footprint format table. */
-static bool resource_xbox_depth_size(const struct d3d12_resource_desc *desc,
-                                     uint64_t *size)
+static bool resource_xbox_depth_size(const struct d3d12_resource_desc *desc, uint64_t *size)
 {
-    if (desc->dimension != 3 || !desc->width || !desc->height ||
-        !desc->depth_or_array_size || !desc->sample_count ||
-        desc->width > 16384 || desc->height > 16384)
+    if (desc->dimension != 3 || !desc->width || !desc->height || !desc->depth_or_array_size ||
+        !desc->sample_count || desc->width > 16384 || desc->height > 16384)
         return false;
 
     uint64_t w = desc->width, h = desc->height;
@@ -4505,14 +7730,12 @@ static bool resource_xbox_depth_size(const struct d3d12_resource_desc *desc,
 
     const bool depth_target = (desc->flags & 2u) != 0 && mips == 1;
     const bool depth_plane = desc->format != 120 || depth_target;
-    const bool stencil_plane = desc->format != 119 ||
-        (depth_target && !(desc->flags & 1u));
+    const bool stencil_plane = desc->format != 119 || (depth_target && !(desc->flags & 1u));
     uint64_t total = 0;
 
     if (depth_target) {
         uint64_t metadata_w, metadata_h;
-        if (!align_up_u64(w, 1024, &metadata_w) ||
-            !align_up_u64(h, 1024, &metadata_h) ||
+        if (!align_up_u64(w, 1024, &metadata_w) || !align_up_u64(h, 1024, &metadata_h) ||
             !multiply_u64(&metadata_w, metadata_h))
             return false;
         uint64_t metadata = metadata_w / 16;
@@ -4526,44 +7749,42 @@ static bool resource_xbox_depth_size(const struct d3d12_resource_desc *desc,
         /* 64 KiB 2D tiles: 256x128 (16-bit) or 256x256 (8-bit).
          * Scaling by the sample count is an estimate for MSAA. */
         for (unsigned plane = 0; plane < 2; ++plane) {
-            if ((plane == 0 && !depth_plane) ||
-                (plane == 1 && !stencil_plane))
+            if ((plane == 0 && !depth_plane) || (plane == 1 && !stencil_plane))
                 continue;
             uint64_t tile_height = plane == 0 ? 128 : 256;
             uint64_t bytes = 1 + (w - 1) / 256;
             if (!multiply_u64(&bytes, 1 + (h - 1) / tile_height) ||
                 !multiply_u64(&bytes, 0x10000) ||
                 !multiply_u64(&bytes, desc->depth_or_array_size) ||
-                !multiply_u64(&bytes, desc->sample_count) ||
-                !add_u64(&total, bytes))
+                !multiply_u64(&bytes, desc->sample_count) || !add_u64(&total, bytes))
                 return false;
         }
-        if (w > 1) w >>= 1;
-        if (h > 1) h >>= 1;
+        if (w > 1)
+            w >>= 1;
+        if (h > 1)
+            h >>= 1;
     }
 
     *size = total;
     return total != 0;
 }
 
-static bool resource_allocation_alignment(
-    const struct d3d12_resource_desc *desc,
-    uint64_t *alignment)
+static bool resource_allocation_alignment(const struct d3d12_resource_desc *desc,
+                                          uint64_t *alignment)
 {
     if (desc->alignment == 0) {
         *alignment = desc->sample_count > 1 ? 0x400000 : 0x10000;
         return true;
     }
 
-    if (desc->alignment != 0x1000 && desc->alignment != 0x10000 &&
-        desc->alignment != 0x400000)
+    if (desc->alignment != 0x1000 && desc->alignment != 0x10000 && desc->alignment != 0x400000)
         return false;
 
     *alignment = desc->alignment;
     /* The special depth-plane estimator uses 64 KiB tiles. A 4 KiB
      * request must not advertise an alignment smaller than this model. */
-    if (desc->dimension == 3 && (resource_xbox_depth_format(desc->format) || desc->layout == 0x109) &&
-        *alignment < 0x10000)
+    if (desc->dimension == 3 &&
+        (resource_xbox_depth_format(desc->format) || desc->layout == 0x109) && *alignment < 0x10000)
         *alignment = 0x10000;
     return true;
 }
@@ -4572,8 +7793,8 @@ static bool resource_allocation_alignment(
  * copy layout for explicit linear / supported non-XOR surfaces. This is
  * the same block geometry and padding as xg_xs.c, not a copyable footprint. */
 static bool resource_xg_copy_size(const struct d3d12_resource_desc *desc,
-                                 const struct d3d12_format_block *block,
-                                 uint64_t *size)
+                                  const struct d3d12_format_block *block,
+                                  uint64_t *size)
 {
     uint64_t w = 1 + (desc->width - 1) / block->width;
     uint64_t h = 1 + ((uint64_t)desc->height - 1) / block->height;
@@ -4581,8 +7802,7 @@ static bool resource_xg_copy_size(const struct d3d12_resource_desc *desc,
     if (desc->layout == 0x100 || desc->layout == 1) {
         for (uint32_t mip = 0; mip < desc->mip_levels; ++mip) {
             uint64_t pitch = w;
-            if (!multiply_u64(&pitch, block->bytes) ||
-                !align_up_u64(pitch, 256, &pitch) ||
+            if (!multiply_u64(&pitch, block->bytes) || !align_up_u64(pitch, 256, &pitch) ||
                 !multiply_u64(&pitch, h) || !add_u64(&total, pitch))
                 return false;
             w = w / 2 + w % 2;
@@ -4590,14 +7810,16 @@ static bool resource_xg_copy_size(const struct d3d12_resource_desc *desc,
         }
     } else if (desc->layout == 0x102 && desc->mip_levels > 1) {
         if (block->width != 1 || block->height != 1 ||
-            !gfx10_micro_mip_size(desc->width, desc->height, block->bytes,
-                                  desc->mip_levels, &total))
+            !gfx10_micro_mip_size(
+                desc->width, desc->height, block->bytes, desc->mip_levels, &total))
             return false;
     } else {
         /* GFX10.3 SW_4KB_S / SW_256B_D / SW_64KB_S, in storage elements. */
-        static const uint16_t tile_w[3][5] = {{64,64,32,32,16},{16,16,8,8,4},{256,256,128,128,64}};
-        static const uint16_t tile_h[3][5] = {{64,32,32,16,16},{16,8,8,4,4},{256,128,128,64,64}};
-        static const uint32_t tile_bytes[3] = {4096,256,65536};
+        static const uint16_t tile_w[3][5] = {
+            {64, 64, 32, 32, 16}, {16, 16, 8, 8, 4}, {256, 256, 128, 128, 64}};
+        static const uint16_t tile_h[3][5] = {
+            {64, 32, 32, 16, 16}, {16, 8, 8, 4, 4}, {256, 128, 128, 64, 64}};
+        static const uint32_t tile_bytes[3] = {4096, 256, 65536};
         if (!block->bytes || block->bytes > 16 || (block->bytes & (block->bytes - 1)))
             return false;
         unsigned mode = desc->layout == 0x109 ? 2 : desc->layout == 0x102;
@@ -4619,7 +7841,8 @@ static bool resource_xg_copy_size(const struct d3d12_resource_desc *desc,
  * 64 KiB-aligned footprint per array slice. This is not hardware swizzling. */
 static bool resource_xg_bc_streaming_size(const struct d3d12_resource_desc *desc,
                                           const struct d3d12_format_block *block,
-                                          uint32_t mip_levels, uint64_t *size)
+                                          uint32_t mip_levels,
+                                          uint64_t *size)
 {
     const uint64_t tile_width = block->bytes == 8 ? 512 : 256;
     const uint64_t tile_height = 256;
@@ -4628,29 +7851,27 @@ static bool resource_xg_bc_streaming_size(const struct d3d12_resource_desc *desc
     bool packed = false;
 
     for (uint32_t mip = 0; mip < mip_levels; ++mip) {
-        if (mip_levels > 1 && (packed ||
-            (width <= tile_width / 2 && height <= tile_height &&
-             mip_levels - mip <= 12))) {
+        if (mip_levels > 1 && (packed || (width <= tile_width / 2 && height <= tile_height &&
+                                          mip_levels - mip <= 12))) {
             packed = true;
             uint64_t bytes = 1 + (width - 1) / 4;
             if (!multiply_u64(&bytes, 1 + (height - 1) / 4) ||
-                !multiply_u64(&bytes, block->bytes) ||
-                !align_up_u64(tail_size, 256, &tail_size) ||
+                !multiply_u64(&bytes, block->bytes) || !align_up_u64(tail_size, 256, &tail_size) ||
                 !add_u64(&tail_size, bytes))
                 return false;
         } else {
             uint64_t bytes = 1 + (width - 1) / tile_width;
             if (!multiply_u64(&bytes, 1 + (height - 1) / tile_height) ||
-                !multiply_u64(&bytes, 0x10000) ||
-                !add_u64(&standard_size, bytes))
+                !multiply_u64(&bytes, 0x10000) || !add_u64(&standard_size, bytes))
                 return false;
         }
-        if (width > 1) width >>= 1;
-        if (height > 1) height >>= 1;
+        if (width > 1)
+            width >>= 1;
+        if (height > 1)
+            height >>= 1;
     }
 
-    if (!align_up_u64(tail_size, 0x10000, &tail_size) ||
-        !add_u64(&standard_size, tail_size) ||
+    if (!align_up_u64(tail_size, 0x10000, &tail_size) || !add_u64(&standard_size, tail_size) ||
         !multiply_u64(&standard_size, desc->depth_or_array_size))
         return false;
     *size = standard_size;
@@ -4663,7 +7884,8 @@ static bool resource_xg_bc_streaming_size(const struct d3d12_resource_desc *desc
  * correspondence is inferred, not independently validated. */
 static bool resource_xg_bc_small_tile_size(const struct d3d12_resource_desc *desc,
                                            const struct d3d12_format_block *block,
-                                           uint32_t mip_levels, uint64_t *size)
+                                           uint32_t mip_levels,
+                                           uint64_t *size)
 {
     const uint64_t tile_w = block->bytes == 8 ? 32 : 16;
     const uint64_t tile_h = 16;
@@ -4678,11 +7900,13 @@ static bool resource_xg_bc_small_tile_size(const struct d3d12_resource_desc *des
             break;
         }
         uint64_t bytes = 1 + (bx - 1) / tile_w;
-        if (!multiply_u64(&bytes, 1 + (by - 1) / tile_h) ||
-            !multiply_u64(&bytes, 4096) || !add_u64(&total, bytes))
+        if (!multiply_u64(&bytes, 1 + (by - 1) / tile_h) || !multiply_u64(&bytes, 4096) ||
+            !add_u64(&total, bytes))
             return false;
-        if (w > 1) w >>= 1;
-        if (h > 1) h >>= 1;
+        if (w > 1)
+            w >>= 1;
+        if (h > 1)
+            h >>= 1;
     }
     if (!multiply_u64(&total, desc->depth_or_array_size))
         return false;
@@ -4690,17 +7914,15 @@ static bool resource_xg_bc_small_tile_size(const struct d3d12_resource_desc *des
     return true;
 }
 
-static bool resource_estimated_size(const struct d3d12_resource_desc *desc,
-                                    uint64_t *size)
+static bool resource_estimated_size(const struct d3d12_resource_desc *desc, uint64_t *size)
 {
     if (desc->dimension == 1) {
         *size = desc->width;
         return desc->width != 0;
     }
 
-    if (desc->dimension < 2 || desc->dimension > 4 || desc->width == 0 ||
-        desc->height == 0 || desc->depth_or_array_size == 0 ||
-        desc->sample_count == 0)
+    if (desc->dimension < 2 || desc->dimension > 4 || desc->width == 0 || desc->height == 0 ||
+        desc->depth_or_array_size == 0 || desc->sample_count == 0)
         return false;
 
     if (resource_xbox_depth_format(desc->format))
@@ -4745,12 +7967,9 @@ static bool resource_estimated_size(const struct d3d12_resource_desc *desc,
         uint64_t blocks_y = 1 + (height - 1) / block.height;
         uint64_t level_size = blocks_x;
 
-        if (!multiply_u64(&level_size, blocks_y) ||
-            !multiply_u64(&level_size, depth) ||
-            !multiply_u64(&level_size, array_size) ||
-            !multiply_u64(&level_size, block.bytes) ||
-            !multiply_u64(&level_size, desc->sample_count) ||
-            !add_u64(&total, level_size))
+        if (!multiply_u64(&level_size, blocks_y) || !multiply_u64(&level_size, depth) ||
+            !multiply_u64(&level_size, array_size) || !multiply_u64(&level_size, block.bytes) ||
+            !multiply_u64(&level_size, desc->sample_count) || !add_u64(&total, level_size))
             return false;
 
         if (width > 1)
@@ -4765,9 +7984,8 @@ static bool resource_estimated_size(const struct d3d12_resource_desc *desc,
 
     /* Streaming descriptors must reserve the same whole-tile footprint
      * as XG, including the standalone mip immediately preceding the tail. */
-    if (desc->layout == 0x10a && desc->dimension == 3 &&
-        desc->sample_count == 1 && !(desc->flags & 2u) &&
-        block.width == 4 && block.height == 4 &&
+    if (desc->layout == 0x10a && desc->dimension == 3 && desc->sample_count == 1 &&
+        !(desc->flags & 2u) && block.width == 4 && block.height == 4 &&
         (block.bytes == 8 || block.bytes == 16)) {
         uint64_t footprint;
         if (!resource_xg_bc_streaming_size(desc, &block, mip_levels, &footprint))
@@ -4781,9 +7999,8 @@ static bool resource_estimated_size(const struct d3d12_resource_desc *desc,
      * tight BC bytes loses per-mip tile padding (observed 0x3000 vs
      * 0x4000). Do not change the explicit 0x10a streaming path. */
     if ((desc->layout == 0x105 || (desc->layout == 0 && desc->alignment == 0x1000)) &&
-        desc->dimension == 3 && desc->sample_count == 1 &&
-        desc->sample_quality == 0 && !(desc->flags & 3u) &&
-        mip_levels <= 15 && block.width == 4 && block.height == 4 &&
+        desc->dimension == 3 && desc->sample_count == 1 && desc->sample_quality == 0 &&
+        !(desc->flags & 3u) && mip_levels <= 15 && block.width == 4 && block.height == 4 &&
         (block.bytes == 8 || block.bytes == 16)) {
         uint64_t footprint;
         if (!resource_xg_bc_small_tile_size(desc, &block, mip_levels, &footprint))
@@ -4803,29 +8020,25 @@ static bool resource_estimated_size(const struct d3d12_resource_desc *desc,
      * Leave explicit layouts, MSAA, BC/packed formats and depth aliases
      * to their separate sizing paths. */
     struct d3d12_resource_desc implicit_desc;
-    if (desc->layout == 0 && desc->alignment == 0x1000 &&
-        desc->dimension == 3 && desc->mip_levels == 1 &&
-        desc->sample_count == 1 && !(desc->flags & 3u) &&
-        block.width == 1 && block.height == 1 &&
-        block.bytes <= 16 && !(block.bytes & (block.bytes - 1)) &&
-        !(desc->format >= 19 && desc->format <= 22) &&
+    if (desc->layout == 0 && desc->alignment == 0x1000 && desc->dimension == 3 &&
+        desc->mip_levels == 1 && desc->sample_count == 1 && !(desc->flags & 3u) &&
+        block.width == 1 && block.height == 1 && block.bytes <= 16 &&
+        !(block.bytes & (block.bytes - 1)) && !(desc->format >= 19 && desc->format <= 22) &&
         !(desc->format >= 39 && desc->format <= 40) &&
-        !(desc->format >= 44 && desc->format <= 47) &&
-        desc->format != 53 && desc->format != 55) {
+        !(desc->format >= 44 && desc->format <= 47) && desc->format != 53 && desc->format != 55) {
         implicit_desc = *desc;
         implicit_desc.layout = 0x105;
         desc = &implicit_desc;
     }
     bool linear = desc->layout == 0x100 || desc->layout == 1;
     bool small_tile = desc->layout == 0x109 || desc->layout == 0x105 || desc->layout == 0x102;
-    if (desc->sample_count == 1 && !(desc->flags & 3u) &&
-        desc->mip_levels && desc->mip_levels <= 15 &&
-        ((linear && (desc->dimension == 3 ||
-                     (desc->dimension == 2 && desc->height == 1) ||
+    if (desc->sample_count == 1 && !(desc->flags & 3u) && desc->mip_levels &&
+        desc->mip_levels <= 15 &&
+        ((linear && (desc->dimension == 3 || (desc->dimension == 2 && desc->height == 1) ||
                      (desc->dimension == 4 && desc->mip_levels == 1))) ||
          (small_tile && desc->dimension == 3 &&
-          (desc->mip_levels == 1 || (desc->layout == 0x102 &&
-           block.width == 1 && block.height == 1)) &&
+          (desc->mip_levels == 1 ||
+           (desc->layout == 0x102 && block.width == 1 && block.height == 1)) &&
           block.bytes <= 16 && !(block.bytes & (block.bytes - 1))))) {
         uint64_t footprint;
         if (!resource_xg_copy_size(desc, &block, &footprint))
@@ -4836,16 +8049,15 @@ static bool resource_estimated_size(const struct d3d12_resource_desc *desc,
     /* Thick 3D tiles must pad depth as well as width and height.
      * Keep the previous estimate for unsupported profiles. This is the
      * same footprint used by the explicit 3D image descriptor encoder. */
-    if (desc->dimension == 4 && desc->layout == 0x105 &&
-        desc->sample_count == 1 && desc->mip_levels == 1 &&
-        !(desc->flags & 2u) && block.width == 1 && block.height == 1 &&
+    if (desc->dimension == 4 && desc->layout == 0x105 && desc->sample_count == 1 &&
+        desc->mip_levels == 1 && !(desc->flags & 2u) && block.width == 1 && block.height == 1 &&
         block.bytes <= 16 && !(block.bytes & (block.bytes - 1))) {
         uint64_t footprint;
-        if (!gfx10_volume_4k_size(desc->width, desc->height,
-                                 desc->depth_or_array_size, block.bytes,
-                                 &footprint))
+        if (!gfx10_volume_4k_size(
+                desc->width, desc->height, desc->depth_or_array_size, block.bytes, &footprint))
             return false;
-        if (footprint > total) total = footprint;
+        if (footprint > total)
+            total = footprint;
     }
     *size = total;
     return total != 0;
@@ -4853,30 +8065,40 @@ static bool resource_estimated_size(const struct d3d12_resource_desc *desc,
 
 /* Keep UINT64_MAX for truly unsupported/invalid descriptors, but log
  * enough information to diagnose the reason without another debugger run. */
-static void allocation_log_failure(void *caller, uint32_t index,
+static void allocation_log_failure(void *caller,
+                                   uint32_t index,
                                    const struct d3d12_resource_desc *desc,
                                    const char *reason)
 {
-    PATCH_LOG(err, "GetResourceAllocationInfo: caller=%p index=%u reason=%s "
+    PATCH_LOG(err,
+              "GetResourceAllocationInfo: caller=%p index=%u reason=%s "
               "dimension=%u width=%llu height=%u array/depth=%u mips=%u "
               "format=%u samples=%u quality=%u alignment=%#llx "
               "layout=%#x flags=%#x reserved=%#x",
-              caller, index, reason, desc->dimension,
-              (unsigned long long)desc->width, desc->height,
-              (unsigned)desc->depth_or_array_size, (unsigned)desc->mip_levels,
-              desc->format, desc->sample_count, desc->sample_quality,
-              (unsigned long long)desc->alignment, desc->layout,
-              desc->flags, desc->reserved);
+              caller,
+              index,
+              reason,
+              desc->dimension,
+              (unsigned long long)desc->width,
+              desc->height,
+              (unsigned)desc->depth_or_array_size,
+              (unsigned)desc->mip_levels,
+              desc->format,
+              desc->sample_count,
+              desc->sample_quality,
+              (unsigned long long)desc->alignment,
+              desc->layout,
+              desc->flags,
+              desc->reserved);
 }
 
 /* Discovery-only estimates; this does not implement real GPU addressing. */
 static struct d3d12_resource_allocation_info *PE_MS_ABI
-device_get_resource_allocation_info(
-    struct d3d12_resource_allocation_info *out,
-    struct xbox_device *device,
-    uint32_t visible_mask,
-    uint32_t count,
-    const struct d3d12_resource_desc *descs)
+device_get_resource_allocation_info(struct d3d12_resource_allocation_info *out,
+                                    struct xbox_device *device,
+                                    uint32_t visible_mask,
+                                    uint32_t count,
+                                    const struct d3d12_resource_desc *descs)
 {
     (void)device;
     void *caller = __builtin_return_address(0);
@@ -4890,8 +8112,12 @@ device_get_resource_allocation_info(
     out->alignment = 0;
 
     if (count == 0 || descs == NULL) {
-        PATCH_LOG(err, "GetResourceAllocationInfo: caller=%p count=%u descs=%p mask=%#x",
-                  caller, count, (const void *)descs, visible_mask);
+        PATCH_LOG(err,
+                  "GetResourceAllocationInfo: caller=%p count=%u descs=%p mask=%#x",
+                  caller,
+                  count,
+                  (const void *)descs,
+                  visible_mask);
         return out;
     }
 
@@ -4917,23 +8143,38 @@ device_get_resource_allocation_info(
             return out;
         }
 
-        if (desc->dimension != 1 && (desc->layout == 0x100 || desc->layout == 0x105 ||
-                                     desc->layout == 0x102 || desc->layout == 0x109 || desc->layout == 1))
-            log_dbg("XG allocation: caller=%p dimension=%u format=%u layout=%#x "
-                    "width=%llu height=%u array/depth=%u mips=%u flags=%#x size=%#llx alignment=%#llx",
-                    caller, desc->dimension, desc->format, desc->layout,
-                    (unsigned long long)desc->width, desc->height,
-                    (unsigned)desc->depth_or_array_size, (unsigned)desc->mip_levels, desc->flags,
-                    (unsigned long long)allocation_size, (unsigned long long)alignment);
+        if (desc->dimension != 1 &&
+            (desc->layout == 0x100 || desc->layout == 0x105 || desc->layout == 0x102 ||
+             desc->layout == 0x109 || desc->layout == 1))
+            log_dbg(
+                "XG allocation: caller=%p dimension=%u format=%u layout=%#x "
+                "width=%llu height=%u array/depth=%u mips=%u flags=%#x size=%#llx alignment=%#llx",
+                caller,
+                desc->dimension,
+                desc->format,
+                desc->layout,
+                (unsigned long long)desc->width,
+                desc->height,
+                (unsigned)desc->depth_or_array_size,
+                (unsigned)desc->mip_levels,
+                desc->flags,
+                (unsigned long long)allocation_size,
+                (unsigned long long)alignment);
 
         if (desc->dimension != 1 && desc->format >= 116 && desc->format <= 120)
             log_dbg("GetResourceAllocationInfo: caller=%p Xbox format=%u "
                     "width=%llu height=%u array=%u mips=%u samples=%u "
                     "layout=%#x flags=%#x size=%#llx alignment=%#llx estimated",
-                    caller, desc->format, (unsigned long long)desc->width,
-                    desc->height, (unsigned)desc->depth_or_array_size,
-                    (unsigned)desc->mip_levels, desc->sample_count,
-                    desc->layout, desc->flags, (unsigned long long)allocation_size,
+                    caller,
+                    desc->format,
+                    (unsigned long long)desc->width,
+                    desc->height,
+                    (unsigned)desc->depth_or_array_size,
+                    (unsigned)desc->mip_levels,
+                    desc->sample_count,
+                    desc->layout,
+                    desc->flags,
+                    (unsigned long long)allocation_size,
                     (unsigned long long)alignment);
 
         total_size = aligned_total;
@@ -4943,7 +8184,10 @@ device_get_resource_allocation_info(
 
     uint64_t final_size;
     if (!align_up_u64(total_size, max_alignment, &final_size)) {
-        PATCH_LOG(err, "GetResourceAllocationInfo: caller=%p final size overflow count=%u", caller, count);
+        PATCH_LOG(err,
+                  "GetResourceAllocationInfo: caller=%p final size overflow count=%u",
+                  caller,
+                  count);
         return out;
     }
     out->size = final_size;
@@ -4951,7 +8195,9 @@ device_get_resource_allocation_info(
 
     log_dbg("D3D12Device::GetResourceAllocationInfo: caller=%p "
             "count=%u size=0x%llx alignment=0x%llx estimated",
-            caller, count, (unsigned long long)out->size,
+            caller,
+            count,
+            (unsigned long long)out->size,
             (unsigned long long)out->alignment);
 
     return out;
@@ -4963,19 +8209,16 @@ struct d3d12_resource_allocation_info1 {
     uint64_t size;
 };
 
-_Static_assert(
-    sizeof(struct d3d12_resource_allocation_info1) == 24,
-    "Invalid allocation details layout"
-);
+_Static_assert(sizeof(struct d3d12_resource_allocation_info1) == 24,
+               "Invalid allocation details layout");
 
 static struct d3d12_resource_allocation_info *PE_MS_ABI
-device_get_resource_allocation_info_2(
-    struct d3d12_resource_allocation_info *out,
-    struct xbox_device *device,
-    uint32_t visible_mask,
-    uint32_t count,
-    const struct d3d12_resource_desc *descs,
-    struct d3d12_resource_allocation_info1 *details)
+device_get_resource_allocation_info_2(struct d3d12_resource_allocation_info *out,
+                                      struct xbox_device *device,
+                                      uint32_t visible_mask,
+                                      uint32_t count,
+                                      const struct d3d12_resource_desc *descs,
+                                      struct d3d12_resource_allocation_info1 *details)
 {
     if (!out)
         return NULL;
@@ -4988,15 +8231,16 @@ device_get_resource_allocation_info_2(
         out->size = UINT64_MAX;
         out->alignment = 0;
 
-        PATCH_LOG(warn, "GetResourceAllocationInfo2: caller=%p unsupported count=%u descs=%p",
-                  __builtin_return_address(0), count, (const void *)descs);
+        PATCH_LOG(warn,
+                  "GetResourceAllocationInfo2: caller=%p unsupported count=%u descs=%p",
+                  __builtin_return_address(0),
+                  count,
+                  (const void *)descs);
 
         return out;
     }
 
-    device_get_resource_allocation_info(
-        out, device, visible_mask, count, descs
-    );
+    device_get_resource_allocation_info(out, device, visible_mask, count, descs);
 
     if (details && out->size != UINT64_MAX) {
         details[0].offset = 0;
@@ -5004,15 +8248,13 @@ device_get_resource_allocation_info_2(
         details[0].size = out->size;
     }
 
-    log_dbg(
-        "D3D12Device::GetResourceAllocationInfo2: "
-        "caller=%p count=%u size=0x%llx "
-        "alignment=0x%llx estimated",
-        __builtin_return_address(0),
-        count,
-        (unsigned long long)out->size,
-        (unsigned long long)out->alignment
-    );
+    log_dbg("D3D12Device::GetResourceAllocationInfo2: "
+            "caller=%p count=%u size=0x%llx "
+            "alignment=0x%llx estimated",
+            __builtin_return_address(0),
+            count,
+            (unsigned long long)out->size,
+            (unsigned long long)out->alignment);
 
     return out;
 }
@@ -5020,7 +8262,7 @@ device_get_resource_allocation_info_2(
 static void committed_resource_destroy(struct com_object *object)
 {
     struct xbox_resource *resource = (struct xbox_resource *)object;
-    native_resource_unregister(resource);
+    resource_unregister_vulkan_backing(resource);
 
     if (resource->release_display_memory != NULL)
         resource->release_display_memory(resource->owned_mapping, DISPLAY_XMEM_ATTRIBUTES);
@@ -5028,7 +8270,12 @@ static void committed_resource_destroy(struct com_object *object)
         munmap(resource->owned_mapping, resource->owned_length);
 }
 
-static int32_t create_committed_storage(struct xbox_device *device, const struct d3d12_resource_desc *desc, uint32_t state, const uint8_t *iid, void **out, bool display)
+static int32_t create_committed_storage(struct xbox_device *device,
+                                        const struct d3d12_resource_desc *desc,
+                                        uint32_t state,
+                                        const uint8_t *iid,
+                                        void **out,
+                                        bool display)
 {
     struct d3d12_resource_allocation_info info;
 
@@ -5036,7 +8283,8 @@ static int32_t create_committed_storage(struct xbox_device *device, const struct
     if (info.size == UINT64_MAX || info.size > SIZE_MAX - info.alignment)
         PATCH_RETURN_ERROR(E_INVALIDARG);
 
-    const struct xmem_allocation_hooks *hooks = display ? host_guest_export("__XMemAllocationHooks__", sizeof(*hooks)) : NULL;
+    const struct xmem_allocation_hooks *hooks =
+        display ? host_guest_export("__XMemAllocationHooks__", sizeof(*hooks)) : NULL;
     void *mapping;
     uintptr_t address;
     size_t length = 0;
@@ -5059,7 +8307,9 @@ static int32_t create_committed_storage(struct xbox_device *device, const struct
         address = ((uintptr_t)mapping + info.alignment - 1) & ~(info.alignment - 1);
     }
 
-    int32_t result = (address % info.alignment == 0) ? create_resource(device, address, desc, state, iid, out) : E_OUTOFMEMORY;
+    int32_t result = (address % info.alignment == 0)
+                         ? create_resource(device, address, desc, state, iid, out)
+                         : E_OUTOFMEMORY;
 
     if (result != S_OK) {
         if (hooks != NULL)
@@ -5067,8 +8317,10 @@ static int32_t create_committed_storage(struct xbox_device *device, const struct
         else
             munmap(mapping, length);
 
-        PATCH_LOG(err, "create_committed_resource: caller=%p HRESULT=%#x",
-                  __builtin_return_address(0), (unsigned)result);
+        PATCH_LOG(err,
+                  "create_committed_resource: caller=%p HRESULT=%#x",
+                  __builtin_return_address(0),
+                  (unsigned)result);
         return result;
     }
 
@@ -5079,12 +8331,24 @@ static int32_t create_committed_storage(struct xbox_device *device, const struct
     resource->owned_size = info.size;
     resource->release_display_memory = hooks != NULL ? hooks->release : NULL;
     resource->base.destroy = committed_resource_destroy;
-    log_info("D3D12 committed resource %p, format %u, %llu estimated bytes, backing %p (%s)", *out, desc->format, (unsigned long long)info.size, (void *)address, hooks != NULL ? "title hook" : "host mapping");
+    log_info("D3D12 committed resource %p, format %u, %llu estimated bytes, backing %p (%s)",
+             *out,
+             desc->format,
+             (unsigned long long)info.size,
+             (void *)address,
+             hooks != NULL ? "title hook" : "host mapping");
     return S_OK;
 }
 
 /* Standard device slot 27 is used for the CPU-readable query result buffer. */
-static int32_t PE_MS_ABI device_create_committed_resource(struct xbox_device *device, const struct d3d12_heap_properties *heap, uint32_t flags, const struct d3d12_resource_desc *desc, uint32_t state, const void *clear_value, const uint8_t *iid, void **out)
+static int32_t PE_MS_ABI device_create_committed_resource(struct xbox_device *device,
+                                                          const struct d3d12_heap_properties *heap,
+                                                          uint32_t flags,
+                                                          const struct d3d12_resource_desc *desc,
+                                                          uint32_t state,
+                                                          const void *clear_value,
+                                                          const uint8_t *iid,
+                                                          void **out)
 {
     if (out == NULL)
         PATCH_RETURN_ERROR(E_POINTER);
@@ -5096,9 +8360,15 @@ static int32_t PE_MS_ABI device_create_committed_resource(struct xbox_device *de
     if (!iid_equal(iid, resource_iid))
         PATCH_RETURN_WARN(E_NOINTERFACE);
 
-    if (heap->type != 3 || flags != 0 || desc->dimension != 1 || desc->height != 1 || desc->depth_or_array_size != 1 || desc->mip_levels != 1 ||
-        desc->layout != 1 || desc->format != 0 || desc->sample_count != 1 || desc->sample_quality != 0 || desc->flags != 0 || state != 0x400 || clear_value != NULL) {
-        log_err("Unsupported committed resource: heap %u flags %#x dimension %u state %#x", heap->type, flags, desc->dimension, state);
+    if (heap->type != 3 || flags != 0 || desc->dimension != 1 || desc->height != 1 ||
+        desc->depth_or_array_size != 1 || desc->mip_levels != 1 || desc->layout != 1 ||
+        desc->format != 0 || desc->sample_count != 1 || desc->sample_quality != 0 ||
+        desc->flags != 0 || state != 0x400 || clear_value != NULL) {
+        log_err("Unsupported committed resource: heap %u flags %#x dimension %u state %#x",
+                heap->type,
+                flags,
+                desc->dimension,
+                state);
         return E_NOTIMPL;
     }
 
@@ -5110,7 +8380,18 @@ static int32_t PE_MS_ABI device_create_committed_resource(struct xbox_device *de
  * value and the IID. Only their zero forms have been observed. The clear
  * value is an optimization hint. Creating a resource does not clear it.
  */
-static int32_t PE_MS_ABI device_create_committed_resource_x(struct xbox_device *device, const struct d3d12_heap_properties *heap, uint32_t heap_flags, const struct d3d12_resource_desc *desc, uint32_t state, const void *clear_value, uintptr_t ext1, uint32_t ext2, uintptr_t ext3, const uint8_t *iid, void **out)
+static int32_t PE_MS_ABI
+device_create_committed_resource_x(struct xbox_device *device,
+                                   const struct d3d12_heap_properties *heap,
+                                   uint32_t heap_flags,
+                                   const struct d3d12_resource_desc *desc,
+                                   uint32_t state,
+                                   const void *clear_value,
+                                   uintptr_t ext1,
+                                   uint32_t ext2,
+                                   uintptr_t ext3,
+                                   const uint8_t *iid,
+                                   void **out)
 {
     (void)clear_value;
     if (out == NULL)
@@ -5127,26 +8408,35 @@ static int32_t PE_MS_ABI device_create_committed_resource_x(struct xbox_device *
     bool display = heap->type == 1 && heap_flags == 8;
     /* CPU-visible host storage for observed staging buffers and textures.
      * The Xbox state 0xffffffff is preserved, not interpreted as a PC state. */
-    bool staging_buffer = desc->dimension == 1 && desc->layout == 1 &&
-        desc->format == 0 && desc->height == 1 && desc->flags == 0;
-    bool staging_texture = desc->dimension == 3 && desc->layout == 0x100 &&
-        !(desc->flags & 7u);
+    bool staging_buffer = desc->dimension == 1 && desc->layout == 1 && desc->format == 0 &&
+                          desc->height == 1 && desc->flags == 0;
+    bool staging_texture = desc->dimension == 3 && desc->layout == 0x100 && !(desc->flags & 7u);
     bool staging = (heap->type == 2 || heap->type == 3) && heap_flags == 0 &&
-        (staging_buffer || staging_texture) &&
-        desc->width != 0 && desc->height != 0 &&
-        desc->depth_or_array_size == 1 && desc->mip_levels == 1 &&
-        desc->sample_count == 1 && desc->sample_quality == 0 &&
-        !(desc->flags & 7u) && clear_value == NULL;
+                   (staging_buffer || staging_texture) && desc->width != 0 && desc->height != 0 &&
+                   desc->depth_or_array_size == 1 && desc->mip_levels == 1 &&
+                   desc->sample_count == 1 && desc->sample_quality == 0 && !(desc->flags & 7u) &&
+                   clear_value == NULL;
 
     if ((!display && !staging) || ext1 != 0 || ext2 != 0 || ext3 != 0) {
-        PATCH_LOG(err, "Device slot 127: caller=%p heap=%u heap_flags=%#x "
+        PATCH_LOG(err,
+                  "Device slot 127: caller=%p heap=%u heap_flags=%#x "
                   "dimension=%u width=%llu height=%u format=%u layout=%#x "
                   "resource_flags=%#x state=%#x clear=%p ext=[%#llx,%#x,%#llx] "
                   "unsupported profile",
-                  __builtin_return_address(0), heap->type, heap_flags,
-                  desc->dimension, (unsigned long long)desc->width, desc->height,
-                  desc->format, desc->layout, desc->flags, state, clear_value,
-                  (unsigned long long)ext1, ext2, (unsigned long long)ext3);
+                  __builtin_return_address(0),
+                  heap->type,
+                  heap_flags,
+                  desc->dimension,
+                  (unsigned long long)desc->width,
+                  desc->height,
+                  desc->format,
+                  desc->layout,
+                  desc->flags,
+                  state,
+                  clear_value,
+                  (unsigned long long)ext1,
+                  ext2,
+                  (unsigned long long)ext3);
         return E_NOTIMPL;
     }
 
@@ -5154,25 +8444,25 @@ static int32_t PE_MS_ABI device_create_committed_resource_x(struct xbox_device *
         log_info("D3D12 slot 127: CPU-visible %s %s format=%u width=%llu "
                  "height=%u state=%#x (software backing only)",
                  heap->type == 2 ? "UPLOAD" : "READBACK",
-                 staging_buffer ? "buffer" : "texture", desc->format,
-                 (unsigned long long)desc->width, desc->height, state);
+                 staging_buffer ? "buffer" : "texture",
+                 desc->format,
+                 (unsigned long long)desc->width,
+                 desc->height,
+                 state);
 
     return create_committed_storage(device, desc, state, iid, out, display);
 }
 
-static void PE_MS_ABI device_create_sampler_x(
-    struct xbox_device *device,
-    const void *desc,
-    uintptr_t destination)
+static void PE_MS_ABI device_create_sampler_x(struct xbox_device *device,
+                                              const void *desc,
+                                              uintptr_t destination)
 {
-    log_info(
-        "D3D12Device::CreateSamplerX: "
-        "caller=%p device=%p desc=%p destination=%p",
-        __builtin_return_address(0),
-        (void *)device,
-        desc,
-        (void *)destination
-    );
+    log_info("D3D12Device::CreateSamplerX: "
+             "caller=%p device=%p desc=%p destination=%p",
+             __builtin_return_address(0),
+             (void *)device,
+             desc,
+             (void *)destination);
 
     if (desc == NULL || destination == 0)
         return;
@@ -5180,20 +8470,12 @@ static void PE_MS_ABI device_create_sampler_x(
     uint32_t words[21];
     memcpy(words, desc, sizeof(words));
 
-    log_dbg(
-        "SamplerX filters: mag=%u min=%u z=%u mip=%u",
-        words[1], words[2], words[3], words[4]
-    );
+    log_dbg("SamplerX filters: mag=%u min=%u z=%u mip=%u", words[1], words[2], words[3], words[4]);
+
+    log_dbg("SamplerX fields: [%u, %u, %u]", words[6], words[7], words[8]);
 
     log_dbg(
-        "SamplerX fields: [%u, %u, %u]",
-        words[6], words[7], words[8]
-    );
-
-    log_dbg(
-        "SamplerX border: [%08x, %08x, %08x, %08x]",
-        words[17], words[18], words[19], words[20]
-    );
+        "SamplerX border: [%08x, %08x, %08x, %08x]", words[17], words[18], words[19], words[20]);
 
     /*
      * Discovery-only placeholder.
@@ -5202,27 +8484,24 @@ static void PE_MS_ABI device_create_sampler_x(
     memset((void *)destination, 0, 16);
 }
 
-static void PE_MS_ABI device_copy_descriptors_simple(
-    struct xbox_device *device,
-    uint32_t count,
-    uintptr_t destination,
-    uintptr_t source,
-    uint32_t type)
+static void PE_MS_ABI device_copy_descriptors_simple(struct xbox_device *device,
+                                                     uint32_t count,
+                                                     uintptr_t destination,
+                                                     uintptr_t source,
+                                                     uint32_t type)
 {
     uint32_t increment = descriptor_increment_size(type);
 
-    log_dbg(
-        "D3D12Device::CopyDescriptorsSimple: "
-        "caller=%p device=%p count=%u "
-        "destination=%p source=%p type=%u stride=%u",
-        __builtin_return_address(0),
-        (void *)device,
-        count,
-        (void *)destination,
-        (void *)source,
-        type,
-        increment
-    );
+    log_dbg("D3D12Device::CopyDescriptorsSimple: "
+            "caller=%p device=%p count=%u "
+            "destination=%p source=%p type=%u stride=%u",
+            __builtin_return_address(0),
+            (void *)device,
+            count,
+            (void *)destination,
+            (void *)source,
+            type,
+            increment);
 
     if (!count || !increment || !destination || !source)
         return;
@@ -5230,18 +8509,13 @@ static void PE_MS_ABI device_copy_descriptors_simple(
     if (count > SIZE_MAX / increment)
         return;
 
-    memmove(
-        (void *)destination,
-        (const void *)source,
-        (size_t)count * increment
-    );
+    memmove((void *)destination, (const void *)source, (size_t)count * increment);
 }
 
-static int32_t PE_MS_ABI device_register_page_pool_x(
-    struct xbox_device *device,
-    uint64_t address,
-    uint32_t page_count,
-    void **out)
+static int32_t PE_MS_ABI device_register_page_pool_x(struct xbox_device *device,
+                                                     uint64_t address,
+                                                     uint32_t page_count,
+                                                     void **out)
 {
     if (out == NULL)
         PATCH_RETURN_ERROR(E_POINTER);
@@ -5253,9 +8527,7 @@ static int32_t PE_MS_ABI device_register_page_pool_x(
 
     struct xbox_page_pool *pool = &device->page_pool;
 
-    if (pool->page_count != 0 &&
-        (pool->address != address ||
-         pool->page_count != page_count)) {
+    if (pool->page_count != 0 && (pool->address != address || pool->page_count != page_count)) {
         log_err("RegisterPagePoolX: multiple pools not supported");
         return E_NOTIMPL;
     }
@@ -5265,17 +8537,15 @@ static int32_t PE_MS_ABI device_register_page_pool_x(
 
     *out = pool;
 
-    log_info(
-        "D3D12Device::RegisterPagePoolX: "
-        "caller=%p device=%p address=0x%llx "
-        "pages=%u size=0x%llx handle=%p",
-        __builtin_return_address(0),
-        (void *)device,
-        (unsigned long long)address,
-        page_count,
-        (unsigned long long)page_count * 0x10000ull,
-        *out
-    );
+    log_info("D3D12Device::RegisterPagePoolX: "
+             "caller=%p device=%p address=0x%llx "
+             "pages=%u size=0x%llx handle=%p",
+             __builtin_return_address(0),
+             (void *)device,
+             (unsigned long long)address,
+             page_count,
+             (unsigned long long)page_count * 0x10000ull,
+             *out);
 
     return S_OK;
 }
@@ -5289,7 +8559,10 @@ struct xbox_pipeline_state {
     struct com_object base;
     size_t stream_size;
 };
-struct ui_stream_pipeline { struct xbox_pipeline_state pipeline; enum ui_cpu_shader_id shader_id; };
+struct ui_stream_pipeline {
+    struct xbox_pipeline_state pipeline;
+    enum ui_cpu_shader_id shader_id;
+};
 
 struct derived_pipeline_record {
     uint32_t type;
@@ -5331,12 +8604,14 @@ static uint64_t shader_blob_hash(const void *data, size_t size)
 static void shader_dump_init(void)
 {
     const char *value = getenv("LOADER_DUMP_SHADERS");
-    if (!value || strcmp(value, "1")) return;
+    if (!value || strcmp(value, "1"))
+        return;
     if (mkdir("shader_dump", 0700) && errno != EEXIST) {
         log_err("shader dump: cannot create shader_dump: %s", strerror(errno));
         return;
     }
-    snprintf(shader_dump_dir, sizeof(shader_dump_dir), "shader_dump/run-%ld-XXXXXX", (long)getpid());
+    snprintf(
+        shader_dump_dir, sizeof(shader_dump_dir), "shader_dump/run-%ld-XXXXXX", (long)getpid());
     if (!mkdtemp(shader_dump_dir)) {
         log_err("shader dump: cannot create run directory: %s", strerror(errno));
         return;
@@ -5350,9 +8625,13 @@ static void shader_dump_init(void)
         shader_dump_trace = fopen(path, "w");
         if (shader_dump_trace) {
             setvbuf(shader_dump_trace, NULL, _IOLBF, 0);
-            fputs("kind\tlist\tpso\tcaller\tcount\tinstances\tfirst\tbase\tfirst_instance\ttopology\tvb0\tvb_size\tstride\tib\tib_size\tib_format\troot0_kind\troot0_address\trtv0\tdepth\n", shader_dump_trace);
+            fputs("kind\tlist\tpso\tcaller\tcount\tinstances\tfirst\tbase\tfirst_"
+                  "instance\ttopology\tvb0\tvb_size\tstride\tib\tib_size\tib_format\troot0_"
+                  "kind\troot0_address\trtv0\tdepth\n",
+                  shader_dump_trace);
             fflush(shader_dump_trace);
-        } else log_err("shader dump: cannot create draw trace: %s", strerror(errno));
+        } else
+            log_err("shader dump: cannot create draw trace: %s", strerror(errno));
     }
     log_info("shader dump: %s", shader_dump_dir);
 }
@@ -5364,10 +8643,13 @@ static bool shader_dump_active(void)
 }
 
 /* All callers pass an immutable, host-owned copy except the raw stream path. */
-static void shader_dump_blob(FILE *meta, const char *dir, const char *name,
-                             const void *data, size_t size)
+static void
+shader_dump_blob(FILE *meta, const char *dir, const char *name, const void *data, size_t size)
 {
-    if (!size) { fprintf(meta, "%s size=0\n", name); return; }
+    if (!size) {
+        fprintf(meta, "%s size=0\n", name);
+        return;
+    }
     if (!data || size > SHADER_DUMP_MAX_BLOB) {
         fprintf(meta, "%s size=%zu skipped=null-or-size-limit\n", name, size);
         return;
@@ -5378,23 +8660,31 @@ static void shader_dump_blob(FILE *meta, const char *dir, const char *name,
     bool ok = false;
     if (f) {
         ok = fwrite(data, 1, size, f) == size;
-        if (fclose(f)) ok = false;
-        if (!ok) unlink(path);
+        if (fclose(f))
+            ok = false;
+        if (!ok)
+            unlink(path);
     }
-    fprintf(meta, "%s size=%zu fnv1a64=%016llx %s\n", name, size,
-            (unsigned long long)shader_blob_hash(data, size), ok ? "saved" : "write-failed");
-    if (!ok) log_err("shader dump: failed writing %s", path);
+    fprintf(meta,
+            "%s size=%zu fnv1a64=%016llx %s\n",
+            name,
+            size,
+            (unsigned long long)shader_blob_hash(data, size),
+            ok ? "saved" : "write-failed");
+    if (!ok)
+        log_err("shader dump: failed writing %s", path);
 }
 
-static FILE *shader_dump_begin(char dir[256], const char *kind, const void *object,
-                               const void *caller)
+static FILE *
+shader_dump_begin(char dir[256], const char *kind, const void *object, const void *caller)
 {
-    if (!shader_dump_active()) return NULL;
+    if (!shader_dump_active())
+        return NULL;
     pthread_mutex_lock(&shader_dump_lock);
     uint64_t serial = ++shader_dump_serial;
     pthread_mutex_unlock(&shader_dump_lock);
-    snprintf(dir, 256, "%s/%08llu-%s-%p", shader_dump_dir,
-             (unsigned long long)serial, kind, object);
+    snprintf(
+        dir, 256, "%s/%08llu-%s-%p", shader_dump_dir, (unsigned long long)serial, kind, object);
     if (mkdir(dir, 0700)) {
         log_err("shader dump: mkdir failed: %s", strerror(errno));
         return NULL;
@@ -5402,7 +8692,10 @@ static FILE *shader_dump_begin(char dir[256], const char *kind, const void *obje
     char path[320];
     snprintf(path, sizeof(path), "%s/meta.txt", dir);
     FILE *meta = fopen(path, "w");
-    if (!meta) { log_err("shader dump: metadata open failed: %s", strerror(errno)); return NULL; }
+    if (!meta) {
+        log_err("shader dump: metadata open failed: %s", strerror(errno));
+        return NULL;
+    }
     fprintf(meta, "kind=%s\nobject=%p\ncaller=%p\n", kind, object, caller);
     return meta;
 }
@@ -5410,24 +8703,28 @@ static FILE *shader_dump_begin(char dir[256], const char *kind, const void *obje
 static void shader_dump_root(FILE *meta, const char *dir, const struct xbox_root_signature *root)
 {
     fprintf(meta, "root=%p\n", (const void *)root);
-    if (root) shader_dump_blob(meta, dir, "root_signature", root->bytes, root->size);
+    if (root)
+        shader_dump_blob(meta, dir, "root_signature", root->bytes, root->size);
 }
 
 /* CreatePipelineStateX has an unknown Xbox-specific stream layout. Save the
  * exact stream and conservatively probe aligned {type,padding,pointer,size}
  * candidates for PC-compatible shader subobjects. These are NOT verified
  * subobject boundaries; the metadata explicitly labels them candidates. */
-static void shader_dump_stream(const void *object, const void *caller,
-                               const void *stream, size_t size)
+static void
+shader_dump_stream(const void *object, const void *caller, const void *stream, size_t size)
 {
     char dir[256];
     FILE *meta = shader_dump_begin(dir, "stream", object, caller);
-    if (!meta) return;
+    if (!meta)
+        return;
     fprintf(meta, "stream_address=%p\nstream_size=%zu\n", stream, size);
     uint8_t *copy = size && size <= SHADER_DUMP_MAX_BLOB ? malloc(size) : NULL;
     if (!copy || !page_mapping_read(copy, (uintptr_t)stream, size)) {
         fputs("stream unavailable or over size limit\n", meta);
-        free(copy); fclose(meta); return;
+        free(copy);
+        fclose(meta);
+        return;
     }
     shader_dump_blob(meta, dir, "stream", copy, size);
     size_t budget = SHADER_DUMP_MAX_BLOB;
@@ -5435,18 +8732,23 @@ static void shader_dump_stream(const void *object, const void *caller,
     for (size_t i = 0; i + 24 <= size && found < 32; i += 8) {
         uint32_t tag;
         uint64_t address, length;
-        memcpy(&tag, copy+i, 4);
-        memcpy(&address, copy+i+8, 8);
-        memcpy(&length, copy+i+16, 8);
-        if (!((tag >= 1 && tag <= 6) || tag == 24 || tag == 25) ||
-            address < 4096 || length < 4 || length > budget ||
-            length > SHADER_DUMP_MAX_BLOB || address > UINT64_MAX-length) continue;
+        memcpy(&tag, copy + i, 4);
+        memcpy(&address, copy + i + 8, 8);
+        memcpy(&length, copy + i + 16, 8);
+        if (!((tag >= 1 && tag <= 6) || tag == 24 || tag == 25) || address < 4096 || length < 4 ||
+            length > budget || length > SHADER_DUMP_MAX_BLOB || address > UINT64_MAX - length)
+            continue;
         uint8_t *payload = malloc((size_t)length);
-        if (!payload) break;
+        if (!payload)
+            break;
         if (page_mapping_read(payload, address, (size_t)length)) {
             char label[64];
             snprintf(label, sizeof(label), "candidate_tag%u_off%zx", tag, i);
-            fprintf(meta, "candidate offset=%#zx tag=%u address=%#llx (unverified)\n", i, tag, (unsigned long long)address);
+            fprintf(meta,
+                    "candidate offset=%#zx tag=%u address=%#llx (unverified)\n",
+                    i,
+                    tag,
+                    (unsigned long long)address);
             shader_dump_blob(meta, dir, label, payload, (size_t)length);
             budget -= (size_t)length;
             ++found;
@@ -5458,22 +8760,46 @@ static void shader_dump_stream(const void *object, const void *caller,
 }
 
 /* Optional bounded draw trace, independent of log_info being compiled out. */
-static void shader_dump_draw(const struct xbox_command_list *list, const void *caller,
-                             const char *kind, uint32_t count, uint32_t instances,
-                             uint32_t first, int32_t base, uint32_t first_instance)
+static void shader_dump_draw(const struct xbox_command_list *list,
+                             const void *caller,
+                             const char *kind,
+                             uint32_t count,
+                             uint32_t instances,
+                             uint32_t first,
+                             int32_t base,
+                             uint32_t first_instance)
 {
-    if (!shader_dump_active() || !shader_dump_draws || !shader_dump_trace) return;
+    if (!shader_dump_active() || !shader_dump_draws || !shader_dump_trace)
+        return;
     pthread_mutex_lock(&shader_dump_lock);
     if (shader_dump_trace_count < SHADER_DUMP_MAX_TRACE) {
         const struct discovery_graphics_state *g = &list->graphics;
         const struct discovery_buffer_view *vb = &g->vertex_buffers[0], *ib = &g->index_buffer;
-        const struct discovery_root_binding *root = !strcmp(kind, "dispatch_xyz") ? &g->compute[0] : &g->graphics[0];
-        fprintf(shader_dump_trace, "%s\t%p\t%p\t%p\t%u\t%u\t%u\t%d\t%u\t%u\t%#llx\t%u\t%u\t%#llx\t%u\t%u\t%u\t%#llx\t%#llx\t%#llx\n",
-                kind, (const void *)list, list->pipeline_state, caller, count, instances, first, base, first_instance, list->primitive_topology,
-                (unsigned long long)vb->address, vb->size, vb->stride_or_format,
-                (unsigned long long)ib->address, ib->size, ib->stride_or_format,
-                (unsigned)root->kind, (unsigned long long)root->address,
-                (unsigned long long)g->render_targets[0], (unsigned long long)g->depth_target);
+        const struct discovery_root_binding *root =
+            !strcmp(kind, "dispatch_xyz") ? &g->compute[0] : &g->graphics[0];
+        fprintf(shader_dump_trace,
+                "%s\t%p\t%p\t%p\t%u\t%u\t%u\t%d\t%u\t%u\t%#llx\t%u\t%u\t%#llx\t%u\t%u\t%u\t%#llx\t%"
+                "#llx\t%#llx\n",
+                kind,
+                (const void *)list,
+                list->pipeline_state,
+                caller,
+                count,
+                instances,
+                first,
+                base,
+                first_instance,
+                list->primitive_topology,
+                (unsigned long long)vb->address,
+                vb->size,
+                vb->stride_or_format,
+                (unsigned long long)ib->address,
+                ib->size,
+                ib->stride_or_format,
+                (unsigned)root->kind,
+                (unsigned long long)root->address,
+                (unsigned long long)g->render_targets[0],
+                (unsigned long long)g->depth_target);
         ++shader_dump_trace_count;
         if (!(shader_dump_trace_count & 63u) || shader_dump_trace_count == SHADER_DUMP_MAX_TRACE)
             fflush(shader_dump_trace);
@@ -5485,31 +8811,58 @@ static void shader_dump_draw(const struct xbox_command_list *list, const void *c
 
 /* The captured DXBC/XDAT payloads decompress to native PS_Clear and
  * PS_BlitCalibration. Identify the exact compressed shader pair, not size. */
-static enum ui_cpu_shader_id ui_identify_stream(const void *stream,size_t size)
+static enum ui_cpu_shader_id ui_identify_stream(const void *stream, size_t size)
 {
     uint8_t sub[48];
-    if(size<64||!page_mapping_read(sub,(uintptr_t)stream+16,sizeof(sub)))return UI_CPU_UNKNOWN;
-    uint32_t tag1,tag2;uint64_t a,b,na,nb;
-    memcpy(&tag1,sub,4);memcpy(&a,sub+8,8);memcpy(&na,sub+16,8);
-    memcpy(&tag2,sub+24,4);memcpy(&b,sub+32,8);memcpy(&nb,sub+40,8);
-    if(tag1!=1||tag2!=2||na>2048||nb>2048||!na||!nb)return UI_CPU_UNKNOWN;
-    uint8_t raw[2048];if(!page_mapping_read(raw,a,na))return UI_CPU_UNKNOWN;
-    uint64_t va=shader_blob_hash(raw,na);if(!page_mapping_read(raw,b,nb))return UI_CPU_UNKNOWN;
-    uint64_t pa=shader_blob_hash(raw,nb);
-    if(va==UINT64_C(0xe5fcb71cbca948c4)&&pa==UINT64_C(0x7ba0e3e2345b876d))return UI_CPU_STREAM_CLEAR;
-    if(va==UINT64_C(0xac2db5ab29dcc4e1)&&pa==UINT64_C(0x47ee3e08b61101df))return UI_CPU_STREAM_CALIBRATION;
+    if (size < 64 || !page_mapping_read(sub, (uintptr_t)stream + 16, sizeof(sub)))
+        return UI_CPU_UNKNOWN;
+    uint32_t tag1, tag2;
+    uint64_t a, b, na, nb;
+    memcpy(&tag1, sub, 4);
+    memcpy(&a, sub + 8, 8);
+    memcpy(&na, sub + 16, 8);
+    memcpy(&tag2, sub + 24, 4);
+    memcpy(&b, sub + 32, 8);
+    memcpy(&nb, sub + 40, 8);
+    if (tag1 != 1 || tag2 != 2 || na > 2048 || nb > 2048 || !na || !nb)
+        return UI_CPU_UNKNOWN;
+    uint8_t raw[2048];
+    if (!page_mapping_read(raw, a, na))
+        return UI_CPU_UNKNOWN;
+    uint64_t va = shader_blob_hash(raw, na);
+    if (!page_mapping_read(raw, b, nb))
+        return UI_CPU_UNKNOWN;
+    uint64_t pa = shader_blob_hash(raw, nb);
+    if (va == UINT64_C(0xe5fcb71cbca948c4) && pa == UINT64_C(0x7ba0e3e2345b876d))
+        return UI_CPU_STREAM_CLEAR;
+    if (va == UINT64_C(0xac2db5ab29dcc4e1) && pa == UINT64_C(0x47ee3e08b61101df))
+        return UI_CPU_STREAM_CALIBRATION;
     return UI_CPU_UNKNOWN;
 }
 
-static int32_t PE_MS_ABI device_create_pipeline_state_x(
-    struct xbox_device *device,
-    const struct pipeline_state_stream_desc *desc,
-    const uint8_t *iid,
-    void **out)
+static int32_t PE_MS_ABI
+device_create_pipeline_state_x(struct xbox_device *device,
+                               const struct pipeline_state_stream_desc *desc,
+                               const uint8_t *iid,
+                               void **out)
 {
     static const uint8_t pipeline_iid[16] = {
-        0xf3, 0x30, 0x5a, 0x76, 0x24, 0xf6, 0x6f, 0x4c,
-        0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45,
+        0xf3,
+        0x30,
+        0x5a,
+        0x76,
+        0x24,
+        0xf6,
+        0x6f,
+        0x4c,
+        0xa8,
+        0x28,
+        0xac,
+        0xe9,
+        0x48,
+        0x62,
+        0x24,
+        0x45,
     };
 
     if (out == NULL)
@@ -5526,32 +8879,24 @@ static int32_t PE_MS_ABI device_create_pipeline_state_x(
     if (desc->size == 0 || desc->stream == NULL)
         PATCH_RETURN_ERROR(E_INVALIDARG);
 
-    struct xbox_pipeline_state *pipeline =
-        (struct xbox_pipeline_state *)
-        com_create(
-            sizeof(struct ui_stream_pipeline),
-            "PipelineState",
-            pipeline_iid,
-            &device->base,
-            true
-        );
+    struct xbox_pipeline_state *pipeline = (struct xbox_pipeline_state *)com_create(
+        sizeof(struct ui_stream_pipeline), "PipelineState", pipeline_iid, &device->base, true);
 
     if (pipeline == NULL)
         PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     pipeline->stream_size = desc->size;
-    ((struct ui_stream_pipeline *)pipeline)->shader_id=ui_identify_stream(desc->stream,desc->size);
+    ((struct ui_stream_pipeline *)pipeline)->shader_id =
+        ui_identify_stream(desc->stream, desc->size);
     shader_dump_stream(pipeline, __builtin_return_address(0), desc->stream, desc->size);
 
     *out = pipeline;
 
-    log_info(
-        "CreatePipelineStateX: caller=%p "
-        "stream=%p size=0x%zx (discovery only)",
-        __builtin_return_address(0),
-        desc->stream,
-        desc->size
-    );
+    log_info("CreatePipelineStateX: caller=%p "
+             "stream=%p size=0x%zx (discovery only)",
+             __builtin_return_address(0),
+             desc->stream,
+             desc->size);
 
     com_log_created(&pipeline->base);
 
@@ -5583,24 +8928,35 @@ struct xbox_compute_pipeline_state {
 
 static void compute_pipeline_destroy(struct com_object *object)
 {
-    struct xbox_compute_pipeline_state *pipeline =
-        (struct xbox_compute_pipeline_state *)object;
+    struct xbox_compute_pipeline_state *pipeline = (struct xbox_compute_pipeline_state *)object;
 
     if (pipeline->root_signature)
         com_release(&pipeline->root_signature->base);
 }
 
-static int32_t PE_MS_ABI device_deserialize_compute_pipeline_state_x(
-    struct xbox_device *device,
-    const struct compute_pipeline_desc_x *desc,
-    const uint8_t *iid,
-    void **out)
+static int32_t PE_MS_ABI
+device_deserialize_compute_pipeline_state_x(struct xbox_device *device,
+                                            const struct compute_pipeline_desc_x *desc,
+                                            const uint8_t *iid,
+                                            void **out)
 {
     static const uint8_t expected_iid[16] = {
-        0xf3, 0x30, 0x5a, 0x76,
-        0x24, 0xf6, 0x6f, 0x4c,
-        0xa8, 0x28, 0xac, 0xe9,
-        0x48, 0x62, 0x24, 0x45,
+        0xf3,
+        0x30,
+        0x5a,
+        0x76,
+        0x24,
+        0xf6,
+        0x6f,
+        0x4c,
+        0xa8,
+        0x28,
+        0xac,
+        0xe9,
+        0x48,
+        0x62,
+        0x24,
+        0x45,
     };
 
     if (!out)
@@ -5629,15 +8985,8 @@ static int32_t PE_MS_ABI device_deserialize_compute_pipeline_state_x(
         size += desc->parts[i].size;
     }
 
-    struct xbox_compute_pipeline_state *pipeline =
-        (struct xbox_compute_pipeline_state *)
-        com_create(
-            size,
-            "ComputePipelineStateX",
-            expected_iid,
-            &device->base,
-            true
-        );
+    struct xbox_compute_pipeline_state *pipeline = (struct xbox_compute_pipeline_state *)com_create(
+        size, "ComputePipelineStateX", expected_iid, &device->base, true);
 
     if (!pipeline)
         PATCH_RETURN_ERROR(E_OUTOFMEMORY);
@@ -5670,25 +9019,24 @@ static int32_t PE_MS_ABI device_deserialize_compute_pipeline_state_x(
             for (unsigned i = 0; i < 4; ++i) {
                 char label[32];
                 snprintf(label, sizeof(label), "part%u", i);
-                shader_dump_blob(meta, dir, label, pipeline->parts[i].data, pipeline->parts[i].size);
+                shader_dump_blob(
+                    meta, dir, label, pipeline->parts[i].data, pipeline->parts[i].size);
             }
             fclose(meta);
         }
     }
 
-    log_info(
-        "D3D12Device::DeserializeComputePipelineStateX: "
-        "caller=%p object=%p root=%p "
-        "kind0=%zu kind1=%zu kind6=%zu kind7=%zu "
-        "(discovery only)",
-        __builtin_return_address(0),
-        (void *)pipeline,
-        (void *)pipeline->root_signature,
-        pipeline->parts[0].size,
-        pipeline->parts[1].size,
-        pipeline->parts[2].size,
-        pipeline->parts[3].size
-    );
+    log_info("D3D12Device::DeserializeComputePipelineStateX: "
+             "caller=%p object=%p root=%p "
+             "kind0=%zu kind1=%zu kind6=%zu kind7=%zu "
+             "(discovery only)",
+             __builtin_return_address(0),
+             (void *)pipeline,
+             (void *)pipeline->root_signature,
+             pipeline->parts[0].size,
+             pipeline->parts[1].size,
+             pipeline->parts[2].size,
+             pipeline->parts[3].size);
 
     com_log_created(&pipeline->pipeline.base);
 
@@ -5699,26 +9047,37 @@ static int32_t PE_MS_ABI device_deserialize_compute_pipeline_state_x(
 
 static void derived_pipeline_destroy(struct com_object *object)
 {
-    struct xbox_derived_pipeline_state *pipeline =
-        (struct xbox_derived_pipeline_state *)object;
+    struct xbox_derived_pipeline_state *pipeline = (struct xbox_derived_pipeline_state *)object;
 
     if (pipeline->original)
         com_release(&pipeline->original->base);
 }
 
-static int32_t PE_MS_ABI device_create_derived_pipeline_state_x(
-    struct xbox_device *device,
-    struct xbox_pipeline_state *original,
-    uint32_t count,
-    const struct derived_pipeline_record *records,
-    const uint8_t *iid,
-    void **out)
+static int32_t PE_MS_ABI
+device_create_derived_pipeline_state_x(struct xbox_device *device,
+                                       struct xbox_pipeline_state *original,
+                                       uint32_t count,
+                                       const struct derived_pipeline_record *records,
+                                       const uint8_t *iid,
+                                       void **out)
 {
     static const uint8_t expected_iid[16] = {
-        0xf3, 0x30, 0x5a, 0x76,
-        0x24, 0xf6, 0x6f, 0x4c,
-        0xa8, 0x28, 0xac, 0xe9,
-        0x48, 0x62, 0x24, 0x45,
+        0xf3,
+        0x30,
+        0x5a,
+        0x76,
+        0x24,
+        0xf6,
+        0x6f,
+        0x4c,
+        0xa8,
+        0x28,
+        0xac,
+        0xe9,
+        0x48,
+        0x62,
+        0x24,
+        0x45,
     };
 
     if (!out)
@@ -5734,28 +9093,16 @@ static int32_t PE_MS_ABI device_create_derived_pipeline_state_x(
 
     size_t records_size;
 
-    if (__builtin_mul_overflow(
-            (size_t)count,
-            sizeof(*records),
-            &records_size))
+    if (__builtin_mul_overflow((size_t)count, sizeof(*records), &records_size))
         PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
     size_t size;
 
-    if (__builtin_add_overflow(
-            sizeof(struct xbox_derived_pipeline_state),
-            records_size,
-            &size))
+    if (__builtin_add_overflow(sizeof(struct xbox_derived_pipeline_state), records_size, &size))
         PATCH_RETURN_ERROR(E_OUTOFMEMORY);
 
-    struct xbox_derived_pipeline_state *pipeline =
-        (struct xbox_derived_pipeline_state *)com_create(
-            size,
-            "DerivedPipelineStateX",
-            expected_iid,
-            &device->base,
-            true
-        );
+    struct xbox_derived_pipeline_state *pipeline = (struct xbox_derived_pipeline_state *)com_create(
+        size, "DerivedPipelineStateX", expected_iid, &device->base, true);
 
     if (!pipeline)
         PATCH_RETURN_ERROR(E_OUTOFMEMORY);
@@ -5774,7 +9121,11 @@ static int32_t PE_MS_ABI device_create_derived_pipeline_state_x(
         char dir[256];
         FILE *meta = shader_dump_begin(dir, "derived", pipeline, __builtin_return_address(0));
         if (meta) {
-            fprintf(meta, "original=%p\nrecord_count=%u\nrecord_stride=%zu\n", (void *)original, count, sizeof(*records));
+            fprintf(meta,
+                    "original=%p\nrecord_count=%u\nrecord_stride=%zu\n",
+                    (void *)original,
+                    count,
+                    sizeof(*records));
             shader_dump_blob(meta, dir, "records", pipeline->records, records_size);
             for (uint32_t i = 0; i < count; ++i)
                 fprintf(meta, "record[%u].type=%u\n", i, pipeline->records[i].type);
@@ -5782,23 +9133,17 @@ static int32_t PE_MS_ABI device_create_derived_pipeline_state_x(
         }
     }
 
-    log_info(
-        "D3D12Device::CreateDerivedPipelineStateX: "
-        "caller=%p object=%p original=%p "
-        "records=%u bytes=%zu (discovery only)",
-        __builtin_return_address(0),
-        (void *)pipeline,
-        (void *)original,
-        count,
-        records_size
-    );
+    log_info("D3D12Device::CreateDerivedPipelineStateX: "
+             "caller=%p object=%p original=%p "
+             "records=%u bytes=%zu (discovery only)",
+             __builtin_return_address(0),
+             (void *)pipeline,
+             (void *)original,
+             count,
+             records_size);
 
     for (uint32_t i = 0; i < count; ++i) {
-        log_info(
-            "Derived pipeline record[%u]: type=%u",
-            i,
-            pipeline->records[i].type
-        );
+        log_info("Derived pipeline record[%u]: type=%u", i, pipeline->records[i].type);
     }
 
     com_log_created(&pipeline->pipeline.base);
@@ -5831,9 +9176,12 @@ static const struct xbox_graphics_pipeline_state *ui_cpu_original_graphics(const
 {
     for (unsigned depth = 0; p && depth < 16; ++depth) {
         const struct com_object *object = p;
-        if (!object->name) return NULL;
-        if (!strcmp(object->name, "GraphicsPipelineStateX")) return p;
-        if (strcmp(object->name, "DerivedPipelineStateX")) return NULL;
+        if (!object->name)
+            return NULL;
+        if (!strcmp(object->name, "GraphicsPipelineStateX"))
+            return p;
+        if (strcmp(object->name, "DerivedPipelineStateX"))
+            return NULL;
         p = ((const struct xbox_derived_pipeline_state *)p)->original;
     }
     return NULL;
@@ -5843,29 +9191,63 @@ static const struct xbox_graphics_pipeline_state *ui_cpu_original_graphics(const
  * Hashes cover the complete serialized code parts, including headers. */
 static enum ui_cpu_shader_id ui_cpu_classify(const struct xbox_graphics_pipeline_state *g)
 {
-    static const struct { size_t ps_size,vs_size; uint64_t ps,vs; enum ui_cpu_shader_id id; } known[]={
-        {448,576,UINT64_C(0x78eb8869f264a785),UINT64_C(0x8967f662b14bdce6),UI_CPU_VECTOR_BATCHED},
-        {384,512,UINT64_C(0xf39fabe063eda276),UINT64_C(0xefc741a5af6c9890),UI_CPU_VECTOR_SINGLE},
-        {448,512,UINT64_C(0x0d1bb629e156a4bb),UINT64_C(0xedaaf18eb8b83453),UI_CPU_TEXTURE_RGBA},
-        {384,448,UINT64_C(0x15c19444076e51b4),UINT64_C(0x2a0edfe6a665e123),UI_CPU_TEXTURE_ALPHA},
-        {576,512,UINT64_C(0x1af9eb83c25b6107),UINT64_C(0xb22a616bd1de62a9),UI_CPU_TEXTURE_DITHER},
-        {384,320,UINT64_C(0xc4ec50ad3da88a5a),UINT64_C(0x66479e9f045dd1aa),UI_CPU_TINT},
-        {448,512,UINT64_C(0xf961cb1ad25eb42f),UINT64_C(0x1493f104502f79e8),UI_CPU_TEXTURE_MODULATE},
-        {576,512,UINT64_C(0xa88b2180f4358252),UINT64_C(0x2c35f740d0911d14),UI_CPU_TEXTURE_SRGB},
-        {576,576,UINT64_C(0xa2f907d81dd1ab7c),UINT64_C(0x88bc8ab5a612f077),UI_CPU_BINK},
+    static const struct {
+        size_t ps_size, vs_size;
+        uint64_t ps, vs;
+        enum ui_cpu_shader_id id;
+    } known[] = {
+        {448,
+         576,
+         UINT64_C(0x78eb8869f264a785),
+         UINT64_C(0x8967f662b14bdce6),
+         UI_CPU_VECTOR_BATCHED},
+        {384,
+         512,
+         UINT64_C(0xf39fabe063eda276),
+         UINT64_C(0xefc741a5af6c9890),
+         UI_CPU_VECTOR_SINGLE},
+        {448, 512, UINT64_C(0x0d1bb629e156a4bb), UINT64_C(0xedaaf18eb8b83453), UI_CPU_TEXTURE_RGBA},
+        {384,
+         448,
+         UINT64_C(0x15c19444076e51b4),
+         UINT64_C(0x2a0edfe6a665e123),
+         UI_CPU_TEXTURE_ALPHA},
+        {576,
+         512,
+         UINT64_C(0x1af9eb83c25b6107),
+         UINT64_C(0xb22a616bd1de62a9),
+         UI_CPU_TEXTURE_DITHER},
+        {384, 320, UINT64_C(0xc4ec50ad3da88a5a), UINT64_C(0x66479e9f045dd1aa), UI_CPU_TINT},
+        {448,
+         512,
+         UINT64_C(0xf961cb1ad25eb42f),
+         UINT64_C(0x1493f104502f79e8),
+         UI_CPU_TEXTURE_MODULATE},
+        {576, 512, UINT64_C(0xa88b2180f4358252), UINT64_C(0x2c35f740d0911d14), UI_CPU_TEXTURE_SRGB},
+        {576, 576, UINT64_C(0xa2f907d81dd1ab7c), UINT64_C(0x88bc8ab5a612f077), UI_CPU_BINK},
     };
-    if(!g || !g->parts[2].data || !g->parts[4].data) return UI_CPU_UNKNOWN;
-    for(size_t i=0;i<sizeof(known)/sizeof(*known);++i) if(g->parts[2].size==known[i].ps_size && g->parts[4].size==known[i].vs_size && shader_blob_hash(g->parts[2].data,g->parts[2].size)==known[i].ps && shader_blob_hash(g->parts[4].data,g->parts[4].size)==known[i].vs) return known[i].id;
+    if (!g || !g->parts[2].data || !g->parts[4].data)
+        return UI_CPU_UNKNOWN;
+    for (size_t i = 0; i < sizeof(known) / sizeof(*known); ++i)
+        if (g->parts[2].size == known[i].ps_size && g->parts[4].size == known[i].vs_size &&
+            shader_blob_hash(g->parts[2].data, g->parts[2].size) == known[i].ps &&
+            shader_blob_hash(g->parts[4].data, g->parts[4].size) == known[i].vs)
+            return known[i].id;
     return UI_CPU_UNKNOWN;
 }
 static enum ui_cpu_shader_id ui_cpu_identify(const void *p)
 {
-    for(unsigned depth=0;p&&depth<16;++depth) {
-        const struct com_object *o=p;if(!o->name)return UI_CPU_UNKNOWN;
-        if(!strcmp(o->name,"PipelineState"))return ((const struct ui_stream_pipeline *)p)->shader_id;
-        if(!strcmp(o->name,"GraphicsPipelineStateX"))return ((const struct xbox_graphics_pipeline_state *)p)->shader_id;
-        if(strcmp(o->name,"DerivedPipelineStateX"))break;
-        p=((const struct xbox_derived_pipeline_state *)p)->original;
+    for (unsigned depth = 0; p && depth < 16; ++depth) {
+        const struct com_object *o = p;
+        if (!o->name)
+            return UI_CPU_UNKNOWN;
+        if (!strcmp(o->name, "PipelineState"))
+            return ((const struct ui_stream_pipeline *)p)->shader_id;
+        if (!strcmp(o->name, "GraphicsPipelineStateX"))
+            return ((const struct xbox_graphics_pipeline_state *)p)->shader_id;
+        if (strcmp(o->name, "DerivedPipelineStateX"))
+            break;
+        p = ((const struct xbox_derived_pipeline_state *)p)->original;
     }
     return UI_CPU_UNKNOWN;
 }
@@ -5874,32 +9256,52 @@ static enum ui_cpu_shader_id ui_cpu_identify(const void *p)
  * overrides are not decoded yet; retain the original register as fallback. */
 static uint8_t ui_pipeline_blend(const void *p)
 {
-    const struct xbox_graphics_pipeline_state *g=ui_cpu_original_graphics(p);
-    uint32_t reg=0;if(!g||g->parts[0].size<0xd4)return 0;
-    memcpy(&reg,(const uint8_t *)g->parts[0].data+0xd0,4);
-    switch(reg){case 0xe5010501u:return 1;case 0xe5040504u:return 3;default:return 0;}
+    const struct xbox_graphics_pipeline_state *g = ui_cpu_original_graphics(p);
+    uint32_t reg = 0;
+    if (!g || g->parts[0].size < 0xd4)
+        return 0;
+    memcpy(&reg, (const uint8_t *)g->parts[0].data + 0xd0, 4);
+    switch (reg) {
+    case 0xe5010501u:
+        return 1;
+    case 0xe5040504u:
+        return 3;
+    default:
+        return 0;
+    }
 }
 
 static void graphics_pipeline_destroy(struct com_object *object)
 {
-    struct xbox_graphics_pipeline_state *pipeline =
-        (struct xbox_graphics_pipeline_state *)object;
+    struct xbox_graphics_pipeline_state *pipeline = (struct xbox_graphics_pipeline_state *)object;
 
     if (pipeline->root_signature)
         com_release(&pipeline->root_signature->base);
 }
 
-static int32_t PE_MS_ABI device_deserialize_graphics_pipeline_state_x(
-    struct xbox_device *device,
-    const struct graphics_pipeline_desc_x *desc,
-    const uint8_t *iid,
-    void **out)
+static int32_t PE_MS_ABI
+device_deserialize_graphics_pipeline_state_x(struct xbox_device *device,
+                                             const struct graphics_pipeline_desc_x *desc,
+                                             const uint8_t *iid,
+                                             void **out)
 {
     static const uint8_t expected_iid[16] = {
-        0xf3, 0x30, 0x5a, 0x76,
-        0x24, 0xf6, 0x6f, 0x4c,
-        0xa8, 0x28, 0xac, 0xe9,
-        0x48, 0x62, 0x24, 0x45,
+        0xf3,
+        0x30,
+        0x5a,
+        0x76,
+        0x24,
+        0xf6,
+        0x6f,
+        0x4c,
+        0xa8,
+        0x28,
+        0xac,
+        0xe9,
+        0x48,
+        0x62,
+        0x24,
+        0x45,
     };
 
     if (!out)
@@ -5926,14 +9328,8 @@ static int32_t PE_MS_ABI device_deserialize_graphics_pipeline_state_x(
     }
 
     struct xbox_graphics_pipeline_state *pipeline =
-        (struct xbox_graphics_pipeline_state *)
-        com_create(
-            size,
-            "GraphicsPipelineStateX",
-            expected_iid,
-            &device->base,
-            true
-        );
+        (struct xbox_graphics_pipeline_state *)com_create(
+            size, "GraphicsPipelineStateX", expected_iid, &device->base, true);
 
     if (!pipeline)
         PATCH_RETURN_ERROR(E_OUTOFMEMORY);
@@ -5966,29 +9362,28 @@ static int32_t PE_MS_ABI device_deserialize_graphics_pipeline_state_x(
             for (unsigned i = 0; i < 6; ++i) {
                 char label[32];
                 snprintf(label, sizeof(label), "part%u", i);
-                shader_dump_blob(meta, dir, label, pipeline->parts[i].data, pipeline->parts[i].size);
+                shader_dump_blob(
+                    meta, dir, label, pipeline->parts[i].data, pipeline->parts[i].size);
             }
             fclose(meta);
         }
     }
 
-    pipeline->shader_id=ui_cpu_classify(pipeline);
+    pipeline->shader_id = ui_cpu_classify(pipeline);
 
-    log_info(
-        "D3D12Device::DeserializeGraphicsPipelineStateX: "
-        "caller=%p object=%p root=%p "
-        "sizes=[%zu, %zu, %zu, %zu, %zu, %zu] "
-        "(discovery only)",
-        __builtin_return_address(0),
-        (void *)pipeline,
-        (void *)pipeline->root_signature,
-        pipeline->parts[0].size,
-        pipeline->parts[1].size,
-        pipeline->parts[2].size,
-        pipeline->parts[3].size,
-        pipeline->parts[4].size,
-        pipeline->parts[5].size
-    );
+    log_info("D3D12Device::DeserializeGraphicsPipelineStateX: "
+             "caller=%p object=%p root=%p "
+             "sizes=[%zu, %zu, %zu, %zu, %zu, %zu] "
+             "(discovery only)",
+             __builtin_return_address(0),
+             (void *)pipeline,
+             (void *)pipeline->root_signature,
+             pipeline->parts[0].size,
+             pipeline->parts[1].size,
+             pipeline->parts[2].size,
+             pipeline->parts[3].size,
+             pipeline->parts[4].size,
+             pipeline->parts[5].size);
 
     com_log_created(&pipeline->pipeline.base);
 
@@ -6001,11 +9396,12 @@ static int32_t PE_MS_ABI device_deserialize_graphics_pipeline_state_x(
  * for the CPU-only discovery backend. Known HRESULT methods fail explicitly
  * rather than letting the generic permissive stub report false success. */
 static int32_t PE_MS_ABI device_get_frame_statistics_x(
-    struct xbox_device *device, uint64_t token, uint32_t type,
-    uint32_t *count, void *statistics)
+    struct xbox_device *device, uint64_t token, uint32_t type, uint32_t *count, void *statistics)
 {
     log_dbg("GetFrameStatisticsX: device=%p token=%llu type=%#x (no actual flip)",
-            (void *)device, (unsigned long long)token, type);
+            (void *)device,
+            (unsigned long long)token,
+            type);
     if (!count || !statistics)
         PATCH_RETURN_ERROR(E_INVALIDARG);
     *count = 0;
@@ -6035,22 +9431,25 @@ static int32_t PE_MS_ABI device_unregister_page_pool_x(struct xbox_device *devic
 {
     /* Existing loader #74 returns a pointer; XCL documents a zero-based index.
      * Keep the observed registration path and accept either representation. */
-    if (!device->page_pool.page_count ||
-        (handle != 0 && handle != (uintptr_t)&device->page_pool))
+    if (!device->page_pool.page_count || (handle != 0 && handle != (uintptr_t)&device->page_pool))
         PATCH_RETURN_ERROR(E_INVALIDARG);
     device->page_pool = (struct xbox_page_pool){0};
     log_info("UnregisterPagePoolX: handle=%#llx", (unsigned long long)handle);
     return S_OK;
 }
 
-static int32_t PE_MS_ABI device_create_command_list_pc(
-    struct xbox_device *device, uint32_t node, uint32_t type,
-    struct xbox_command_allocator *allocator, void *pipeline,
-    const uint8_t *iid, void **out)
+static int32_t PE_MS_ABI device_create_command_list_pc(struct xbox_device *device,
+                                                       uint32_t node,
+                                                       uint32_t type,
+                                                       struct xbox_command_allocator *allocator,
+                                                       void *pipeline,
+                                                       const uint8_t *iid,
+                                                       void **out)
 {
     struct d3d12_command_list_desc_x desc = {.type = type, .reserved = {0, node, 0}};
     if (node > 1 || type == 0x10) {
-        if (out) *out = NULL;
+        if (out)
+            *out = NULL;
         PATCH_RETURN_ERROR(E_NOTIMPL); /* separate DMA vtable not implemented */
     }
     return device_create_command_list_x(device, &desc, allocator, pipeline, iid, out);
@@ -6064,7 +9463,8 @@ struct software_cbv {
 _Static_assert(sizeof(struct software_cbv) == 32, "software CBV stride");
 
 static void PE_MS_ABI device_create_cbv(struct xbox_device *device,
-    const void *desc, uintptr_t destination)
+                                        const void *desc,
+                                        uintptr_t destination)
 {
     (void)device;
     struct software_cbv cbv = {0};
@@ -6072,22 +9472,29 @@ static void PE_MS_ABI device_create_cbv(struct xbox_device *device,
         memcpy(&cbv.address, desc, 8);
         memcpy(&cbv.size, (const uint8_t *)desc + 8, 4);
     }
-    if (destination) memcpy((void *)destination, &cbv, sizeof(cbv));
+    if (destination)
+        memcpy((void *)destination, &cbv, sizeof(cbv));
     log_dbg("CreateConstantBufferView: va=%#llx size=%u dst=%p (software descriptor)",
-            (unsigned long long)cbv.address, cbv.size, (void *)destination);
+            (unsigned long long)cbv.address,
+            cbv.size,
+            (void *)destination);
 }
 
 static void PE_MS_ABI device_create_sampler_pc(struct xbox_device *device,
-    const void *desc, uintptr_t destination)
+                                               const void *desc,
+                                               uintptr_t destination)
 {
     (void)device;
     /* Standard sampler has a different layout from #61; do not read it as X. */
-    if (destination && desc) memset((void *)destination, 0, 16);
+    if (destination && desc)
+        memset((void *)destination, 0, 16);
     log_dbg("CreateSampler: desc=%p dst=%p (placeholder)", desc, (void *)destination);
 }
 
 static void PE_MS_ABI device_create_raw_uav_x(struct xbox_device *device,
-    const void *resource_desc, const void *view_desc, uint64_t destination)
+                                              const void *resource_desc,
+                                              const void *view_desc,
+                                              uint64_t destination)
 {
     (void)device;
     uint64_t address = 0, counter = 0;
@@ -6095,107 +9502,183 @@ static void PE_MS_ABI device_create_raw_uav_x(struct xbox_device *device,
         memcpy(&address, (const uint8_t *)view_desc + 0x28, 8);
         memcpy(&counter, (const uint8_t *)view_desc + 0x30, 8);
     }
-    if (destination) memset((void *)(uintptr_t)destination, 0, 32);
+    if (destination)
+        memset((void *)(uintptr_t)destination, 0, 32);
     log_dbg("CreateRawUAVX: resource=%p view=%p va=%#llx counter=%#llx dst=%#llx (placeholder)",
-            resource_desc, view_desc, (unsigned long long)address,
-            (unsigned long long)counter, (unsigned long long)destination);
+            resource_desc,
+            view_desc,
+            (unsigned long long)address,
+            (unsigned long long)counter,
+            (unsigned long long)destination);
 }
 
 static void PE_MS_ABI device_copy_descriptors(struct xbox_device *device,
-    uint32_t nd, const uintptr_t *dsts, const uint32_t *dsizes,
-    uint32_t ns, const uintptr_t *srcs, const uint32_t *ssizes, uint32_t type)
+                                              uint32_t nd,
+                                              const uintptr_t *dsts,
+                                              const uint32_t *dsizes,
+                                              uint32_t ns,
+                                              const uintptr_t *srcs,
+                                              const uint32_t *ssizes,
+                                              uint32_t type)
 {
     uint32_t stride = descriptor_increment_size(type);
-    if (!stride || (nd && !dsts) || (ns && !srcs)) return;
+    if (!stride || (nd && !dsts) || (ns && !srcs))
+        return;
     uint64_t dn = 0, sn = 0;
-    for (uint32_t i = 0; i < nd; ++i) dn += dsizes ? dsizes[i] : 1;
-    for (uint32_t i = 0; i < ns; ++i) sn += ssizes ? ssizes[i] : 1;
+    for (uint32_t i = 0; i < nd; ++i)
+        dn += dsizes ? dsizes[i] : 1;
+    for (uint32_t i = 0; i < ns; ++i)
+        sn += ssizes ? ssizes[i] : 1;
     if (dn != sn || dn > SIZE_MAX / stride) {
-        log_warn("CopyDescriptors: unequal or oversized ranges"); return;
+        log_warn("CopyDescriptors: unequal or oversized ranges");
+        return;
     }
     uint32_t d = 0, t = 0, di = 0, si = 0;
     while (d < nd && t < ns) {
         uint32_t dc = dsizes ? dsizes[d] : 1, sc = ssizes ? ssizes[t] : 1;
-        if (di == dc) { ++d; di = 0; continue; }
-        if (si == sc) { ++t; si = 0; continue; }
-        uint32_t n = dc-di < sc-si ? dc-di : sc-si;
+        if (di == dc) {
+            ++d;
+            di = 0;
+            continue;
+        }
+        if (si == sc) {
+            ++t;
+            si = 0;
+            continue;
+        }
+        uint32_t n = dc - di < sc - si ? dc - di : sc - si;
         uint64_t doff = (uint64_t)di * stride, soff = (uint64_t)si * stride;
         uint64_t bytes = (uint64_t)n * stride;
-        if (!dsts[d] || !srcs[t] || doff > UINTPTR_MAX-dsts[d] ||
-            soff > UINTPTR_MAX-srcs[t] || bytes > UINTPTR_MAX-dsts[d]-doff ||
-            bytes > UINTPTR_MAX-srcs[t]-soff) {
-            log_err("CopyDescriptors: invalid address range"); return;
+        if (!dsts[d] || !srcs[t] || doff > UINTPTR_MAX - dsts[d] || soff > UINTPTR_MAX - srcs[t] ||
+            bytes > UINTPTR_MAX - dsts[d] - doff || bytes > UINTPTR_MAX - srcs[t] - soff) {
+            log_err("CopyDescriptors: invalid address range");
+            return;
         }
-        device_copy_descriptors_simple(device,n,dsts[d]+doff,srcs[t]+soff,type);
-        di += n; si += n;
+        device_copy_descriptors_simple(device, n, dsts[d] + doff, srcs[t] + soff, type);
+        di += n;
+        si += n;
     }
 }
 
 /* PSO creation is discovery-only, just like the existing stream PSO path.
  * No caller descriptor pointers survive the call. */
-static int32_t create_discovery_pso(struct xbox_device *device, const void *desc,
-    const uint8_t *iid, void **out, const char *name)
+static int32_t create_discovery_pso(
+    struct xbox_device *device, const void *desc, const uint8_t *iid, void **out, const char *name)
 {
-    static const uint8_t pipeline_iid[16] = {
-        0xf3,0x30,0x5a,0x76,0x24,0xf6,0x6f,0x4c,0xa8,0x28,0xac,0xe9,0x48,0x62,0x24,0x45
-    };
-    if (!out) PATCH_RETURN_ERROR(E_POINTER);
+    static const uint8_t pipeline_iid[16] = {0xf3,
+                                             0x30,
+                                             0x5a,
+                                             0x76,
+                                             0x24,
+                                             0xf6,
+                                             0x6f,
+                                             0x4c,
+                                             0xa8,
+                                             0x28,
+                                             0xac,
+                                             0xe9,
+                                             0x48,
+                                             0x62,
+                                             0x24,
+                                             0x45};
+    if (!out)
+        PATCH_RETURN_ERROR(E_POINTER);
     *out = NULL;
-    if (!desc || !iid) PATCH_RETURN_ERROR(E_POINTER);
-    if (!iid_equal(iid,pipeline_iid)) PATCH_RETURN_WARN(E_NOINTERFACE);
-    struct xbox_pipeline_state *p = (struct xbox_pipeline_state *)
-        com_create(sizeof(*p), name, pipeline_iid, &device->base, true);
-    if (!p) PATCH_RETURN_ERROR(E_OUTOFMEMORY);
+    if (!desc || !iid)
+        PATCH_RETURN_ERROR(E_POINTER);
+    if (!iid_equal(iid, pipeline_iid))
+        PATCH_RETURN_WARN(E_NOINTERFACE);
+    struct xbox_pipeline_state *p = (struct xbox_pipeline_state *)com_create(
+        sizeof(*p), name, pipeline_iid, &device->base, true);
+    if (!p)
+        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
     *out = p;
     com_log_created(&p->base);
     log_info("%s: desc=%p (placeholder PSO, no shader compilation)", name, desc);
     return S_OK;
 }
 static int32_t PE_MS_ABI device_create_graphics_pso_pc(struct xbox_device *d,
-    const void *desc, const uint8_t *iid, void **out)
-{ return create_discovery_pso(d,desc,iid,out,"GraphicsPipelineState"); }
-static int32_t PE_MS_ABI device_create_compute_pso_pc(struct xbox_device *d,
-    const void *desc, const uint8_t *iid, void **out)
-{ return create_discovery_pso(d,desc,iid,out,"ComputePipelineState"); }
-static int32_t PE_MS_ABI device_create_graphics_pso_x(struct xbox_device *d,
-    const void *desc, uint32_t count, const void *extensions, const uint8_t *iid, void **out)
+                                                       const void *desc,
+                                                       const uint8_t *iid,
+                                                       void **out)
 {
-    log_dbg("CreateGraphicsPipelineStateX: extensions=%u ptr=%p (ignored)",count,extensions);
-    return device_create_graphics_pso_pc(d,desc,iid,out);
+    return create_discovery_pso(d, desc, iid, out, "GraphicsPipelineState");
+}
+static int32_t PE_MS_ABI device_create_compute_pso_pc(struct xbox_device *d,
+                                                      const void *desc,
+                                                      const uint8_t *iid,
+                                                      void **out)
+{
+    return create_discovery_pso(d, desc, iid, out, "ComputePipelineState");
+}
+static int32_t PE_MS_ABI device_create_graphics_pso_x(struct xbox_device *d,
+                                                      const void *desc,
+                                                      uint32_t count,
+                                                      const void *extensions,
+                                                      const uint8_t *iid,
+                                                      void **out)
+{
+    log_dbg("CreateGraphicsPipelineStateX: extensions=%u ptr=%p (ignored)", count, extensions);
+    return device_create_graphics_pso_pc(d, desc, iid, out);
 }
 static int32_t PE_MS_ABI device_create_compute_pso_x(struct xbox_device *d,
-    const void *desc, uintptr_t a, uintptr_t b, const uint8_t *iid, void **out)
+                                                     const void *desc,
+                                                     uintptr_t a,
+                                                     uintptr_t b,
+                                                     const uint8_t *iid,
+                                                     void **out)
 {
     log_dbg("CreateComputePipelineStateX: extensions=%#llx/%#llx (ignored)",
-            (unsigned long long)a,(unsigned long long)b);
-    return device_create_compute_pso_pc(d,desc,iid,out);
+            (unsigned long long)a,
+            (unsigned long long)b);
+    return device_create_compute_pso_pc(d, desc, iid, out);
 }
 
 static int32_t PE_MS_ABI device_create_placed_resource_pc(struct xbox_device *d,
-    void *heap, uint64_t offset, const struct d3d12_resource_desc *desc,
-    uint32_t state, const void *clear, const uint8_t *iid, void **out)
+                                                          void *heap,
+                                                          uint64_t offset,
+                                                          const struct d3d12_resource_desc *desc,
+                                                          uint32_t state,
+                                                          const void *clear,
+                                                          const uint8_t *iid,
+                                                          void **out)
 {
-    (void)d; (void)desc; (void)state; (void)clear; (void)iid;
-    if (!out) PATCH_RETURN_ERROR(E_POINTER);
+    (void)d;
+    (void)desc;
+    (void)state;
+    (void)clear;
+    (void)iid;
+    if (!out)
+        PATCH_RETURN_ERROR(E_POINTER);
     *out = NULL;
     log_err("CreatePlacedResource: heap=%p offset=%#llx (heap backing not implemented)",
-             heap,(unsigned long long)offset);
+            heap,
+            (unsigned long long)offset);
     return E_NOTIMPL;
 }
 
-static int32_t PE_MS_ABI device_create_committed_resource_76(struct xbox_device *d,
-    const struct d3d12_heap_properties *heap, uint32_t flags,
-    const struct d3d12_resource_desc *desc, uint32_t state,
-    const void *clear, const uint8_t *iid, void **out)
+static int32_t PE_MS_ABI
+device_create_committed_resource_76(struct xbox_device *d,
+                                    const struct d3d12_heap_properties *heap,
+                                    uint32_t flags,
+                                    const struct d3d12_resource_desc *desc,
+                                    uint32_t state,
+                                    const void *clear,
+                                    const uint8_t *iid,
+                                    void **out)
 {
     (void)clear;
-    if (!out) PATCH_RETURN_ERROR(E_POINTER);
+    if (!out)
+        PATCH_RETURN_ERROR(E_POINTER);
     *out = NULL;
-    if (!heap || !desc || !iid) PATCH_RETURN_ERROR(E_POINTER);
-    if (!iid_equal(iid,resource_iid)) PATCH_RETURN_WARN(E_NOINTERFACE);
-    if (heap->type < 1 || heap->type > 3) PATCH_RETURN_ERROR(E_NOTIMPL);
-    log_dbg("CreateCommittedResourceX #76: heap=%u flags=%#x (CPU storage)",heap->type,flags);
-    return create_committed_storage(d,desc,state,iid,out,false);
+    if (!heap || !desc || !iid)
+        PATCH_RETURN_ERROR(E_POINTER);
+    if (!iid_equal(iid, resource_iid))
+        PATCH_RETURN_WARN(E_NOINTERFACE);
+    if (heap->type < 1 || heap->type > 3)
+        PATCH_RETURN_ERROR(E_NOTIMPL);
+    log_dbg("CreateCommittedResourceX #76: heap=%u flags=%#x (CPU storage)", heap->type, flags);
+    return create_committed_storage(d, desc, state, iid, out, false);
 }
 
 /* D3D12's linear copy footprint is not the Scarlett tiled allocation.
@@ -6206,61 +9689,948 @@ struct software_footprint {
 };
 _Static_assert(sizeof(struct software_footprint) == 32, "placed footprint ABI");
 static void PE_MS_ABI device_get_copyable_footprints(struct xbox_device *d,
-    const struct d3d12_resource_desc *desc, uint32_t first, uint32_t num,
-    uint64_t base, struct software_footprint *layouts, uint32_t *rows,
-    uint64_t *row_sizes, uint64_t *total)
+                                                     const struct d3d12_resource_desc *desc,
+                                                     uint32_t first,
+                                                     uint32_t num,
+                                                     uint64_t base,
+                                                     struct software_footprint *layouts,
+                                                     uint32_t *rows,
+                                                     uint64_t *row_sizes,
+                                                     uint64_t *total)
 {
     (void)d;
-    if (total) *total = UINT64_MAX;
-    if (!desc || !desc->width || desc->sample_count != 1) return;
-    if (!num) { if(total) *total=0; return; }
-    struct d3d12_format_block block = {1,1,1};
+    if (total)
+        *total = UINT64_MAX;
+    if (!desc || !desc->width || desc->sample_count != 1)
+        return;
+    if (!num) {
+        if (total)
+            *total = 0;
+        return;
+    }
+    struct d3d12_format_block block = {1, 1, 1};
     if (desc->dimension != 1) {
         if (desc->dimension < 2 || desc->dimension > 4 || !desc->height ||
             !desc->depth_or_array_size || !desc->mip_levels ||
-            !format_block_info(desc->format,&block)) return;
+            !format_block_info(desc->format, &block))
+            return;
         /* Do not guess multi-plane/packed/depth format layouts. */
         if ((desc->format >= 19 && desc->format <= 22) ||
             (desc->format >= 39 && desc->format <= 47) || desc->format == 55 ||
-            desc->format == 66 || desc->format == 68 || desc->format == 69 ||
-            desc->format >= 100) return;
+            desc->format == 66 || desc->format == 68 || desc->format == 69 || desc->format >= 100)
+            return;
     }
     uint32_t mips = desc->dimension == 1 ? 1 : desc->mip_levels;
     uint32_t arrays = desc->dimension == 1 || desc->dimension == 4 ? 1 : desc->depth_or_array_size;
-    if ((uint64_t)first+num > (uint64_t)mips*arrays) return;
-    uint64_t cursor=base, initial=0;
-    for (uint32_t i=0;i<num;++i) {
-        uint32_t mip=(first+i)%mips;
-        uint64_t w=desc->width, h=desc->dimension<=2?1:desc->height;
-        uint64_t z=desc->dimension==4?desc->depth_or_array_size:1;
-        for (uint32_t j=0;j<mip;++j) { if(w>1)w>>=1; if(h>1)h>>=1; if(z>1)z>>=1; }
-        if (w>UINT32_MAX || h>UINT32_MAX || z>UINT32_MAX) return;
-        uint64_t row=1+(w-1)/block.width, nrows=1+(h-1)/block.height;
+    if ((uint64_t)first + num > (uint64_t)mips * arrays)
+        return;
+    uint64_t cursor = base, initial = 0;
+    for (uint32_t i = 0; i < num; ++i) {
+        uint32_t mip = (first + i) % mips;
+        uint64_t w = desc->width, h = desc->dimension <= 2 ? 1 : desc->height;
+        uint64_t z = desc->dimension == 4 ? desc->depth_or_array_size : 1;
+        for (uint32_t j = 0; j < mip; ++j) {
+            if (w > 1)
+                w >>= 1;
+            if (h > 1)
+                h >>= 1;
+            if (z > 1)
+                z >>= 1;
+        }
+        if (w > UINT32_MAX || h > UINT32_MAX || z > UINT32_MAX)
+            return;
+        uint64_t row = 1 + (w - 1) / block.width, nrows = 1 + (h - 1) / block.height;
         uint64_t pitch, offset, bytes, slice;
-        if (!multiply_u64(&row,block.bytes) || !align_up_u64(row,256,&pitch) ||
-            pitch>UINT32_MAX || !align_up_u64(cursor,512,&offset)) return;
-        if (!i) initial=offset;
-        slice=pitch; if(!multiply_u64(&slice,nrows)) return;
-        bytes=slice; if(!multiply_u64(&bytes,z)) return;
-        bytes-=pitch-row; cursor=offset; if(!add_u64(&cursor,bytes)) return;
-        if(layouts) layouts[i]=(struct software_footprint){offset,desc->format,(uint32_t)w,(uint32_t)h,(uint32_t)z,(uint32_t)pitch};
-        if(rows) rows[i]=(uint32_t)nrows;
-        if(row_sizes) row_sizes[i]=row;
+        if (!multiply_u64(&row, block.bytes) || !align_up_u64(row, 256, &pitch) ||
+            pitch > UINT32_MAX || !align_up_u64(cursor, 512, &offset))
+            return;
+        if (!i)
+            initial = offset;
+        slice = pitch;
+        if (!multiply_u64(&slice, nrows))
+            return;
+        bytes = slice;
+        if (!multiply_u64(&bytes, z))
+            return;
+        bytes -= pitch - row;
+        cursor = offset;
+        if (!add_u64(&cursor, bytes))
+            return;
+        if (layouts)
+            layouts[i] = (struct software_footprint){
+                offset, desc->format, (uint32_t)w, (uint32_t)h, (uint32_t)z, (uint32_t)pitch};
+        if (rows)
+            rows[i] = (uint32_t)nrows;
+        if (row_sizes)
+            row_sizes[i] = row;
     }
-    if(total) *total=cursor-initial;
+    if (total)
+        *total = cursor - initial;
 }
 
-#include "native_xbox.inc"
+/* Translate guest descriptors and known Xbox shader bindings to Vulkan. */
+static void resource_register_vulkan_backing(struct xbox_resource *resource)
+{
+    struct xbox_device *device = (struct xbox_device *)resource->base.parent;
+
+    pthread_mutex_lock(&device->resource_lock);
+    resource->resource_next = device->resources;
+    device->resources = resource;
+    pthread_mutex_unlock(&device->resource_lock);
+}
+
+static void resource_unregister_vulkan_backing(struct xbox_resource *resource)
+{
+    struct xbox_device *device = (struct xbox_device *)resource->base.parent;
+
+    pthread_mutex_lock(&device->resource_lock);
+    struct xbox_resource **entry = &device->resources;
+    while (*entry && *entry != resource)
+        entry = &(*entry)->resource_next;
+    if (*entry)
+        *entry = resource->resource_next;
+
+    struct vulkan_image_backing *image = resource->vulkan_image;
+    resource->vulkan_image = NULL;
+    pthread_mutex_unlock(&device->resource_lock);
+
+    image_backing_release(image);
+}
+
+static struct vulkan_image_backing *device_get_vulkan_image(struct xbox_device *device,
+                                                            uint64_t address)
+{
+    if (!address)
+        return NULL;
+
+    struct vulkan_image_backing *image = NULL;
+    pthread_mutex_lock(&device->resource_lock);
+    for (struct xbox_resource *resource = device->resources; resource;
+         resource = resource->resource_next) {
+        if (resource->gpu_address != address || resource->desc.dimension != 3 ||
+            !(resource->desc.flags & 3) || resource->desc.depth_or_array_size != 1 ||
+            resource->desc.width > 16384)
+            continue;
+
+        if (!resource->vulkan_image) {
+            struct vulkan_image_desc description = {
+                .address = address,
+                .width = (uint32_t)resource->desc.width,
+                .height = resource->desc.height,
+                .format = resource->desc.format,
+                .flags = resource->desc.flags & 7,
+                .levels = resource->desc.mip_levels,
+                .layers = 1,
+                .samples = resource->desc.sample_count,
+            };
+
+            /* Resolve the known typeless allocation formats to typed views. */
+            if (description.format == 27)
+                description.format = 28;
+            if (description.format == 90)
+                description.format = 87;
+            if (description.flags & 2) {
+                if (description.format == 39)
+                    description.format = 40;
+                if (description.format == 44)
+                    description.format = 45;
+                if (description.format == 53)
+                    description.format = 55;
+            }
+            resource->vulkan_image = image_backing_create(&description);
+        }
+        image = resource->vulkan_image;
+        image_backing_retain(image);
+        break;
+    }
+    pthread_mutex_unlock(&device->resource_lock);
+    return image;
+}
+
+static bool native_guest_read(void *ctx, uint64_t va, void *dst, size_t n)
+{
+    pthread_mutex_lock(&page_mapping_lock);
+    bool ok = gpu_memory_transfer_locked(ctx, va, dst, n, false);
+    pthread_mutex_unlock(&page_mapping_lock);
+    return ok;
+}
+static void native_skip(unsigned shader, const char *why)
+{
+    static atomic_uint counts[12];
+    if (shader >= 12)
+        shader = 0;
+    unsigned n = atomic_fetch_add_explicit(&counts[shader], 1, memory_order_relaxed) + 1;
+    if (n <= 4 || !(n & (n - 1)))
+        fprintf(stderr, "[native] unsupported draw shader=%u: %s (%u)\n", shader, why, n);
+}
+static bool
+native_cb_desc(struct xbox_device *dev, uint64_t table, unsigned offset, uint64_t *va, size_t *size)
+{
+    uint32_t d[4];
+    if (!table || table > UINT64_MAX - offset ||
+        (!page_mapping_read(d, table + offset, sizeof(d)) &&
+         !native_guest_read(dev, table + offset, d, sizeof(d))))
+        return false;
+    *va = (uint64_t)d[0] | ((uint64_t)(d[1] & 0xffffu) << 32);
+    unsigned stride = (d[1] >> 16) & 0x3fff;
+    *size = (size_t)d[2] * (stride ? stride : 1);
+    return *va != 0;
+}
+static bool native_cb_part(struct vulkan_command_segment *r,
+                           struct xbox_device *dev,
+                           uint64_t table,
+                           unsigned offset,
+                           size_t src_offset,
+                           void *dst,
+                           size_t n,
+                           bool identity)
+{
+    uint64_t va;
+    size_t bytes;
+    if (!native_cb_desc(dev, table, offset, &va, &bytes)) {
+        if (!identity || n != 64)
+            return false;
+        float m[16] = {0};
+        for (unsigned i = 0; i < 4; i++)
+            m[i * 5] = 1;
+        memcpy(dst, m, 64);
+        return true;
+    }
+    /* The native buffer descriptor is sometimes a formatted view, so use
+     * the known shader accesses rather than guessing an unverified range. */
+    if (va > UINT64_MAX - src_offset)
+        return false;
+    return command_segment_defer_read(r, dev, native_guest_read, va + src_offset, dst, n);
+}
+static bool native_format(unsigned code, unsigned *dx, unsigned *b, unsigned *channels, bool *bc)
+{
+    *bc = false;
+    switch (code) {
+    case 1:
+        *dx = 61;
+        *b = 1;
+        *channels = 1;
+        return true;
+    case 7:
+        *dx = 56;
+        *b = 2;
+        *channels = 1;
+        return true;
+    case 8:
+        *dx = 58;
+        *b = 2;
+        *channels = 1;
+        return true;
+    case 13:
+        *dx = 54;
+        *b = 2;
+        *channels = 1;
+        return true;
+    case 23:
+        *dx = 35;
+        *b = 4;
+        *channels = 2;
+        return true;
+    case 14:
+        *dx = 49;
+        *b = 2;
+        *channels = 2;
+        return true;
+    case 22:
+        *dx = 41;
+        *b = 4;
+        *channels = 1;
+        return true;
+    case 29:
+        *dx = 34;
+        *b = 4;
+        *channels = 2;
+        return true;
+    case 56:
+        *dx = 28;
+        *b = 4;
+        *channels = 4;
+        return true;
+    case 64:
+        *dx = 16;
+        *b = 8;
+        *channels = 2;
+        return true;
+    case 71:
+        *dx = 10;
+        *b = 8;
+        *channels = 4;
+        return true;
+    case 77:
+        *dx = 2;
+        *b = 16;
+        *channels = 4;
+        return true;
+    case 130:
+        *dx = 29;
+        *b = 4;
+        *channels = 4;
+        return true;
+    case 169:
+    case 170:
+    case 171:
+    case 172:
+    case 173:
+    case 174:
+        *dx = 71 + 3 * ((code - 169) / 2) + ((code - 169) % 2);
+        *b = code <= 170 ? 8 : 16;
+        *channels = 4;
+        *bc = true;
+        return true;
+    case 175:
+        *dx = 80;
+        *b = 8;
+        *channels = 1;
+        *bc = true;
+        return true;
+    case 176:
+        *dx = 81;
+        *b = 8;
+        *channels = 1;
+        *bc = true;
+        return true;
+    case 177:
+        *dx = 83;
+        *b = 16;
+        *channels = 2;
+        *bc = true;
+        return true;
+    case 178:
+        *dx = 84;
+        *b = 16;
+        *channels = 2;
+        *bc = true;
+        return true;
+    case 179:
+    case 180:
+        *dx = 95 + code - 179;
+        *b = 16;
+        *channels = 3;
+        *bc = true;
+        return true;
+    case 181:
+    case 182:
+        *dx = 98 + code - 181;
+        *b = 16;
+        *channels = 4;
+        *bc = true;
+        return true;
+    default:
+        return false;
+    }
+}
+static void native_texture_rejected(unsigned offset, const uint32_t d[8], const char *why)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static struct {
+        uint32_t a, b, c;
+        unsigned offset;
+        const char *why;
+    } seen[128];
+    static unsigned used;
+    uint32_t a = d[1] & 0xfff00000u, b = d[2], c = d[3];
+    pthread_mutex_lock(&lock);
+    unsigned i;
+    for (i = 0; i < used; i++)
+        if (seen[i].a == a && seen[i].b == b && seen[i].c == c && seen[i].offset == offset &&
+            !strcmp(seen[i].why, why))
+            break;
+    if (i == used && used < 128) {
+        seen[used].a = a;
+        seen[used].b = b;
+        seen[used].c = c;
+        seen[used].offset = offset;
+        seen[used++].why = why;
+        fprintf(stderr,
+                "[native-texture] table+%#x %s format=%u layout=%u mip=%u..%u size=%ux%u words:",
+                offset,
+                why,
+                (d[1] >> 20) & 511,
+                (d[3] >> 20) & 31,
+                (d[3] >> 12) & 15,
+                (d[3] >> 16) & 15,
+                (((d[2] & 0x3fff) << 2) | (d[1] >> 30)) + 1,
+                ((d[2] >> 14) & 0x3fff) + 1);
+        for (unsigned j = 0; j < 8; j++)
+            fprintf(stderr, " %08x", d[j]);
+        fputc('\n', stderr);
+    }
+    pthread_mutex_unlock(&lock);
+}
+static struct vulkan_sampled_image native_texture(struct vulkan_command_segment *r,
+                                                  struct xbox_device *dev,
+                                                  uint64_t table,
+                                                  unsigned offset,
+                                                  bool dynamic)
+{
+    struct vulkan_sampled_image out = {0};
+    uint32_t d[8] = {0};
+    const char *why = "descriptor read";
+    if (!table || table > UINT64_MAX - offset ||
+        (!page_mapping_read(d, table + offset, sizeof(d)) &&
+         !native_guest_read(dev, table + offset, d, sizeof(d))))
+        goto rejected;
+    uint64_t va = ((uint64_t)(d[1] & 255) << 40) | ((uint64_t)d[0] << 8);
+    if (!va || (d[3] >> 28) != 9) {
+        why = "null or non-2D descriptor";
+        goto rejected;
+    }
+    unsigned first = (d[3] >> 12) & 15, mode_tag = (d[3] >> 20) & 31;
+    unsigned map = 0x1000;
+    bool valid_map = true;
+    for (unsigned i = 0; i < 4; i++) {
+        unsigned sel = (d[3] >> (3 * i)) & 7;
+        if (sel == 2 || sel == 3) {
+            valid_map = false;
+            break;
+        }
+        map |= (sel < 2 ? sel + 4 : sel - 4) << (3 * i);
+    }
+    /* Resolve GPU-produced images before checking CPU texture layout bits.
+     * A private RT descriptor must never fall back to reading stale RAM. */
+    if (!first && (out.image = device_get_vulkan_image(dev, va))) {
+        out.mapping = valid_map ? map : 0x1688u;
+        if (mode_tag == 31 && d[7] == NATIVE_RT_SRV_TAG)
+            out.mapping = d[6];
+        return out;
+    }
+    if (mode_tag == 31 || d[7] == NATIVE_RT_SRV_TAG || !(d[2] & 0x80000000u) || !valid_map) {
+        why = "unresolved RT or invalid descriptor";
+        goto rejected;
+    }
+    out.mapping = map;
+    unsigned dx, b, ch;
+    bool bc;
+    if (!native_format((d[1] >> 20) & 511, &dx, &b, &ch, &bc)) {
+        why = "unsupported format";
+        goto rejected;
+    }
+    unsigned w = (((d[2] & 0x3fff) << 2) | (d[1] >> 30)) + 1, h = ((d[2] >> 14) & 0x3fff) + 1;
+    unsigned pitch = (d[4] & 0x1fff) + 1, mode = (d[3] >> 20) & 31, levels = ((d[5] >> 4) & 15) + 1;
+    if (w > 8192 || h > 8192 || first >= levels || (mode != 0 && mode != 2 && mode != 5) ||
+        (!mode && (bc || first || levels != 1)) || (mode == 5 && levels != 1)) {
+        why = "unsupported size, mip chain or tiling";
+        goto rejected;
+    }
+    static const unsigned tw[2][5] = {{16, 16, 8, 8, 4}, {64, 64, 32, 32, 16}},
+                          th[2][5] = {{16, 8, 8, 4, 4}, {64, 32, 32, 16, 16}};
+    unsigned t = mode == 5, bits = (unsigned)__builtin_ctz(b), tile_w = tw[t][bits],
+             tile_h = th[t][bits], tile_bytes = t ? 4096 : 256;
+    uint64_t skip = 0;
+    unsigned sw = w, sh = h, mw = w, mh = h;
+    if (mode)
+        for (unsigned m = 0; m < levels; m++) {
+            unsigned ew = bc ? (mw + 3) / 4 : mw, eh = bc ? (mh + 3) / 4 : mh;
+            if (m == first) {
+                sw = mw;
+                sh = mh;
+            }
+            if (m > first)
+                skip += (uint64_t)((ew + tile_w - 1) / tile_w) * ((eh + tile_h - 1) / tile_h) *
+                        tile_bytes;
+            mw = (mw + 1) / 2;
+            mh = (mh + 1) / 2;
+        }
+    w >>= first;
+    h >>= first;
+    if (!w)
+        w = 1;
+    if (!h)
+        h = 1;
+    struct vulkan_image_desc desc = {.address = va + skip,
+                                     .width = w,
+                                     .height = h,
+                                     .format = dx,
+                                     .levels = 1,
+                                     .layers = 1,
+                                     .samples = 1};
+    unsigned ew = bc ? (w + 3) / 4 : w, eh = bc ? (h + 3) / 4 : h;
+    size_t row = (size_t)ew * b, n = row * eh;
+    if (!n || n > 128u * 1024u * 1024u || skip > UINT64_MAX - va) {
+        why = "texture size overflow";
+        goto rejected;
+    }
+    if (!mode) {
+        if (pitch < w || (d[4] & ~0x1fffu)) {
+            why = "unsupported linear pitch";
+            goto rejected;
+        }
+        size_t source_pitch = (size_t)pitch * b;
+        if (source_pitch * h > 128u * 1024u * 1024u) {
+            why = "linear image too large";
+            goto rejected;
+        }
+        if (dynamic) {
+            out.image =
+                command_segment_dynamic_texture(r, &desc, dev, native_guest_read, va, source_pitch);
+            if (!out.image) {
+                why = "dynamic upload";
+                goto rejected;
+            }
+            return out;
+        }
+        unsigned char *raw = malloc(source_pitch * h);
+        if (!raw) {
+            why = "linear allocation";
+            goto rejected;
+        }
+        if (native_guest_read(dev, va, raw, source_pitch * h))
+            out.image = command_segment_texture(r, &desc, raw, source_pitch * h, source_pitch);
+        free(raw);
+        if (!out.image) {
+            why = "linear read/upload";
+            goto rejected;
+        }
+        return out;
+    }
+    /* Xbox tiling conversion only: retain native compressed blocks, no CPU
+     * color decoding, vertex transforms, rasterization, or image composition. */
+    unsigned storage_w = bc ? (sw + 3) / 4 : sw, storage_h = bc ? (sh + 3) / 4 : sh;
+    size_t columns = (storage_w + tile_w - 1) / tile_w;
+    size_t raw_n = columns * ((storage_h + tile_h - 1) / tile_h) * tile_bytes;
+    if (!raw_n || raw_n > 128u * 1024u * 1024u) {
+        why = "tiled footprint";
+        goto rejected;
+    }
+    unsigned char *raw = malloc(raw_n), *linear = malloc(n);
+    if (raw && linear && native_guest_read(dev, va + skip, raw, raw_n)) {
+        bool ok = true;
+        for (unsigned y = 0; y < eh && ok; y++)
+            for (unsigned x = 0; x < ew; x++) {
+                size_t pos = ((size_t)(y / tile_h) * columns + x / tile_w) * tile_bytes +
+                             ui_tile_offset(mode, b, true, x, y);
+                if (pos > raw_n - b) {
+                    ok = false;
+                    break;
+                }
+                memcpy(linear + (size_t)y * row + (size_t)x * b, raw + pos, b);
+            }
+        if (ok)
+            out.image = command_segment_texture(r, &desc, linear, n, row);
+    }
+    free(raw);
+    free(linear);
+    if (!out.image) {
+        why = "tiled read/detile/upload";
+        goto rejected;
+    }
+    return out;
+rejected:
+    native_texture_rejected(offset, d, why);
+    return out;
+}
+static struct vulkan_image_backing *
+native_view_image(struct xbox_device *dev, uintptr_t handle, bool depth)
+{
+    if (!handle)
+        return NULL;
+    if (depth) {
+        struct software_dsv d;
+        if (!native_guest_read(dev, handle, &d, sizeof(d)) || d.dimension != 3 || d.data[0])
+            return NULL;
+        return device_get_vulkan_image(dev, d.resource_address);
+    }
+    struct software_rtv v;
+    if (!native_guest_read(dev, handle, &v, sizeof(v)) || v.dimension != 4 || v.mip || v.plane)
+        return NULL;
+    return device_get_vulkan_image(dev, v.resource_address);
+}
+static void command_list_record_guest_clear_color(struct xbox_command_list *l,
+                                                  uintptr_t handle,
+                                                  const float *c,
+                                                  uint32_t n,
+                                                  const struct d3d12_rect *rects)
+{
+    if (n && !rects)
+        return;
+    struct xbox_device *dev = (void *)l->base.parent;
+    struct vulkan_image_backing *im = native_view_image(dev, handle, false);
+    if (im) {
+        struct vulkan_command_segment *r = command_list_get_vulkan_segment(l);
+        if (r && !command_segment_clear_color(r, im, c, n, (const struct vulkan_rect *)rects))
+            l->native_error = true;
+        image_backing_release(im);
+    }
+}
+static void command_list_record_guest_clear_depth(struct xbox_command_list *l,
+                                                  uintptr_t handle,
+                                                  uint32_t flags,
+                                                  float depth,
+                                                  uint8_t stencil,
+                                                  uint32_t n,
+                                                  const struct d3d12_rect *rects)
+{
+    struct xbox_device *dev = (void *)l->base.parent;
+    struct vulkan_image_backing *im = native_view_image(dev, handle, true);
+    if (im) {
+        struct vulkan_command_segment *r = command_list_get_vulkan_segment(l);
+        if (r && !command_segment_clear_depth(
+                     r, im, flags, depth, stencil, n, (const struct vulkan_rect *)rects))
+            l->native_error = true;
+        image_backing_release(im);
+    }
+}
+static void native_unknown_shader(const struct xbox_command_list *l)
+{
+    const struct xbox_graphics_pipeline_state *p = ui_cpu_original_graphics(l->pipeline_state);
+    if (!p || !p->parts[2].data || !p->parts[4].data)
+        return;
+    uint64_t ps = shader_blob_hash(p->parts[2].data, p->parts[2].size),
+             vs = shader_blob_hash(p->parts[4].data, p->parts[4].size);
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static struct {
+        uint64_t ps, vs;
+    } seen[128];
+    static unsigned used;
+    pthread_mutex_lock(&lock);
+    unsigned i;
+    for (i = 0; i < used; i++)
+        if (seen[i].ps == ps && seen[i].vs == vs)
+            break;
+    if (i == used && used < 128) {
+        seen[used].ps = ps;
+        seen[used++].vs = vs;
+        fprintf(stderr,
+                "[native-shader] untranslated PS=%016llx/%zu VS=%016llx/%zu topology=%u stride=%u "
+                "RTVs=%u viewport=%gx%g\n",
+                (unsigned long long)ps,
+                p->parts[2].size,
+                (unsigned long long)vs,
+                p->parts[4].size,
+                l->primitive_topology,
+                l->graphics.vertex_buffers[0].stride_or_format,
+                l->graphics.render_target_count,
+                l->graphics.viewports[0].width,
+                l->graphics.viewports[0].height);
+    }
+    pthread_mutex_unlock(&lock);
+}
+/* The Bink transfer curve is not yet fully recovered. This correction is
+ * local to video pixels, before scene linearization, and preserves black
+ * and white. 1.0 disables it. Larger values reduce midtone brightness. */
+static float video_gamma = 1.0f;
+static pthread_once_t video_gamma_once = PTHREAD_ONCE_INIT;
+
+static void initialize_video_gamma(void)
+{
+    const char *value = getenv("LOADER_VIDEO_GAMMA");
+    if (!value || !*value)
+        return;
+    char *end;
+    float gamma = strtof(value, &end);
+    if (*end || !isfinite(gamma) || gamma < 0.1f || gamma > 4.0f) {
+        fprintf(stderr, "[video] invalid LOADER_VIDEO_GAMMA; using 1.0\n");
+        return;
+    }
+    video_gamma = gamma;
+}
+
+static float video_gamma_exponent(void)
+{
+    pthread_once(&video_gamma_once, initialize_video_gamma);
+    return video_gamma;
+}
+
+static void command_list_record_guest_draw(struct xbox_command_list *list,
+                                           bool indexed,
+                                           uint32_t count,
+                                           uint32_t instances,
+                                           uint32_t first,
+                                           int32_t base,
+                                           uint32_t first_instance)
+{
+    enum ui_cpu_shader_id shader = ui_cpu_identify(list->pipeline_state);
+    const struct discovery_graphics_state *graphics = &list->graphics;
+    const struct discovery_buffer_view *vertex_buffer = &graphics->vertex_buffers[0],
+                                       *index_buffer = &graphics->index_buffer;
+    const struct discovery_root_binding *binding = &graphics->graphics[0];
+    struct xbox_device *device = (void *)list->base.parent;
+    const char *failure_reason = "untranslated shader";
+    struct vulkan_draw_parameters draw = {.mode = (unsigned)shader,
+                                          .blend = ui_pipeline_blend(list->pipeline_state),
+                                          .topology = list->primitive_topology,
+                                          .stride = vertex_buffer->stride_or_format,
+                                          .indexed = indexed,
+                                          .count = count,
+                                          .instances = instances,
+                                          .first = first,
+                                          .first_instance = first_instance,
+                                          .base = base,
+                                          .index_format = index_buffer->stride_or_format};
+    if (!count || !instances || list->closed || list->desc.type != 0)
+        return;
+    if (!shader) {
+        native_unknown_shader(list);
+        goto out;
+    }
+    if (graphics->render_target_count > 1) {
+        failure_reason = "multiple render targets not yet translated";
+        goto out;
+    }
+    failure_reason = "render target or viewport";
+    if (!graphics->render_target_count || !graphics->viewport_count)
+        goto out;
+    draw.target = native_view_image(device, graphics->render_targets[0], false);
+    if (!draw.target)
+        goto out;
+    const struct discovery_viewport *vp = &graphics->viewports[0];
+    if (!isfinite(vp->x) || !isfinite(vp->y) || !isfinite(vp->min_depth) ||
+        !isfinite(vp->max_depth) || !isfinite(vp->width) || !isfinite(vp->height) ||
+        vp->width < 1 || vp->height < 1 || vp->width > 16384 || vp->height > 16384)
+        goto out;
+    draw.viewport =
+        (struct vulkan_viewport){vp->x, vp->y, vp->width, vp->height, vp->min_depth, vp->max_depth};
+    draw.scissor = (struct vulkan_rect){
+        0, 0, (int32_t)ceilf(vp->x + vp->width), (int32_t)ceilf(vp->y + vp->height)};
+    if (graphics->scissor_count)
+        memcpy(&draw.scissor, graphics->scissors, sizeof(draw.scissor));
+    failure_reason = "unsupported topology or input layout";
+    if (draw.topology == 17 && !indexed && count == 3) {
+        draw.rect = true;
+        draw.topology = 5;
+    }
+    if (draw.topology < 1 || draw.topology > 5)
+        goto out;
+    if (indexed) {
+        unsigned b = index_buffer->stride_or_format == 57   ? 2
+                     : index_buffer->stride_or_format == 42 ? 4
+                                                            : 0;
+        if (!graphics->has_index_buffer || !b || (uint64_t)first + count > index_buffer->size / b)
+            goto out;
+    }
+    unsigned stride = shader == UI_CPU_VECTOR_BATCHED || shader == UI_CPU_VECTOR_SINGLE  ? 16
+                      : shader == UI_CPU_TEXTURE_ALPHA                                   ? 20
+                      : shader == UI_CPU_TEXTURE_RGBA || shader == UI_CPU_TEXTURE_DITHER ? 12
+                                                                                         : 24;
+    if (shader != UI_CPU_STREAM_CLEAR &&
+        (vertex_buffer->stride_or_format != stride || !vertex_buffer->size ||
+         vertex_buffer->size > 64u * 1024u * 1024u ||
+         (!indexed && (uint64_t)first + count > vertex_buffer->size / stride)))
+        goto out;
+    failure_reason = "native command recording";
+    struct vulkan_command_segment *segment = command_list_get_vulkan_segment(list);
+    if (!segment)
+        goto out;
+    uint64_t table = binding->address;
+    uint64_t constant_address;
+    size_t constant_size;
+    failure_reason = "guest vertex/index upload";
+    if (shader == UI_CPU_STREAM_CLEAR) {
+        uint32_t h[4];
+        if (indexed || count != 3 || first || binding->kind != DISCOVERY_ROOT_SRV ||
+            !native_guest_read(device, table, h, sizeof(h)) || (h[0] & 15) != 3 || (h[3] & 15) != 4)
+            goto out;
+        draw.position_stride = (h[0] >> 3) & 60;
+        draw.position_offset = (h[0] >> 7) & 0x1fffffc;
+        draw.color_offset = (h[3] >> 7) & 0x1fffffc;
+        if (draw.position_stride < 12 || draw.position_offset > 65536 || draw.color_offset > 65536)
+            goto out;
+        size_t bytes = draw.position_offset + 2 * draw.position_stride + 12;
+        if (bytes < draw.color_offset + 16)
+            bytes = draw.color_offset + 16;
+        draw.vb = command_segment_upload_guest(segment, device, native_guest_read, table, bytes);
+        draw.constants = command_segment_upload(segment, 16);
+        draw.blend = 2;
+    } else {
+        if (binding->kind != DISCOVERY_ROOT_TABLE || !table)
+            goto out;
+        draw.vb = command_segment_upload_guest(
+            segment, device, native_guest_read, vertex_buffer->address, vertex_buffer->size);
+        if (indexed)
+            draw.ib = command_segment_upload_guest(
+                segment, device, native_guest_read, index_buffer->address, index_buffer->size);
+        failure_reason = "replacement shader bindings";
+        switch (shader) {
+        case UI_CPU_VECTOR_BATCHED:
+        case UI_CPU_VECTOR_SINGLE:
+            if (!native_cb_desc(device, table, 0, &constant_address, &constant_size))
+                goto out;
+            if (shader == UI_CPU_VECTOR_SINGLE)
+                constant_size = 64;
+            else {
+                if (constant_size < 64)
+                    goto out;
+                if (constant_size > 16384)
+                    constant_size = 16384;
+            }
+            draw.constants = command_segment_upload_guest(
+                segment, device, native_guest_read, constant_address, constant_size);
+            draw.cb_bytes = (unsigned)constant_size;
+            break;
+        case UI_CPU_TEXTURE_RGBA:
+        case UI_CPU_TEXTURE_ALPHA:
+        case UI_CPU_TEXTURE_DITHER: {
+            unsigned constant_offset = shader == UI_CPU_TEXTURE_DITHER ? 64 : 32,
+                     texture_offset = shader == UI_CPU_TEXTURE_DITHER ? 32 : 0;
+            failure_reason = "textured UI constant descriptor";
+            if (!native_cb_desc(device, table, constant_offset, &constant_address, &constant_size))
+                goto out;
+            constant_size = shader == UI_CPU_TEXTURE_ALPHA ? 64 : 96;
+            draw.constants = command_segment_upload_guest(
+                segment, device, native_guest_read, constant_address, constant_size);
+            draw.cb_bytes = (unsigned)constant_size;
+            failure_reason = "textured UI source SRV";
+            draw.textures[0] = native_texture(segment, device, table, texture_offset, false);
+            if (!draw.textures[0].image)
+                goto out;
+            break;
+        }
+        case UI_CPU_TINT:
+            draw.constants = command_segment_upload(segment, 16);
+            if (!draw.constants.va ||
+                !native_cb_part(segment, device, table, 0, 32, draw.constants.cpu, 16, false))
+                goto out;
+            break;
+        case UI_CPU_TEXTURE_MODULATE:
+        case UI_CPU_TEXTURE_SRGB:
+        case UI_CPU_BINK: {
+            bool video = shader == UI_CPU_BINK;
+            unsigned view_offset = video ? 160 : 64;
+            if (video) {
+                const char *linearize = getenv("LOADER_VIDEO_LINEARIZE");
+                draw.video_linearize = !linearize || strcmp(linearize, "0") != 0;
+                draw.video_gamma = video_gamma_exponent();
+                static atomic_bool logged;
+                if (!atomic_exchange(&logged, true))
+                    fprintf(stderr,
+                            "[video] gamma exponent=%.3f, linearize=%d\n",
+                            draw.video_gamma,
+                            draw.video_linearize);
+            }
+            if (video) { /* Locate the table used by the three known Bink planes. */
+                bool found = false;
+                for (unsigned i = 0; i < DISCOVERY_ROOT_SLOTS; i++)
+                    if (graphics->graphics[i].kind == DISCOVERY_ROOT_TABLE) {
+                        uint32_t td[32];
+                        uint64_t a = graphics->graphics[i].address;
+                        if (native_guest_read(device, a, td, sizeof(td)) &&
+                            ((td[9] >> 20) & 511) == 1 && ((td[17] >> 20) & 511) == 1 &&
+                            ((td[25] >> 20) & 511) == 1 && (td[11] >> 28) == 9 &&
+                            (td[19] >> 28) == 9 && (td[27] >> 28) == 9) {
+                            table = a;
+                            found = true;
+                            break;
+                        }
+                    }
+                if (!found)
+                    goto out;
+            }
+            failure_reason = "replacement transform upload";
+            draw.constants = command_segment_upload(segment, 256);
+            if (!draw.constants.va)
+                goto out;
+            failure_reason = "replacement object transform CB";
+            if (!native_cb_part(segment, device, table, 0, 0, draw.constants.cpu, 64, true))
+                goto out;
+            failure_reason = "replacement view transform CB";
+            if (!native_cb_part(segment,
+                                device,
+                                table,
+                                view_offset,
+                                0x160,
+                                (char *)draw.constants.cpu + 64,
+                                64,
+                                false))
+                goto out;
+            failure_reason = "replacement video bindings";
+            if (video) {
+                if (!native_cb_part(segment,
+                                    device,
+                                    table,
+                                    192,
+                                    0,
+                                    (char *)draw.constants.cpu + 128,
+                                    64,
+                                    false) ||
+                    !native_cb_part(segment,
+                                    device,
+                                    table,
+                                    192,
+                                    0x60,
+                                    (char *)draw.constants.cpu + 224,
+                                    16,
+                                    false) ||
+                    !native_cb_part(segment,
+                                    device,
+                                    table,
+                                    192,
+                                    0x80,
+                                    (char *)draw.constants.cpu + 240,
+                                    4,
+                                    false))
+                    goto out;
+                draw.textures[0] = native_texture(segment, device, table, 64, true);
+                draw.textures[1] = native_texture(segment, device, table, 96, true);
+                draw.textures[2] = native_texture(segment, device, table, 32, true);
+                if (!draw.textures[0].image || !draw.textures[1].image || !draw.textures[2].image)
+                    goto out;
+            } else {
+                failure_reason = "replacement compositing source SRV (table+0x20)";
+                draw.textures[0] = native_texture(segment, device, table, 32, false);
+                if (!draw.textures[0].image)
+                    goto out;
+            }
+            break;
+        }
+        case UI_CPU_STREAM_CALIBRATION:
+            draw.constants = command_segment_upload(segment, 16);
+            if (!draw.constants.va ||
+                !native_cb_part(segment, device, table, 64, 0x30, draw.constants.cpu, 16, false))
+                goto out;
+            draw.textures[0] = native_texture(segment, device, table, 0, false);
+            draw.textures[1] = native_texture(segment, device, table, 32, false);
+            if (!draw.textures[0].image || !draw.textures[1].image)
+                goto out;
+            draw.blend = 2;
+            break;
+        default:
+            goto out;
+        }
+    }
+    failure_reason = "native GPU draw";
+    if (!draw.vb.va || !draw.constants.va || (indexed && !draw.ib.va) ||
+        !vulkan_record_draw(segment, &draw))
+        goto out;
+    failure_reason = NULL;
+    static atomic_uint draws;
+    unsigned n = atomic_fetch_add(&draws, 1) + 1;
+    if (n <= 8 || !(n & (n - 1)))
+        fprintf(stderr,
+                "[native] recorded guest draw shader=%u indexed=%d count=%u (%u total)\n",
+                shader,
+                indexed,
+                count,
+                n);
+out:
+    if (failure_reason)
+        native_skip(shader, failure_reason);
+    image_backing_release(draw.target);
+    image_backing_release(draw.depth);
+    for (unsigned i = 0; i < 3; i++)
+        image_backing_release(draw.textures[i].image);
+}
 
 static struct xbox_device *host_create_device(void)
 {
-    if(!ng_init(false))return NULL;
-    struct xbox_device *device = (struct xbox_device *)
-        com_create(sizeof(*device), "Device", device_iid, NULL, false);
+    if (!vulkan_initialize())
+        return NULL;
+    struct xbox_device *device =
+        (struct xbox_device *)com_create(sizeof(*device), "Device", device_iid, NULL, false);
     if (device == NULL)
         return NULL;
 
-    device->base.destroy = device_destroy_page_mappings;
+    if (pthread_mutex_init(&device->resource_lock, NULL) != 0) {
+        com_release(&device->base);
+        return NULL;
+    }
+
+    device->vulkan = &vulkan;
+    device->base.destroy = device_destroy;
     atomic_init(&device->debug_flags, 0);
     COM_METHOD(&device->base, 7, device_get_node_count);
     COM_METHOD(&device->base, 10, device_create_graphics_pso_pc);
@@ -6324,11 +10694,9 @@ static struct xbox_device *host_create_device(void)
  */
 static int32_t PE_MS_ABI D3D12ConfigureVirtualMemoryX(void *configuration)
 {
-    log_dbg(
-        "D3D12ConfigureVirtualMemoryX: caller=%p configuration=%p",
-        __builtin_return_address(0),
-        configuration
-    );
+    log_dbg("D3D12ConfigureVirtualMemoryX: caller=%p configuration=%p",
+            __builtin_return_address(0),
+            configuration);
 
     return S_OK;
 }
@@ -6339,23 +10707,20 @@ static int32_t PE_MS_ABI D3D12ConfigureVirtualMemoryX(void *configuration)
  * Currently provides COM object identity, reference counting,
  * and identifiable sentinels for unimplemented virtual methods.
  *
- * No actual GPU device or rendering backend is created yet.
+ * Supported graphics calls record Vulkan commands on the host device.
  */
-static int32_t PE_MS_ABI D3D12XboxCreateDevice(
-    void *adapter,
-    const void *parameters,
-    const uint8_t *iid,
-    void **out)
+static int32_t PE_MS_ABI D3D12XboxCreateDevice(void *adapter,
+                                               const void *parameters,
+                                               const uint8_t *iid,
+                                               void **out)
 {
-    log_info(
-        "D3D12XboxCreateDevice: caller=%p "
-        "adapter=%p parameters=%p iid=%p out=%p",
-        __builtin_return_address(0),
-        adapter,
-        (const void *)parameters,
-        (const void *)iid,
-        (void *)out
-    );
+    log_info("D3D12XboxCreateDevice: caller=%p "
+             "adapter=%p parameters=%p iid=%p out=%p",
+             __builtin_return_address(0),
+             adapter,
+             (const void *)parameters,
+             (const void *)iid,
+             (void *)out);
 
     if (out == NULL)
         PATCH_RETURN_ERROR(E_POINTER);
@@ -6381,9 +10746,16 @@ static int32_t PE_MS_ABI D3D12XboxCreateDevice(
 }
 
 static const struct iat_patch_export exports[] = {
-    IAT_PATCH_EXPORT("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX", D3D12ConfigureVirtualMemoryX, IAT_PATCH_STUB),
-    IAT_PATCH_EXPORT("d3d12_xs.dll", "D3D12XboxCreateDevice", D3D12XboxCreateDevice, IAT_PATCH_PARTIAL),
-    IAT_PATCH_EXPORT("d3d12_xs.dll", "D3D12SerializeVersionedRootSignature", serialize_versioned_root_signature, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("d3d12_xs.dll",
+                     "D3D12ConfigureVirtualMemoryX",
+                     D3D12ConfigureVirtualMemoryX,
+                     IAT_PATCH_STUB),
+    IAT_PATCH_EXPORT(
+        "d3d12_xs.dll", "D3D12XboxCreateDevice", D3D12XboxCreateDevice, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("d3d12_xs.dll",
+                     "D3D12SerializeVersionedRootSignature",
+                     serialize_versioned_root_signature,
+                     IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };
 

@@ -566,7 +566,7 @@ static struct guest_window *find_present_window(void)
     return NULL;
 }
 
-/* SDL operations stay on the host main thread; WSI uses the vkd3d VkDevice. */
+/* SDL operations stay on the host main thread; WSI uses the native Vulkan device. */
 struct vulkan_extensions_request { const char *const *names; uint32_t count; };
 static void host_vulkan_extensions(void *arg)
 {
