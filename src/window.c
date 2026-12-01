@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <math.h>
 #include <unistd.h>
 
 #include <SDL3/SDL.h>
@@ -99,6 +100,15 @@ static void window_pump(void *userdata)
 {
     (void)userdata;
     SDL_PumpEvents();
+
+    /* PeekMessageA is still a stub: closing a native SDL window must
+     * terminate the loader rather than leave the guest running headless.
+     * Do not run exit handlers while guest/decoder workers may be blocked
+     * on the host main thread. The OS reclaims process resources. */
+    if (SDL_HasEvent(SDL_EVENT_QUIT) ||
+        SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED))
+        _Exit(EXIT_SUCCESS);
+
     SDL_Window *focus = SDL_GetKeyboardFocus();
     SDL_WindowID id = focus ? SDL_GetWindowID(focus) : 0;
     if (id != pad_focus) {
@@ -255,10 +265,18 @@ static uint16_t PE_MS_ABI RegisterClassExA(
 #define WIN_WS_CAPTION    0x00c00000u
 #define WIN_CW_USEDEFAULT INT32_MIN
 
+struct debug_video_texture {
+    SDL_Texture *texture;
+    SDL_PixelFormat format;
+    SDL_Colorspace colorspace;
+    int width, height;
+};
+
 struct guest_window {
     SDL_Window *native;
     SDL_WindowID id;
     SDL_Renderer *renderer;
+    struct debug_video_texture video_textures[UI_DEBUG_MAX_VIDEO_DRAWS];
 
     struct window_class *window_class;
     pthread_t owner;
@@ -576,99 +594,212 @@ static bool ensure_window_renderer(struct guest_window *window)
     return true;
 }
 
+/* Keep ordinary UI geometry and video presentation on SDL. */
+static void render_debug_ui(SDL_Renderer *renderer,const struct ui_debug_vertex *vertices,
+    size_t count, const SDL_FRect *viewport)
+{
+    if (!count) return;
+    SDL_Vertex *v=malloc(count*sizeof(*v));
+    if (!v) return;
+    for (size_t i=0;i<count;++i) {
+        v[i].position.x=viewport->x+vertices[i].x*viewport->w;
+        v[i].position.y=viewport->y+vertices[i].y*viewport->h;
+        v[i].color=(SDL_FColor){vertices[i].r,vertices[i].g,vertices[i].b,vertices[i].a};
+        v[i].tex_coord=(SDL_FPoint){0,0};
+    }
+    if (!SDL_RenderGeometry(renderer,NULL,v,(int)count,NULL,0))
+        log_err("Present: SDL_RenderGeometry failed: %s",SDL_GetError());
+    free(v);
+}
+
+/* SDL's native planar texture shader supports standard YCbCr matrices,
+ * not arbitrary guest shader arithmetic. Match the captured matrix instead
+ * of selecting the default (JPEG/full-range) texture colorspace blindly. */
+static SDL_Colorspace debug_video_colorspace(const struct ui_debug_yuv_draw *draw,
+                                             double *error)
+{
+    static const struct {
+        double kr, kb;
+        SDL_Colorspace limited, full;
+    } candidates[] = {
+        {0.2126, 0.0722, SDL_COLORSPACE_BT709_LIMITED, SDL_COLORSPACE_BT709_FULL},
+        {0.2990, 0.1140, SDL_COLORSPACE_BT601_LIMITED, SDL_COLORSPACE_BT601_FULL},
+        {0.2627, 0.0593, SDL_COLORSPACE_BT2020_LIMITED, SDL_COLORSPACE_BT2020_FULL},
+    };
+    SDL_Colorspace best = SDL_COLORSPACE_BT709_LIMITED;
+    double best_error = 1e100;
+    for (size_t n = 0; n < sizeof(candidates)/sizeof(candidates[0]); ++n) {
+        double kr = candidates[n].kr, kb = candidates[n].kb, kg = 1.0-kr-kb;
+        for (unsigned full = 0; full < 2; ++full) {
+            double ys = full ? 1.0 : 255.0/219.0;
+            double cs = full ? 1.0 : 255.0/224.0;
+            double y0 = full ? 0.0 : 16.0/255.0;
+            double cr[3] = {2*(1-kr)*cs, -2*kr*(1-kr)/kg*cs, 0};
+            double cb[3] = {0, -2*kb*(1-kb)/kg*cs, 2*(1-kb)*cs};
+            double e = 0;
+            for (unsigned i = 0; i < 3; ++i) {
+                double offset = -y0*ys - (128.0/255.0)*(cr[i]+cb[i]);
+                e += fabs(draw->coeff[0][i]-cr[i]);
+                e += fabs(draw->coeff[1][i]-cb[i]);
+                e += fabs(draw->coeff[2][i]-offset);
+                e += fabs(draw->coeff[3][i]-ys);
+            }
+            if (e < best_error) {
+                best_error = e;
+                best = full ? candidates[n].full : candidates[n].limited;
+            }
+        }
+    }
+    *error = best_error;
+    return best;
+}
+
+/* Do not let SDL silently emulate unsupported YUV formats with CPU RGB
+ * conversion. The native OpenGL renderer supports planar IYUV/YV12. */
+static SDL_PixelFormat debug_video_native_format(SDL_Renderer *renderer)
+{
+    const char *name = SDL_GetRendererName(renderer);
+    if (!name || !strcmp(name, "software")) return SDL_PIXELFORMAT_UNKNOWN;
+    const SDL_PixelFormat *formats = SDL_GetPointerProperty(
+        SDL_GetRendererProperties(renderer), SDL_PROP_RENDERER_TEXTURE_FORMATS_POINTER, NULL);
+    if (!formats) return SDL_PIXELFORMAT_UNKNOWN;
+    SDL_PixelFormat fallback = SDL_PIXELFORMAT_UNKNOWN;
+    for (; *formats != SDL_PIXELFORMAT_UNKNOWN; ++formats) {
+        if (*formats == SDL_PIXELFORMAT_IYUV) return *formats;
+        if (*formats == SDL_PIXELFORMAT_YV12) fallback = *formats;
+    }
+    return fallback;
+}
+
+static bool render_debug_yuv(struct guest_window *window, size_t slot,
+    const struct ui_debug_yuv_draw *draw, const SDL_FRect *viewport)
+{
+    SDL_Renderer *renderer = window->renderer;
+    struct debug_video_texture *cache = &window->video_textures[slot];
+    const struct ui_debug_atlas *y = &draw->planes[0], *u = &draw->planes[1], *v = &draw->planes[2];
+    if (!y->pixels || !u->pixels || !v->pixels || y->width <= 0 || y->height <= 0 ||
+        y->pitch < y->width || u->pitch < u->width || v->pitch < v->width ||
+        u->width*2 != y->width || u->height*2 != y->height ||
+        u->width != v->width || u->height != v->height) return false;
+    double error;
+    SDL_Colorspace colorspace = debug_video_colorspace(draw, &error);
+    static bool warned_approx;
+    if (!warned_approx && (error > 0.02 || draw->lut_omitted || fabsf(draw->min_y)>1e-5f ||
+        fabsf(draw->uv_scale[0]-draw->uv_scale[2])>1e-5f ||
+        fabsf(draw->uv_scale[1]-draw->uv_scale[3])>1e-5f)) {
+        warned_approx = true;
+        log_info("SDL standard YUV approximation: custom matrix/LUT/clamp/UV not fully reproduced (matrix error %.4f)", error);
+    }
+    SDL_PixelFormat format = debug_video_native_format(renderer);
+    if (format == SDL_PIXELFORMAT_UNKNOWN) {
+        static bool warned;
+        if (!warned) { warned = true; log_info("SDL renderer %s lacks native planar YUV; try SDL_RENDER_DRIVER=opengl", SDL_GetRendererName(renderer) ? SDL_GetRendererName(renderer) : "unknown"); }
+        return false;
+    }
+    if (!cache->texture || cache->width != y->width || cache->height != y->height ||
+        cache->colorspace != colorspace || cache->format != format) {
+        SDL_PropertiesID props = SDL_CreateProperties();
+        if (!props) return false;
+        bool ok = SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, format) &&
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STREAMING) &&
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, y->width) &&
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, y->height) &&
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, colorspace);
+        SDL_Texture *texture = ok ? SDL_CreateTextureWithProperties(renderer, props) : NULL;
+        SDL_DestroyProperties(props);
+        if (!texture) return false;
+        if (!SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND) ||
+            !SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR)) {
+            SDL_DestroyTexture(texture);
+            return false;
+        }
+        if (cache->texture) SDL_DestroyTexture(cache->texture);
+        *cache = (struct debug_video_texture){texture, format, colorspace, y->width, y->height};
+        log_info("native SDL YUV: renderer=%s texture=%dx%d colorspace=%#x",
+            SDL_GetRendererName(renderer), y->width, y->height, (unsigned)colorspace);
+    }
+    /* API takes semantic Y,U,V order for both IYUV and YV12. SDL handles
+     * pitches and native plane storage. There is no host RGB framebuffer. */
+    if (!SDL_UpdateYUVTexture(cache->texture, NULL, y->pixels, y->pitch,
+                              u->pixels, u->pitch, v->pixels, v->pitch)) return false;
+    SDL_Vertex vertices[4];
+    static const int indices[6] = {0,1,2,2,1,3};
+    for (unsigned i = 0; i < 4; ++i) {
+        const struct ui_debug_yuv_vertex *p = &draw->vertices[i];
+        vertices[i].position = (SDL_FPoint){viewport->x+p->x*viewport->w, viewport->y+p->y*viewport->h};
+        vertices[i].color = (SDL_FColor){p->color[0],p->color[1],p->color[2],p->color[3]};
+        vertices[i].tex_coord = (SDL_FPoint){p->u*draw->uv_scale[0],p->v*draw->uv_scale[1]};
+    }
+    /* The captured movie quad has constant clip W, so SDL's affine UV
+     * interpolation is sufficient. Arbitrary perspective is not emulated. */
+    SDL_Rect clip = {(int)ceilf(viewport->x),(int)ceilf(viewport->y),
+                     (int)floorf(viewport->x+viewport->w)-(int)ceilf(viewport->x),
+                     (int)floorf(viewport->y+viewport->h)-(int)ceilf(viewport->y)};
+    SDL_Rect previous;
+    bool clipped = SDL_RenderClipEnabled(renderer);
+    if (clipped && !SDL_GetRenderClipRect(renderer, &previous)) return false;
+    if (!SDL_SetRenderClipRect(renderer, &clip)) return false;
+    bool ok = SDL_RenderGeometry(renderer, cache->texture, vertices, 4, indices, 6);
+    if (!SDL_SetRenderClipRect(renderer, clipped ? &previous : NULL)) return false;
+    return ok;
+}
+
 static void host_present_debug(void *userdata)
 {
     (void)userdata;
-
-    struct guest_window *window = find_present_window();
-    if (window == NULL)
-        return;
-
-    struct ui_debug_vertex *vertices = NULL;
-    size_t count = 0;
-    bool ready = guest_window_take_ui_frame(&vertices, &count);
-
+    struct guest_window *window=find_present_window();
+    if (!window) return;
+    struct ui_debug_frame frame;
+    if (!guest_window_take_debug_frame(&frame)) return;
     static unsigned frames;
-    unsigned hit = ++frames;
-    bool report = hit <= 8 || !(hit & (hit - 1));
-    if (report)
-        log_info("UI preview SDL: ready=%d vertices=%zu", ready, count);
-    if (!ready) {
-        free(vertices);
-        return;
+    unsigned hit=++frames;
+    bool report=hit<=8||!(hit&(hit-1));
+    if (!ensure_window_renderer(window)) goto out;
+    if (!SDL_SetRenderDrawColor(window->renderer,0,0,0,255)||!SDL_RenderClear(window->renderer)) {
+        log_err("Present: SDL clear failed: %s",SDL_GetError()); goto out;
     }
-
-    if (!ensure_window_renderer(window)) {
-        free(vertices);
-        return;
+    int width=0,height=0;
+    if (!SDL_GetWindowSizeInPixels(window->native,&width,&height)||width<=0||height<=0) goto out;
+    float w=(float)width,h=(float)height;
+    if (w*9>h*16) w=h*16/9; else h=w*9/16;
+    SDL_FRect viewport={((float)width-w)*0.5f,((float)height-h)*0.5f,w,h};
+    size_t cursor=0;
+    size_t rendered_video=0;
+    for (size_t i=0;i<frame.video_count;++i) {
+        const struct ui_debug_yuv_draw *draw=&frame.video[i];
+        size_t before=draw->ui_before;
+        if (before<cursor||before>frame.count||before%3) continue;
+        if (before>cursor) render_debug_ui(window->renderer,frame.vertices+cursor,before-cursor,&viewport);
+        if (!render_debug_yuv(window,i,draw,&viewport)) {
+            static bool reported;
+            if (!reported) { reported = true; log_info("SDL YUV presentation failed: %s",SDL_GetError()); }
+        } else {
+            ++rendered_video;
+        }
+        cursor=before;
     }
-
-    if (!SDL_SetRenderDrawColor(window->renderer, 0, 0, 0, 255) ||
-        !SDL_RenderClear(window->renderer)) {
-        log_err("Present: SDL clear failed: %s", SDL_GetError());
-        free(vertices);
-        return;
+    if (frame.count>cursor) render_debug_ui(window->renderer,frame.vertices+cursor,frame.count-cursor,&viewport);
+    if (!SDL_RenderPresent(window->renderer)) log_err("Present: SDL_RenderPresent failed: %s",SDL_GetError());
+    else {
+        /* Only log transitions, not every video frame. Empty captures are
+         * not proof that the guest deliberately rendered black. */
+        static int previous_kind = -1;
+        static Uint64 previous_ticks;
+        const int kind = rendered_video ? 2 : frame.video_count ? 3 : frame.count ? 1 : 0;
+        const Uint64 now = SDL_GetTicks();
+        if (kind != previous_kind) {
+            static const char *const names[] = {"empty", "UI", "video", "video not rendered"};
+            log_info("SDL present transition: %s -> %s after %llu ms, tick=%llu ms, vertices=%zu captured_video=%zu rendered_video=%zu",
+                     previous_kind < 0 ? "initial" : names[previous_kind], names[kind],
+                     (unsigned long long)(previous_kind < 0 ? 0 : now - previous_ticks),
+                     (unsigned long long)now, frame.count, frame.video_count, rendered_video);
+            previous_kind = kind;
+            previous_ticks = now;
+        }
+        if (report) log_info("UI preview SDL: presented %zu vertices and %zu YUV draws",frame.count,frame.video_count);
     }
-
-    if (count != 0) {
-        int width = 0;
-        int height = 0;
-
-        if (!SDL_GetWindowSizeInPixels(window->native, &width, &height)) {
-            log_err("Present: SDL_GetWindowSizeInPixels failed: %s",
-                    SDL_GetError());
-            free(vertices);
-            return;
-        }
-
-        if (width <= 0 || height <= 0) {
-            free(vertices);
-            return;
-        }
-        /* Fit the original 16:9 viewport into the host window. */
-        float w = (float)width, h = (float)height;
-        if (w * 9.0f > h * 16.0f) w = h * 16.0f / 9.0f;
-        else h = w * 9.0f / 16.0f;
-        float ox = ((float)width - w) * 0.5f;
-        float oy = ((float)height - h) * 0.5f;
-        SDL_Vertex *render_vertices =
-            malloc(count * sizeof(*render_vertices));
-
-        if (render_vertices == NULL) {
-            log_err("Present: out of memory for %zu UI vertices", count);
-            free(vertices);
-            return;
-        }
-
-        for (size_t i = 0; i < count; ++i) {
-            render_vertices[i].position.x = ox + vertices[i].x * w;
-            render_vertices[i].position.y = oy + vertices[i].y * h;
-            render_vertices[i].color.r = vertices[i].r;
-            render_vertices[i].color.g = vertices[i].g;
-            render_vertices[i].color.b = vertices[i].b;
-            render_vertices[i].color.a = vertices[i].a;
-            render_vertices[i].tex_coord.x = 0.0f;
-            render_vertices[i].tex_coord.y = 0.0f;
-        }
-
-        if (!SDL_RenderGeometry(window->renderer,
-                                NULL,
-                                render_vertices,
-                                (int)count,
-                                NULL,
-                                0)) {
-            log_err("Present: SDL_RenderGeometry failed: %s",
-                    SDL_GetError());
-        }
-
-        free(render_vertices);
-    }
-
-    if (!SDL_RenderPresent(window->renderer))
-        log_err("Present: SDL_RenderPresent failed: %s", SDL_GetError());
-    else if (report)
-        log_info("UI preview SDL: presented %zu vertices", count);
-    free(vertices);
+out:
+    ui_debug_frame_free(&frame);
 }
 
 void guest_window_present_debug(void)

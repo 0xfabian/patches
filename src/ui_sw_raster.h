@@ -193,4 +193,71 @@ static inline bool ui_sw_render(struct ui_sw_surface *s,const struct ui_debug_ve
     }
     return true;
 }
+/* Debug-only YUV shader. The destination is straight-alpha ARGB8888, so
+ * SDL can composite the video in the original draw order. No GPU readback. */
+static inline void ui_sw_yuv_pixel(const struct ui_debug_yuv_draw *d,
+    float u,float v,const float color[4],uint32_t *pixel)
+{
+    float y=fmaxf(d->min_y,ui_sw_sample_r8(&d->planes[0],u*d->uv_scale[0],v*d->uv_scale[1]));
+    float cb=ui_sw_sample_r8(&d->planes[1],u*d->uv_scale[2],v*d->uv_scale[3]);
+    float cr=ui_sw_sample_r8(&d->planes[2],u*d->uv_scale[2],v*d->uv_scale[3]);
+    unsigned c[3];
+    for (unsigned i=0;i<3;++i) {
+        float rgb=fmaf(d->coeff[3][i],y,d->coeff[2][i]);
+        rgb=fmaf(d->coeff[0][i],cr,rgb);
+        rgb=fmaf(d->coeff[1][i],cb,rgb)*color[i];
+        c[i]=ui_sw_byte(isfinite(rgb)?rgb:0);
+    }
+    /* The captured shader may apply a 3D LUT here. Not implemented. */
+    *pixel=(ui_sw_byte(color[3])<<24)|(c[0]<<16)|(c[1]<<8)|c[2];
+}
+
+static inline float ui_sw_yuv_edge(const struct ui_debug_yuv_vertex *a,
+    const struct ui_debug_yuv_vertex *b,float x,float y)
+{ return (b->x-a->x)*(y-a->y)-(b->y-a->y)*(x-a->x); }
+
+static inline void ui_sw_yuv_triangle(struct ui_sw_surface *s,
+    const struct ui_debug_yuv_draw *d,unsigned i,unsigned j,unsigned k)
+{
+    const struct ui_debug_yuv_vertex *a=d->vertices+i,*b=d->vertices+j,*c=d->vertices+k;
+    float area=ui_sw_yuv_edge(a,b,c->x,c->y);
+    if (!isfinite(area)||fabsf(area)<1e-12f) return;
+    int x0=(int)floorf(ui_sw_clamp(fminf(a->x,fminf(b->x,c->x)),0,1)*s->width);
+    int x1=(int)ceilf(ui_sw_clamp(fmaxf(a->x,fmaxf(b->x,c->x)),0,1)*s->width);
+    int y0=(int)floorf(ui_sw_clamp(fminf(a->y,fminf(b->y,c->y)),0,1)*s->height);
+    int y1=(int)ceilf(ui_sw_clamp(fmaxf(a->y,fmaxf(b->y,c->y)),0,1)*s->height);
+    float dx=1.0f/s->width,dy=1.0f/s->height,inv=1.0f/area;
+    for (int y=y0;y<y1;++y) {
+        float py=(y+0.5f)*dy;
+        for (int x=x0;x<x1;++x) {
+            float px=(x+0.5f)*dx;
+            float p=ui_sw_yuv_edge(b,c,px,py)*inv;
+            float q=ui_sw_yuv_edge(c,a,px,py)*inv;
+            float t=ui_sw_yuv_edge(a,b,px,py)*inv;
+            if (p<-1e-7f||q<-1e-7f||t<-1e-7f) continue;
+            p*=a->inv_w; q*=b->inv_w; t*=c->inv_w;
+            float denom=p+q+t;
+            if (!isfinite(denom)||denom<=0) continue;
+            p/=denom;q/=denom;t/=denom;
+            float u=p*a->u+q*b->u+t*c->u,v=p*a->v+q*b->v+t*c->v;
+            float color[4];
+            for (unsigned n=0;n<4;++n) color[n]=p*a->color[n]+q*b->color[n]+t*c->color[n];
+            ui_sw_yuv_pixel(d,u,v,color,&s->pixels[(size_t)y*s->width+x]);
+        }
+    }
+}
+
+static inline bool ui_sw_yuv_render(struct ui_sw_surface *s,const struct ui_debug_yuv_draw *d)
+{
+    if (!s||!s->pixels||!d||s->width<=0||s->height<=0||s->width>8192||s->height>8192) return false;
+    for (unsigned i=0;i<3;++i) {
+        const struct ui_debug_atlas *p=&d->planes[i];
+        if (!p->pixels||p->width<=0||p->height<=0||p->pitch<p->width) return false;
+    }
+    memset(s->pixels,0,(size_t)s->width*s->height*sizeof(*s->pixels));
+    ui_sw_yuv_triangle(s,d,0,1,2);
+    ui_sw_yuv_triangle(s,d,2,1,3);
+    return true;
+}
+
 #endif

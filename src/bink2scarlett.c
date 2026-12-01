@@ -64,7 +64,11 @@ struct bink_guest_handle {
     uint32_t read_error; /* conventional Bink prefix; provisional */
     uint8_t unknown_20[0x18];
     uint32_t audio_tracks;
-    uint8_t unknown_3c[0x300 - 0x3c];
+    uint8_t unknown_3c[0x60 - 0x3c];
+    /* Guest reads these vectors directly and uploads them to its video PS.
+     * R, G, B coefficients for normalized Cr, Cb, offset and Y, respectively. */
+    float color_space[4][4];
+    uint8_t unknown_a0[0x300 - 0xa0];
 };
 
 _Static_assert(sizeof(struct bink_plane) == 0x10, "plane ABI");
@@ -73,6 +77,10 @@ _Static_assert(offsetof(struct bink_frame_buffers, frames) == 0x18, "framebuffer
 _Static_assert(sizeof(struct bink_frame_buffers) == 0x108, "framebuffer ABI");
 _Static_assert(offsetof(struct bink_guest_handle, frame_rate) == 0x14, "HBINK ABI");
 _Static_assert(offsetof(struct bink_guest_handle, audio_tracks) == 0x38, "HBINK ABI");
+_Static_assert(offsetof(struct bink_guest_handle, color_space) == 0x60, "HBINK color ABI");
+_Static_assert(sizeof(((struct bink_guest_handle *)0)->color_space) == 0x40, "HBINK color size");
+_Static_assert(offsetof(struct bink_guest_handle, unknown_a0) == 0xa0, "HBINK color end");
+_Static_assert(sizeof(struct bink_guest_handle) == 0x300, "HBINK size");
 
 struct bink_movie {
     struct bink_guest_handle guest;
@@ -105,6 +113,9 @@ struct bink_movie {
     bool pending;
     bool busy;
     int result;
+    bool validate_each_frame;
+    uint64_t profile_decode_ns, profile_publish_ns;
+    unsigned profile_frames, profile_decodes;
 };
 
 static struct {
@@ -300,7 +311,15 @@ static int bink_initialize_decoder(struct bink_movie *movie)
     ret = avcodec_parameters_to_context(movie->decoder, par);
     if (ret < 0)
         return ret;
-    movie->decoder->thread_count = 1;
+    /* Existing Bink2 builds expose neither threading capability. Enable
+     * threading only when the installed decoder actually implements it. */
+    int threads = 0;
+    if (codec->capabilities & AV_CODEC_CAP_SLICE_THREADS) threads |= FF_THREAD_SLICE;
+    if (codec->capabilities & AV_CODEC_CAP_FRAME_THREADS) threads |= FF_THREAD_FRAME;
+    /* This wrapper expects one output frame per packet (no delayed frames).
+     * Slice threads preserve that contract; frame threads may not. */
+    movie->decoder->thread_type = threads & FF_THREAD_SLICE;
+    movie->decoder->thread_count = movie->decoder->thread_type ? 0 : 1;
     ret = avcodec_open2(movie->decoder, codec, NULL);
     if (ret < 0)
         return ret;
@@ -312,6 +331,45 @@ static int bink_initialize_decoder(struct bink_movie *movie)
     if (!movie->packet || !movie->frame)
         return AVERROR(ENOMEM);
     return 0;
+}
+
+/* Initialize before returning HBINK to the guest; never rewrite the matrix
+ * from the async decoder thread. Unknown metadata falls back to the limited
+ * BT.709 matrix validated by the live guest's video draw. */
+static void bink_make_color_space(float color[4][4], enum AVColorSpace space,
+                                  enum AVColorRange range)
+{
+    double kr = 0.2126, kb = 0.0722; /* BT.709 / unknown */
+    switch (space) {
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M:
+        kr = 0.299; kb = 0.114; break;
+    case AVCOL_SPC_FCC:
+        kr = 0.30; kb = 0.11; break;
+    case AVCOL_SPC_SMPTE240M:
+        kr = 0.212; kb = 0.087; break;
+    case AVCOL_SPC_BT2020_NCL:
+        kr = 0.2627; kb = 0.0593; break;
+    default:
+        break;
+    }
+    const double kg = 1.0 - kr - kb;
+    const bool full = range == AVCOL_RANGE_JPEG;
+    const double ys = full ? 1.0 : 255.0 / 219.0;
+    const double cs = full ? 1.0 : 255.0 / 224.0;
+    const double y0 = full ? 0.0 : 16.0 / 255.0;
+    const double c0 = 128.0 / 255.0;
+    const double cr[3] = {2.0 * (1.0 - kr) * cs,
+                         -2.0 * kr * (1.0 - kr) / kg * cs, 0.0};
+    const double cb[3] = {0.0, -2.0 * kb * (1.0 - kb) / kg * cs,
+                          2.0 * (1.0 - kb) * cs};
+    memset(color, 0, 4 * sizeof(*color));
+    for (unsigned i = 0; i < 3; ++i) {
+        color[0][i] = (float)cr[i];
+        color[1][i] = (float)cb[i];
+        color[2][i] = (float)(-y0 * ys - c0 * (cr[i] + cb[i]));
+        color[3][i] = (float)ys;
+    }
 }
 
 static void bink_make_buffer_info(struct bink_movie *movie, struct bink_frame_buffers *info)
@@ -341,20 +399,31 @@ static bool bink_validate_plane(const struct bink_plane *plane, unsigned width, 
 
 static bool bink_copy_plane(const struct bink_plane *plane, const uint8_t *src,
                             int stride, unsigned width, unsigned height,
-                            unsigned padded_width, unsigned padded_height)
+                            unsigned padded_width, unsigned padded_height, bool validate_each_frame)
 {
     if (!src || stride < (int)width || !width || !height ||
         width > padded_width || height > padded_height ||
-        !bink_validate_plane(plane, padded_width, padded_height))
+        !plane->buffer || plane->pitch < padded_width ||
+        (validate_each_frame && !bink_validate_plane(plane, padded_width, padded_height)))
         return false;
     uint8_t *dst = plane->buffer;
-    for (unsigned y = 0; y < padded_height; ++y) {
-        unsigned sy = y < height ? y : height - 1;
-        const uint8_t *row = src + (size_t)sy * (size_t)stride;
-        uint8_t *out = dst + (size_t)y * plane->pitch;
-        memcpy(out, row, width);
-        memset(out + width, row[width - 1], padded_width - width);
+    /* Registration validates the complete writable range. The guest must
+     * retain registered planes until outstanding jobs finish, as before. */
+    if ((unsigned)stride == width && plane->pitch == width && width == padded_width) {
+        memcpy(dst, src, (size_t)width * height);
+    } else {
+        for (unsigned y = 0; y < height; ++y) {
+            const uint8_t *row = src + (size_t)y * (size_t)stride;
+            uint8_t *out = dst + (size_t)y * plane->pitch;
+            memcpy(out, row, width);
+            if (padded_width > width)
+                memset(out + width, row[width - 1], padded_width - width);
+        }
     }
+    /* Repeat the final visible (already horizontally padded) row. */
+    const uint8_t *last = dst + (size_t)(height - 1u) * plane->pitch;
+    for (unsigned y = height; y < padded_height; ++y)
+        memcpy(dst + (size_t)y * plane->pitch, last, padded_width);
     return true;
 }
 
@@ -382,7 +451,7 @@ static int bink_publish_frame(struct bink_movie *movie)
         unsigned dw = chroma ? movie->buffers.chroma_width : movie->buffers.ya_width;
         unsigned dh = chroma ? movie->buffers.chroma_height : movie->buffers.ya_height;
         unsigned p = source_plane[i];
-        if (!bink_copy_plane(&set->plane[i], frame->data[p], frame->linesize[p], sw, sh, dw, dh))
+        if (!bink_copy_plane(&set->plane[i], frame->data[p], frame->linesize[p], sw, sh, dw, dh, movie->validate_each_frame))
             return AVERROR(EFAULT);
     }
     if (!guest_write((uint8_t *)movie->guest_buffers + offsetof(struct bink_frame_buffers, frame_index),
@@ -448,12 +517,30 @@ static int bink_decode_current(struct bink_movie *movie)
         if (ret < 0)
             return ret;
     }
+    uint64_t start = monotonic_ns();
+    unsigned decoded_before = movie->decoded;
     while (movie->decoded < target) {
         ret = bink_decode_one(movie);
         if (ret < 0)
             return ret;
     }
-    return bink_publish_frame(movie);
+    uint64_t mid = monotonic_ns();
+    ret = bink_publish_frame(movie);
+    if (ret >= 0) {
+        movie->profile_decode_ns += mid - start;
+        movie->profile_publish_ns += monotonic_ns() - mid;
+        movie->profile_decodes += movie->decoded - decoded_before;
+        if (++movie->profile_frames == 30 || target == movie->guest.frames) {
+            log_info("Bink performance: %ux%u decode=%.2f ms/decoded frame (%u) publish=%.2f ms/frame (%u) active_thread_type=%d",
+                movie->guest.width, movie->guest.height,
+                movie->profile_decodes ? movie->profile_decode_ns / (1000000.0 * movie->profile_decodes) : 0.0,
+                movie->profile_decodes, movie->profile_publish_ns / (1000000.0 * movie->profile_frames),
+                movie->profile_frames, movie->decoder->active_thread_type);
+            movie->profile_frames = movie->profile_decodes = 0;
+            movie->profile_decode_ns = movie->profile_publish_ns = 0;
+        }
+    }
+    return ret;
 }
 
 static void bink_set_decode_result(struct bink_movie *movie, int ret)
@@ -522,6 +609,8 @@ static void *PE_MS_ABI bink_open_with_options(const void *source, const void *op
                  __builtin_return_address(0), source, options, flags);
         return NULL;
     }
+    const char *validate = getenv("LOADER_BINK_VALIDATE_PLANES");
+    movie->validate_each_frame = validate && !strcmp(validate, "1");
     movie->guest.width = width;
     movie->guest.height = height;
     movie->guest.frames = frames;
@@ -544,6 +633,15 @@ static void *PE_MS_ABI bink_open_with_options(const void *source, const void *op
                  __builtin_return_address(0), source, message, ret);
         goto fail;
     }
+    bink_make_color_space(movie->guest.color_space, movie->decoder->colorspace,
+                          movie->decoder->color_range);
+    log_info("Bink color matrix: handle=%p colorspace=%d range=%d Cr=(%.6f,%.6f,%.6f) Cb=(%.6f,%.6f,%.6f) Y=%.6f",
+             (void *)movie, (int)movie->decoder->colorspace,
+             (int)movie->decoder->color_range,
+             movie->guest.color_space[0][0], movie->guest.color_space[0][1],
+             movie->guest.color_space[0][2], movie->guest.color_space[1][0],
+             movie->guest.color_space[1][1], movie->guest.color_space[1][2],
+             movie->guest.color_space[3][0]);
     if (pthread_mutex_init(&movie->mutex, NULL)) {
         log_warn("BinkOpenWithOptions: caller=%p source=%p (mutex initialization failed)",
                  __builtin_return_address(0), source);
@@ -838,9 +936,20 @@ static int32_t PE_MS_ABI bink_wait(void *handle)
         if (movie->guest.last_frame_num >= next)
             next = movie->guest.last_frame_num + 1;
         uint32_t elapsed_frames = next > movie->clock_frame ? next - movie->clock_frame : 0;
-        long double due = (long double)elapsed_frames * 1000000000.0L *
-                          movie->guest.frame_rate_div / movie->guest.frame_rate;
-        wait = (long double)(monotonic_ns() - movie->clock_ns) < due;
+        const long double period = 1000000000.0L *
+                                   movie->guest.frame_rate_div / movie->guest.frame_rate;
+        const long double due = (long double)elapsed_frames * period;
+        const uint64_t now = monotonic_ns();
+        const long double elapsed = (long double)(now - movie->clock_ns);
+        wait = elapsed < due;
+        /* Bound catch-up after a stall. Grant this frame now, then schedule
+         * the next relative to this grant rather than replaying a backlog.
+         * Keep the original clock for small jitter so decode time overlaps
+         * the frame period. This is a video-only pacing policy, not A/V sync. */
+        if (!wait && elapsed - due >= period) {
+            movie->clock_frame = next;
+            movie->clock_ns = now;
+        }
     }
     pthread_mutex_unlock(&movie->mutex);
     return wait;
