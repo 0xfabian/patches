@@ -1731,24 +1731,66 @@ static uint64_t gpu_timestamp_now(void)
          + (uint64_t)ts.tv_nsec;
 }
 
-static bool execute_gpu_wait(
+/* Resolve the device's GPU VA map before touching host memory.
+ * Caller holds page_mapping_lock for the entire deferred operation. A missing
+ * entry means a direct host address; an explicit unmap must not fall back. */
+static bool gpu_memory_transfer_locked(struct xbox_device *device,
+                                       uint64_t address, void *buffer,
+                                       size_t size, bool write)
+{
+    if (!device || !address || size > UINT64_MAX - address)
+        return false;
+
+    unsigned char *bytes = buffer;
+    while (size) {
+        uint64_t page = address & ~(XBOX_GPU_PAGE_SIZE - 1);
+        uint64_t offset = address - page;
+        size_t chunk = (size_t)(XBOX_GPU_PAGE_SIZE - offset);
+        if (chunk > size)
+            chunk = size;
+
+        uint64_t host = address;
+        if (device->mapping_capacity) {
+            size_t slot = page_mapping_slot(device->mappings,
+                                            device->mapping_capacity, page);
+            const struct xbox_page_mapping *entry = &device->mappings[slot];
+            if (entry->destination == page) {
+                if (!entry->source || entry->source > UINT64_MAX - offset) {
+                    log_err("GPU VA unmapped: address=0x%llx",
+                            (unsigned long long)address);
+                    return false;
+                }
+                host = entry->source + offset;
+            }
+        }
+        if (chunk > UINT64_MAX - host)
+            return false;
+
+        struct iovec local = {bytes, chunk};
+        struct iovec remote = {(void *)(uintptr_t)host, chunk};
+        ssize_t result = write
+            ? process_vm_writev(getpid(), &local, 1, &remote, 1, 0)
+            : process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+        if (result != (ssize_t)chunk) {
+            log_err("GPU VA %s failed: guest=0x%llx host=0x%llx size=%zu result=%zd",
+                    write ? "write" : "read", (unsigned long long)address,
+                    (unsigned long long)host, chunk, result);
+            return false;
+        }
+        address += chunk;
+        bytes += chunk;
+        size -= chunk;
+    }
+    return true;
+}
+
+static bool execute_gpu_wait(struct xbox_device *device,
     const struct deferred_gpu_write *op)
 {
     uint64_t value = 0;
 
-    struct iovec local = {
-        .iov_base = &value,
-        .iov_len = op->width,
-    };
-
-    struct iovec remote = {
-        .iov_base = (void *)(uintptr_t)op->address,
-        .iov_len = op->width,
-    };
-
-    if (process_vm_readv(getpid(),
-            &local, 1, &remote, 1, 0) !=
-            (ssize_t)op->width) {
+    if ((op->width != 4 && op->width != 8) ||
+        !gpu_memory_transfer_locked(device, op->address, &value, op->width, false)) {
         log_warn("GPU wait: inaccessible address=0x%llx",
                  (unsigned long long)op->address);
         return false;
@@ -1786,10 +1828,12 @@ static bool execute_gpu_wait(
     return satisfied;
 }
 
-static bool execute_gpu_bulk(const struct deferred_gpu_write *op)
+static bool execute_gpu_bulk(struct xbox_device *device,
+                             const struct deferred_gpu_write *op)
 {
     unsigned char buf[4096];
-    if (!op->size || op->size > UINT64_MAX - op->address ||
+    if ((op->bulk_kind != 1 && op->bulk_kind != 2) ||
+        !op->size || op->size > UINT64_MAX - op->address ||
         (op->bulk_kind == 1 && op->size > UINT64_MAX - op->source))
         return false;
     bool backward = op->bulk_kind == 1 && op->address > op->source &&
@@ -1799,25 +1843,23 @@ static bool execute_gpu_bulk(const struct deferred_gpu_write *op)
     for (uint64_t done = 0; done < op->size;) {
         size_t n = op->size - done > sizeof(buf) ? sizeof(buf) : (size_t)(op->size - done);
         uint64_t off = backward ? op->size - done - n : done;
-        struct iovec local = {buf, n};
-        struct iovec remote = {(void *)(uintptr_t)(op->source + off), n};
-        if (op->bulk_kind == 1 && process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != (ssize_t)n)
+        if (op->bulk_kind == 1 &&
+            !gpu_memory_transfer_locked(device, op->source + off, buf, n, false))
             return false;
-        remote.iov_base = (void *)(uintptr_t)(op->address + off);
-        if (process_vm_writev(getpid(), &local, 1, &remote, 1, 0) != (ssize_t)n)
+        if (!gpu_memory_transfer_locked(device, op->address + off, buf, n, true))
             return false;
         done += n;
     }
     return true;
 }
 
-static bool execute_gpu_write(
+static bool execute_gpu_write_locked(struct xbox_device *device,
     const struct deferred_gpu_write *write)
 {
     if (write->bulk_kind)
-        return execute_gpu_bulk(write);
+        return execute_gpu_bulk(device, write);
     if (write->is_wait)
-        return execute_gpu_wait(write);
+        return execute_gpu_wait(device, write);
 
     uint64_t value = write->value;
 
@@ -1829,24 +1871,8 @@ static bool execute_gpu_write(
     else if (write->flags != 0)
         return false;
 
-    struct iovec local = {
-        .iov_base = &value,
-        .iov_len = write->width,
-    };
-
-    struct iovec remote = {
-        .iov_base = (void *)(uintptr_t)write->address,
-        .iov_len = write->width,
-    };
-
-    ssize_t result = process_vm_writev(
-        getpid(),
-        &local, 1,
-        &remote, 1,
-        0
-    );
-
-    if (result != (ssize_t)write->width) {
+    if (!gpu_memory_transfer_locked(device, write->address, &value,
+                                    write->width, true)) {
         log_err(
             "GPU write failed: address=0x%llx width=%u",
             (unsigned long long)write->address,
@@ -1865,6 +1891,15 @@ static bool execute_gpu_write(
     );
 
     return true;
+}
+
+static bool execute_gpu_write(struct xbox_device *device,
+                              const struct deferred_gpu_write *write)
+{
+    pthread_mutex_lock(&page_mapping_lock);
+    bool result = execute_gpu_write_locked(device, write);
+    pthread_mutex_unlock(&page_mapping_lock);
+    return result;
 }
 
 static void PE_MS_ABI queue_execute_command_lists_x(
@@ -1912,7 +1947,8 @@ static void PE_MS_ABI queue_execute_command_lists_x(
             log_warn("Submitting an open command list");
 
         for (size_t j = 0; j < list->write_count; ++j) {
-            if (!execute_gpu_write(&list->writes[j])) {
+            if (!execute_gpu_write((struct xbox_device *)queue->base.parent,
+                                   &list->writes[j])) {
                 const char *v = getenv("LOADER_D3D12_SKIP_FAILED_OPS");
                 log_err("Deferred GPU operation failed: list=%p index=%zu", (void *)list, j);
                 if (!v || strcmp(v, "1") != 0) PATCH_ABORT();
@@ -4608,6 +4644,27 @@ static bool resource_estimated_size(const struct d3d12_resource_desc *desc,
 
     /* XG accepts a subset of these profiles. Never shrink the existing
      * estimate and do not alter depth/stencil or MSAA sizing here. */
+    /* The guest allocation query deliberately drops the explicit swizzle
+     * for some resources (layout == 0). For ordinary single-mip 2D color
+     * surfaces requesting 4 KiB alignment, use the same 4 KiB tile geometry
+     * as the existing XG 0x105 model rather than just rounding tight bytes.
+     * Observed 128x4 RGBA16_UNORM: four 32x16 tiles, 16 KiB total.
+     * This is an inferred default, not a verified general Scarlett policy.
+     * Leave explicit layouts, MSAA, BC/packed formats and depth aliases alone. */
+    struct d3d12_resource_desc implicit_desc;
+    if (desc->layout == 0 && desc->alignment == 0x1000 &&
+        desc->dimension == 3 && desc->mip_levels == 1 &&
+        desc->sample_count == 1 && !(desc->flags & 3u) &&
+        block.width == 1 && block.height == 1 &&
+        block.bytes <= 16 && !(block.bytes & (block.bytes - 1)) &&
+        !(desc->format >= 19 && desc->format <= 22) &&
+        !(desc->format >= 39 && desc->format <= 40) &&
+        !(desc->format >= 44 && desc->format <= 47) &&
+        desc->format != 53 && desc->format != 55) {
+        implicit_desc = *desc;
+        implicit_desc.layout = 0x105;
+        desc = &implicit_desc;
+    }
     bool linear = desc->layout == 0x100 || desc->layout == 1;
     bool small_tile = desc->layout == 0x109 || desc->layout == 0x105 || desc->layout == 0x102;
     if (desc->sample_count == 1 && !(desc->flags & 3u) &&

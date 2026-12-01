@@ -652,6 +652,29 @@ static int xg_compute_texture_layout(const struct xg_resource_desc *d,
             cursor += l->mips[i].size;
         }
     }
+    /* Scarlett streaming metadata expects the packed tail at tile zero,
+     * with the standard mips following in smallest-to-largest order.
+     * Observed 512x512 BC7 / 10 mips: tail=0, mip1=1, mip0=2, six
+     * tiles per slice. Preserve the synthetic intra-tail offsets and
+     * total footprint; this does not establish real hardware swizzling. */
+    if (d->layout == 0x10a) {
+        uint64_t tail_base = (uint64_t)l->packed_start * XG_TILE_BYTES;
+        uint64_t tail_size = l->packed_mips ?
+            xg_align_up(cursor - tail_base, XG_TILE_BYTES) : 0;
+        if (l->packed_mips) {
+            for (uint32_t i = l->standard_mips; i < l->mip_levels; ++i)
+                l->mips[i].offset -= tail_base;
+            l->packed_start = 0;
+            l->packed_tiles = (uint32_t)(tail_size / XG_TILE_BYTES);
+        }
+        cursor = tail_size;
+        for (uint32_t i = l->standard_mips; i-- > 0;) {
+            struct xg_mip_layout *m = &l->mips[i];
+            m->offset = cursor;
+            m->start_tile = (uint32_t)(cursor / XG_TILE_BYTES);
+            cursor += m->size;
+        }
+    }
     l->array_stride = xg_align_up(cursor, l->alignment);
     /* Bounds above keep intermediate calculations within uint64_t. */
     l->total_size = l->array_stride * l->array_size;
@@ -663,8 +686,7 @@ static int xg_compute_texture_layout(const struct xg_resource_desc *d,
             return 0;
         l->tiles_per_slice = (uint32_t)(l->array_stride / XG_TILE_BYTES);
         l->total_tiles = (uint32_t)tiles;
-        if (l->packed_mips)
-            l->packed_tiles = l->tiles_per_slice - l->packed_start;
+
     }
     return 1;
 }
@@ -1081,9 +1103,87 @@ copy_failed:
     PATCH_RETURN_ERROR(E_INVALIDARG);
 }
 
+/* Slot 6, XGTextureAddressComputer::GetTexelElementOffsetBytes.
+ * Coordinates are storage elements (4x4 blocks for BC formats), not bytes.
+ * Use the same backing equations as CopyIntoSubresource. Unsupported
+ * hardware layouts deliberately stop discovery rather than return an offset
+ * the guest could dereference without checking. */
+static uint64_t PE_MS_ABI texture_computer_get_element_offset(
+    struct xg_texture_computer *self, uint32_t plane, uint32_t mip,
+    uint64_t x, uint32_t y, uint32_t slice, uint32_t sample, void *auxiliary)
+{
+    if (!self || plane || sample || auxiliary)
+        goto unsupported;
+    const struct xg_resource_desc *d = &self->desc;
+    if (d->dimension == 4 && d->layout == 0x105) {
+        /* Same observed thick-tile profile as xg_copy_volume_rgba16. */
+        if (d->format != 10 || d->mip_levels != 1 || mip ||
+            d->sample_count != 1 || d->sample_quality || (d->flags & 3u) ||
+            !d->width || d->width > 2048 || !d->height || d->height > 2048 ||
+            !d->depth_or_array_size || d->depth_or_array_size > 2048)
+            goto unsupported;
+        if (x >= d->width || y >= d->height || slice >= d->depth_or_array_size)
+            return UINT64_MAX;
+        uint64_t nx = (d->width + 7) / 8, ny = (d->height + 7) / 8;
+        return (((uint64_t)(slice / 8) * ny + y / 8) * nx + x / 8) * 4096 +
+            xg_volume_4k_offset((uint32_t)x % 8, y % 8, slice % 8);
+    }
+    struct xg_texture_layout l;
+    if (!xg_compute_texture_layout(d, &l) || d->sample_quality)
+        goto unsupported;
+    if (d->layout == 0x10a) {
+        /* The synthetic tile-major layout is not hardware addressing. Match
+         * the existing opt-in policy of CopyIntoSubresource. */
+        const char *enabled = getenv("LOADER_XG_SYNTHETIC_COPY");
+        if (!enabled || strcmp(enabled, "1"))
+            goto unsupported;
+    }
+    if (mip >= l.mip_levels || slice >= l.array_size)
+        return UINT64_MAX;
+    const struct xg_mip_layout *m = &l.mips[mip];
+    if (x >= m->blocks_x || y >= m->blocks_y)
+        return UINT64_MAX;
+    uint64_t off;
+    if (!l.tiled || m->packed) {
+        off = (uint64_t)y * m->row_pitch + x * l.block_bytes;
+    } else {
+        uint64_t tx = x / l.tile_blocks_x, ty = y / l.tile_blocks_y;
+        uint32_t ix = (uint32_t)(x % l.tile_blocks_x), iy = y % l.tile_blocks_y;
+        uint64_t intra;
+        if (d->layout == 0x10a) {
+            intra = ((uint64_t)iy * l.tile_blocks_x + ix) * l.block_bytes;
+        } else {
+            unsigned bits;
+            const int8_t *pattern = xg_swizzle_pattern(d->layout, l.block_bytes, &bits);
+            if (!pattern)
+                goto unsupported;
+            intra = xg_swizzle_offset(pattern, bits, ix, iy);
+        }
+        if (intra + l.block_bytes > l.tile_bytes)
+            goto unsupported;
+        off = (ty * m->width_in_tiles + tx) * l.tile_bytes + intra;
+    }
+    if (off > m->size || l.block_bytes > m->size - off)
+        goto unsupported;
+    uint64_t result = (uint64_t)slice * l.array_stride + m->offset + off;
+    if (result > l.total_size || l.block_bytes > l.total_size - result)
+        goto unsupported;
+    return result;
+
+unsupported:
+    if (self)
+        xg_log_unsupported("GetTexelElementOffsetBytes", &self->desc);
+    log_err("XG slot 6: unsupported address query caller=%p plane=%u mip=%u "
+            "x=%llu y=%u slice=%u sample=%u auxiliary=%p",
+            __builtin_return_address(0), plane, mip, (unsigned long long)x,
+            y, slice, sample, auxiliary);
+    abort();
+}
+
 static const uintptr_t texture_computer_vtable[32] = {
     [1] = (uintptr_t)texture_computer_release,
     [2] = (uintptr_t)texture_computer_get_resource_layout,
+    [6] = (uintptr_t)texture_computer_get_element_offset,
     [8] = (uintptr_t)texture_computer_copy_into,
     [10] = (uintptr_t)texture_computer_get_resource_tiling,
 };

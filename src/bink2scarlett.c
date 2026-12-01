@@ -653,7 +653,9 @@ static int32_t PE_MS_ABI bink_do_frame_async_multi(void *handle, const uint32_t 
     log_info("BinkDoFrameAsyncMulti: caller=%p handle=%p threads=%p count=%d",
              __builtin_return_address(0), handle, (const void *)threads, count);
     struct bink_movie *movie = handle;
-    if (!movie || !threads || count <= 0)
+    /* Guest thread IDs are advisory in this adapter. A zero-count
+     * submission still needs decoding on our per-movie host worker. */
+    if (!movie || count < 0 || (count > 0 && !threads))
         return 0;
     pthread_mutex_lock(&movie->mutex);
     if (!movie->registered || movie->pending || movie->busy) {
