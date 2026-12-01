@@ -617,6 +617,20 @@ bool guest_window_take_ui_frame(struct ui_debug_vertex **vertices, size_t *count
     return ready;
 }
 
+struct xbox_fence;
+struct queue_submission_list;
+enum queue_job_kind { QUEUE_JOB_EXECUTE, QUEUE_JOB_SIGNAL, QUEUE_JOB_PRESENT };
+struct queue_job {
+    enum queue_job_kind kind;
+    struct queue_job *next;
+    struct queue_submission_list *lists;
+    uint32_t count;
+    size_t bytes;
+    uint64_t token, present_address, fence_value;
+    struct xbox_fence *fence;
+    bool has_plane;
+};
+
 struct xbox_command_queue {
     struct com_object base;
     struct d3d12_command_queue_desc_x desc;
@@ -624,11 +638,36 @@ struct xbox_command_queue {
     struct ui_debug_buffer ui_pending;
     uint64_t ui_token;
     bool ui_has_token;
+    pthread_mutex_t work_lock;
+    pthread_cond_t work_ready;
+    pthread_t worker;
+    struct queue_job *work_head,*work_tail;
+    size_t work_count,work_bytes;
+    bool work_stop;
 };
+
+static void *queue_worker_main(void *arg);
+static void queue_job_free(struct queue_job *job);
+static void queue_publish_present(struct xbox_command_queue *,bool,uint64_t,uint64_t);
+
+static bool queue_enqueue(struct xbox_command_queue *queue,struct queue_job *job)
+{
+    pthread_mutex_lock(&queue->work_lock);
+    if(queue->work_stop||queue->work_count>=4096||job->bytes>512u*1024u*1024u-queue->work_bytes){pthread_mutex_unlock(&queue->work_lock);return false;}
+    if(queue->work_tail)queue->work_tail->next=job;else queue->work_head=job;
+    queue->work_tail=job;queue->work_count++;queue->work_bytes+=job->bytes;
+    pthread_cond_signal(&queue->work_ready);
+    pthread_mutex_unlock(&queue->work_lock);
+    return true;
+}
 
 static void ui_debug_queue_destroy(struct com_object *object)
 {
     struct xbox_command_queue *queue = (struct xbox_command_queue *)object;
+    pthread_mutex_lock(&queue->work_lock);queue->work_stop=true;
+    pthread_cond_signal(&queue->work_ready);pthread_mutex_unlock(&queue->work_lock);
+    pthread_join(queue->worker,NULL);
+    pthread_cond_destroy(&queue->work_ready);pthread_mutex_destroy(&queue->work_lock);
     ui_debug_buffer_destroy(&queue->ui_pending);
 }
 
@@ -705,7 +744,12 @@ static int32_t PE_MS_ABI queue_signal(
         (unsigned long long)value
     );
 
-    return fence_signal(fence, value);
+    struct queue_job *job=calloc(1,sizeof(*job));
+    if(!job)return E_OUTOFMEMORY;
+    job->kind=QUEUE_JOB_SIGNAL;job->bytes=sizeof(*job);job->fence=fence;job->fence_value=value;
+    com_add_ref(&fence->base);
+    if(!queue_enqueue(queue,job)){queue_job_free(job);return E_FAIL;}
+    return S_OK;
 }
 
 struct xbox_resource;
@@ -993,6 +1037,9 @@ static int32_t create_queue(struct xbox_device *device,
 
     queue->desc = *desc;
     queue->is_extended = is_extended;
+    if(pthread_mutex_init(&queue->work_lock,NULL)!=0){com_release(&queue->base);return E_FAIL;}
+    if(pthread_cond_init(&queue->work_ready,NULL)!=0){pthread_mutex_destroy(&queue->work_lock);com_release(&queue->base);return E_FAIL;}
+    if(pthread_create(&queue->worker,NULL,queue_worker_main,queue)!=0){pthread_cond_destroy(&queue->work_ready);pthread_mutex_destroy(&queue->work_lock);com_release(&queue->base);return E_FAIL;}
     queue->base.destroy = ui_debug_queue_destroy;
 
     COM_METHOD(&queue->base, 16, queue_signal);
@@ -1571,8 +1618,12 @@ static void ui_mark_draw(struct xbox_command_list *list, size_t first)
         v->target=target;v->target_width=width;v->target_height=height;v->blend=v->mode==UI_DEBUG_CLEAR?2:blend;
         if(v->image) v->source=v->image->address;
         if(v->image2) v->source2=v->image2->address;
+        v->gpu_viewport[0]=v->gpu_viewport[1]=0;
+        v->gpu_viewport[2]=v->gpu_viewport[3]=1;
         if(valid_vp && width && height) {
             v->x=(vp->x+v->x*vw)/width;v->y=(vp->y+v->y*vh)/height;
+            v->gpu_viewport[0]=vp->x/width;v->gpu_viewport[1]=vp->y/height;
+            v->gpu_viewport[2]=vw/width;v->gpu_viewport[3]=vh/height;
         }
         if(g->scissor_count && width && height) {
             const struct d3d12_rect *r=&g->scissors[0];
@@ -2232,47 +2283,54 @@ static void yuv_debug_execute(struct xbox_device *device,
             draw.uv_scale[0],draw.uv_scale[1],draw.uv_scale[2],draw.uv_scale[3],draw.min_y,draw.lut_omitted,n);
 }
 
-static void PE_MS_ABI queue_execute_command_lists_x(
-    struct xbox_command_queue *queue,
-    uint32_t count,
-    struct xbox_command_list *const *lists,
-    uint64_t frame_token,
-    uint32_t flags)
+/* Queue submissions own independent snapshots. The title may immediately
+ * recycle a command list after ExecuteCommandListsX returns. Never retain
+ * pointers to its mutable recording arrays. */
+struct queue_submission_list {
+    void *origin;
+    uint32_t type;
+    bool closed;
+    uint64_t draw_count,dispatch_count,indirect_count;
+    struct xbox_command_allocator *allocator;
+    struct deferred_gpu_write *writes;
+    size_t write_count;
+    struct ui_debug_buffer ui_recorded;
+    struct yuv_debug_record video_recorded[UI_DEBUG_MAX_VIDEO_DRAWS];
+    size_t video_recorded_count;
+};
+
+static void queue_job_free(struct queue_job *job)
 {
-    log_info(
-        "D3D12CommandQueue::ExecuteCommandListsX: "
-        "caller=%p queue=%p count=%u "
-        "token=%llu flags=0x%x",
-        __builtin_return_address(0),
-        (void *)queue,
-        count,
-        (unsigned long long)frame_token,
-        flags
-    );
+    if(!job)return;
+    if(job->lists){for(uint32_t i=0;i<job->count;i++){
+        struct queue_submission_list *l=job->lists+i;
+        free(l->writes);ui_debug_buffer_destroy(&l->ui_recorded);
+        if(l->allocator)com_release(&l->allocator->base);
+    }free(job->lists);}
+    if(job->fence)com_release(&job->fence->base);
+    free(job);
+}
 
-    if (count && !lists)
-        PATCH_ABORT();
-
+static void queue_execute_submission(struct xbox_command_queue *queue,
+    uint32_t count,struct queue_submission_list *lists,uint64_t frame_token)
+{
     struct ui_debug_buffer submitted = {0};
     for (uint32_t i = 0; i < count; ++i) {
-        struct xbox_command_list *list = lists[i];
-
-        if (!list)
-            PATCH_ABORT();
+        struct queue_submission_list *list = &lists[i];
 
         log_info(
             "Executing command list: "
             "object=%p type=%u closed=%d writes=%zu",
-            (void *)list,
-            list->desc.type,
+            list->origin,
+            list->type,
             list->closed,
             list->write_count
         );
 
-        log_info("Command list discovery counts: list=%p draws=%llu dispatches=%llu indirect=%llu (no GPU execution)",
-                 (void *)list, (unsigned long long)list->graphics.draw_count,
-                 (unsigned long long)list->graphics.dispatch_count,
-                 (unsigned long long)list->graphics.indirect_count);
+        log_info("Command list discovery counts: list=%p draws=%llu dispatches=%llu indirect=%llu (untranslated draws/dispatches remain discovery-only)",
+                 list->origin, (unsigned long long)list->draw_count,
+                 (unsigned long long)list->dispatch_count,
+                 (unsigned long long)list->indirect_count);
 
         if (!list->closed)
             log_warn("Submitting an open command list");
@@ -2298,8 +2356,12 @@ static void PE_MS_ABI queue_execute_command_lists_x(
             if (!execute_gpu_write((struct xbox_device *)queue->base.parent,
                                    &list->writes[j])) {
                 const char *v = getenv("LOADER_D3D12_SKIP_FAILED_OPS");
-                log_err("Deferred GPU operation failed: list=%p index=%zu", (void *)list, j);
-                if (!v || strcmp(v, "1") != 0) PATCH_ABORT();
+                log_err("Deferred GPU operation failed: list=%p index=%zu", list->origin, j);
+                if (!v || strcmp(v, "1") != 0) {
+                    const struct deferred_gpu_write *op=&list->writes[j];
+                    fprintf(stderr,"[queue] deferred %s failed: queue=%p type=%u list=%p op=%zu address=%#llx value=%#llx comparison=%u\n",op->is_wait?"wait":"write",(void *)queue,list->type,list->origin,j,(unsigned long long)op->address,(unsigned long long)op->value,op->comparison);
+                    PATCH_ABORT();
+                }
             }
         }
     }
@@ -2343,13 +2405,75 @@ static void PE_MS_ABI queue_execute_command_lists_x(
 
     log_info(
         "D3D12CommandQueue::ExecuteCommandListsX: "
-        "submission complete (software)"
+        "deferred host memory operations complete"
     );
 }
 
+static void *queue_worker_main(void *arg)
+{
+    struct xbox_command_queue *queue=arg;
+    for(;;){
+        pthread_mutex_lock(&queue->work_lock);
+        while(!queue->work_head&&!queue->work_stop)pthread_cond_wait(&queue->work_ready,&queue->work_lock);
+        struct queue_job *job=queue->work_head;
+        if(!job){pthread_mutex_unlock(&queue->work_lock);return NULL;}
+        queue->work_head=job->next;if(!queue->work_head)queue->work_tail=NULL;queue->work_count--;queue->work_bytes-=job->bytes;
+        pthread_mutex_unlock(&queue->work_lock);
+        switch(job->kind){
+        case QUEUE_JOB_EXECUTE: queue_execute_submission(queue,job->count,job->lists,job->token);break;
+        case QUEUE_JOB_SIGNAL: fence_signal(job->fence,job->fence_value);break;
+        case QUEUE_JOB_PRESENT: queue_publish_present(queue,job->has_plane,job->token,job->present_address);break;
+        }
+        queue_job_free(job);
+    }
+}
 
-
-
+static void PE_MS_ABI queue_execute_command_lists_x(
+    struct xbox_command_queue *queue,uint32_t count,
+    struct xbox_command_list *const *lists,uint64_t frame_token,uint32_t flags)
+{
+    (void)flags;
+    if(count&&!lists)PATCH_ABORT();
+    if(!count)return;
+    struct queue_job *job=calloc(1,sizeof(*job));
+    if(!job)PATCH_ABORT();
+    job->kind=QUEUE_JOB_EXECUTE;job->count=count;job->token=frame_token;
+    if(count>4096)goto fail;
+    job->bytes=sizeof(*job)+(size_t)count*sizeof(*job->lists);
+    job->lists=calloc(count,sizeof(*job->lists));
+    if(!job->lists)goto fail;
+    for(uint32_t i=0;i<count;i++){
+        struct xbox_command_list *src=lists[i];
+        struct queue_submission_list *dst=job->lists+i;
+        if(!src)goto fail;
+        dst->origin=src;dst->type=src->desc.type;dst->closed=src->closed;
+        dst->draw_count=src->graphics.draw_count;dst->dispatch_count=src->graphics.dispatch_count;dst->indirect_count=src->graphics.indirect_count;
+        dst->allocator=src->allocator;if(dst->allocator)com_add_ref(&dst->allocator->base);
+        if(src->write_count){
+            if(src->write_count>SIZE_MAX/sizeof(*dst->writes))goto fail;
+            size_t bytes=src->write_count*sizeof(*dst->writes);
+            if(bytes>512u*1024u*1024u-job->bytes)goto fail;
+            dst->writes=malloc(bytes);if(!dst->writes)goto fail;job->bytes+=bytes;
+            memcpy(dst->writes,src->writes,src->write_count*sizeof(*dst->writes));dst->write_count=src->write_count;
+        }
+        const struct ui_debug_buffer *b=&src->ui_recorded;
+        if(b->count){
+            size_t bytes=b->count*sizeof(*b->vertices);
+            if(bytes>512u*1024u*1024u-job->bytes||b->image_bytes>512u*1024u*1024u-job->bytes-bytes)goto fail;
+            dst->ui_recorded.vertices=malloc(bytes);if(!dst->ui_recorded.vertices)goto fail;
+            dst->ui_recorded.capacity=b->count;job->bytes+=bytes+b->image_bytes;
+            memcpy(dst->ui_recorded.vertices,b->vertices,bytes);
+            ui_debug_vertices_retain(b->vertices,b->count);dst->ui_recorded.count=b->count;dst->ui_recorded.image_bytes=b->image_bytes;
+        }
+        if(src->video_recorded_count>UI_DEBUG_MAX_VIDEO_DRAWS)goto fail;
+        dst->video_recorded_count=src->video_recorded_count;
+        memcpy(dst->video_recorded,src->video_recorded,src->video_recorded_count*sizeof(*src->video_recorded));
+    }
+    if(!queue_enqueue(queue,job))goto fail;
+    return;
+fail:
+    queue_job_free(job);fprintf(stderr,"D3D12 queue submission snapshot/enqueue failed\n");PATCH_ABORT();
+}
 
 static uint32_t PE_MS_ABI command_list_get_type(
     struct xbox_command_list *list)
@@ -2533,10 +2657,9 @@ static void ui_debug_rejected(const char *reason, uint32_t count)
  * and multiplicative RGBA transforms, followed by two position rows.
  * PS: rgb = saturate(C.rgb * mul.rgb + add.rgb);
  *     a   = saturate(C.a * mul.a + add.a) * coverage.
- * There is no image_sample in this indexed shader. For triangles with
- * constant color and transform, native SDL interpolates coverage; other
- * triangles run the reconstructed pixel shader after interpolation.
- * Straight-alpha blending remains an approximation of guest blend state.
+ * There is no image_sample in this indexed shader. The native backend
+ * executes the position transform and interpolated pixel shader on the GPU.
+ * Blend modes are selected from the observed guest pipeline state.
  */
 static float ui_shader_saturate(float v)
 {
@@ -2563,7 +2686,9 @@ static bool ui_shader_vertex(const struct ui_debug_guest_vertex *v,
         .x = (x + 1.0f) * 0.5f, .y = (1.0f - y) * 0.5f,
         .r = c[0], .g = c[1], .b = c[2], .a = c[3],
         .coverage=coverage,.opacity=1,.mode=UI_DEBUG_SHADER_VECTOR,
+        .gpu_indexed=true,.gpu_transform=true,.guest_xy={v->x,v->y},
     };
+    memcpy(out->position_rows,m+8,8*sizeof(float));
     memcpy(out->add,m,4*sizeof(float)); memcpy(out->mul,m+4,4*sizeof(float));
     return true;
 }
@@ -2830,6 +2955,8 @@ static void ui_debug_capture_textured(struct xbox_command_list *list,uint32_t co
         const uint8_t *p=raw+((size_t)((int64_t)ids[i]+base-min))*stride;
         float x,y,u,v; memcpy(&x,p+(alpha?12:4),4); memcpy(&y,p+(alpha?16:8),4);
         struct ui_debug_vertex *q=&decoded[i];
+        q->gpu_indexed=true;q->gpu_transform=true;q->gpu_index=ids[i];
+        q->guest_xy[0]=x;q->guest_xy[1]=y;memcpy(q->position_rows,m+8,sizeof(q->position_rows));
         q->x=(fmaf(y,m[9],x*m[8])+m[11]+1)*0.5f;
         q->y=(1-(fmaf(y,m[13],x*m[12])+m[15]))*0.5f;
         q->opacity=1; q->coverage=1;
@@ -2959,29 +3086,10 @@ static void ui_debug_capture(struct xbox_command_list *list, uint32_t count,
     failure = NULL;
     for (uint32_t j = 0; j < count; j+=3) {
         struct ui_debug_vertex tri[3]={decoded[ids[j]],decoded[ids[j+1]],decoded[ids[j+2]]};
+        for(unsigned k=0;k<3;k++)tri[k].gpu_index=ids[j+k];
         if (shader==UI_CPU_VECTOR_SINGLE) {
             /* Constant transforms: PS uses flat attributes for add/mul. */
             for(unsigned i=1;i<3;++i) { memcpy(tri[i].add,tri[0].add,sizeof(tri[i].add)); memcpy(tri[i].mul,tri[0].mul,sizeof(tri[i].mul)); }
-        }
-        bool flat=true;
-        for(unsigned i=1;i<3;++i)if(memcmp(tri[i].add,tri[0].add,sizeof(tri[i].add))||memcmp(tri[i].mul,tri[0].mul,sizeof(tri[i].mul)))flat=false;
-        /* Affine color transforms commute with interpolation if the clamp
-         * is inactive (or all three values lie on the same saturated side).
-         * Alpha times coverage is affine only if one factor is constant. */
-        float amin=0,amax=0;
-        for(unsigned c=0;c<4&&flat;++c){float lo=INFINITY,hi=-INFINITY;
-            for(unsigned i=0;i<3;++i){float rgba[4]={tri[i].r,tri[i].g,tri[i].b,tri[i].a};float z=fmaf(rgba[c],tri[i].mul[c],tri[i].add[c]);lo=fminf(lo,z);hi=fmaxf(hi,z);}
-            if(!(hi<=0||lo>=1||(lo>=0&&hi<=1)))flat=false;
-            if(c==3){amin=ui_shader_saturate(lo);amax=ui_shader_saturate(hi);}
-        }
-        if(amin!=amax&&(tri[0].coverage!=tri[1].coverage||tri[0].coverage!=tri[2].coverage))flat=false;
-        if(flat) for(unsigned i=0;i<3;++i) {
-            struct ui_debug_vertex *v=&tri[i];
-            v->r=ui_shader_saturate(fmaf(v->r,v->mul[0],v->add[0]));
-            v->g=ui_shader_saturate(fmaf(v->g,v->mul[1],v->add[1]));
-            v->b=ui_shader_saturate(fmaf(v->b,v->mul[2],v->add[2]));
-            v->a=ui_shader_saturate(fmaf(v->a,v->mul[3],v->add[3]))*v->coverage;
-            v->mode=UI_DEBUG_SOLID;
         }
         memcpy(list->ui_recorded.vertices+list->ui_recorded.count,tri,sizeof(tri));
         list->ui_recorded.count+=3;
@@ -3946,13 +4054,22 @@ static int32_t PE_MS_ABI queue_present_x(
         }
     }
 
+    struct queue_job *job=calloc(1,sizeof(*job));
+    if(!job)return E_OUTOFMEMORY;
+    job->kind=QUEUE_JOB_PRESENT;job->bytes=sizeof(*job);job->has_plane=plane_count!=0;
+    if(plane_count){job->token=planes[0].token;if(planes[0].resource_count)job->present_address=planes[0].resources[0]->gpu_address;}
+    if(!queue_enqueue(queue,job)){queue_job_free(job);return E_FAIL;}
+    return S_OK;
+}
+
+static void queue_publish_present(struct xbox_command_queue *queue,bool has_plane,uint64_t token,uint64_t address)
+{
     {
         pthread_mutex_lock(&ui_debug_lock);
         ui_debug_buffer_destroy(&ui_debug_ready);
-        if (plane_count && queue->ui_has_token && queue->ui_token == planes[0].token) {
+        if (has_plane && queue->ui_has_token && queue->ui_token == token) {
             ui_debug_ready = queue->ui_pending;
-            if(planes[0].resource_count && planes[0].resources && planes[0].resources[0])
-                ui_debug_ready.present_address=planes[0].resources[0]->gpu_address;
+            ui_debug_ready.present_address=address;
             queue->ui_pending = (struct ui_debug_buffer){0};
         }
         ui_debug_ready_valid = true;
@@ -3960,7 +4077,7 @@ static int32_t PE_MS_ABI queue_present_x(
         unsigned hit = atomic_fetch_add_explicit(&ui_presents, 1, memory_order_relaxed) + 1;
         if (hit <= 16 || (hit && !(hit & (hit - 1))))
             log_info("UI preview publish: token=%llu pending_token=%llu vertices=%zu",
-                     (unsigned long long)(plane_count ? planes[0].token : 0),
+                     (unsigned long long)token,
                      (unsigned long long)queue->ui_token, ui_debug_ready.count);
         ui_debug_buffer_clear(&queue->ui_pending);
         queue->ui_has_token = false;
@@ -3968,7 +4085,6 @@ static int32_t PE_MS_ABI queue_present_x(
     }
     guest_window_present_debug();
 
-    return S_OK;
 }
 
 static uint64_t PE_MS_ABI resource_get_gpu_virtual_address(

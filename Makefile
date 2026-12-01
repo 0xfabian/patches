@@ -8,7 +8,7 @@ CPPFLAGS += -isystem ../loader/include
 LDFLAGS += -shared -pthread
 LDLIBS += -lm
 
-SOURCES := $(filter-out src/game_file.c src/xgamesave.c,$(wildcard src/*.c))
+SOURCES := $(filter-out src/game_file.c src/xgamesave.c src/gpu_backend.c,$(wildcard src/*.c))
 MODULES := $(patsubst src/%.c,%.so,$(SOURCES))
 
 .PHONY: all debug clean
@@ -26,6 +26,7 @@ debug:
 
 clean:
 	rm -f *.so
+	rm -rf build
 
 synch.so xcrdapi.so: src/game_path.h
 sysinfo.so processthreads.so: src/win32_error.h
@@ -72,3 +73,25 @@ bink2scarlett.so: LDLIBS += \
     $(LIBREMPEG_DIR)/libavutil/libavutil.a \
     -Wl,--end-group \
     -lm -lz -pthread -ldl
+
+# PC replacement shaders: compile to DXBC SM5, not Xbox machine code.
+VKD3D_COMPILER ?= vkd3d-compiler
+PYTHON ?= python3
+build/replacement_vs.dxbc: shaders/replacement.hlsl
+	mkdir -p build
+	$(VKD3D_COMPILER) -x hlsl -b dxbc-tpf -p vs_5_0 -e vs_main -o $@ $<
+build/replacement_ps.dxbc: shaders/replacement.hlsl
+	mkdir -p build
+	$(VKD3D_COMPILER) -x hlsl -b dxbc-tpf -p ps_5_0 -e ps_main -o $@ $<
+build/replacement_shaders.h: build/replacement_vs.dxbc build/replacement_ps.dxbc
+	$(PYTHON) -c 'from pathlib import Path; print("\n".join("static const unsigned char replacement_"+s+"[]={"+",".join(str(x) for x in Path("build/replacement_"+s+".dxbc").read_bytes())+"};" for s in ("vs","ps")))' > $@.tmp
+	mv $@.tmp $@
+d3d12_xs.so: src/d3d12_xs.c src/gpu_backend.c src/gpu_backend.h src/ui_debug_frame.h build/replacement_shaders.h ../loader/include/iat_patch.h ../loader/include/pe_abi.h ../loader/include/host.h
+	$(CC) $(CPPFLAGS) -Ibuild $(CFLAGS) $(LDFLAGS) -o $@ src/d3d12_xs.c src/gpu_backend.c $(LDLIBS)
+window.so: src/gpu_backend.h src/ui_debug_frame.h
+
+# Standalone renderer validation, independent of the loader headers and game.
+.PHONY: gpu-smoke
+gpu-smoke: build/gpu-smoke
+build/gpu-smoke: tests/gpu_smoke.c src/gpu_backend.c src/gpu_backend.h src/ui_debug_frame.h build/replacement_shaders.h
+	$(CC) $(CFLAGS) -Isrc -Ibuild $(shell pkg-config --cflags libvkd3d libvkd3d-utils | sed 's/-I/-isystem /g') -o $@ tests/gpu_smoke.c src/gpu_backend.c $(shell pkg-config --libs libvkd3d libvkd3d-utils) -lm -pthread

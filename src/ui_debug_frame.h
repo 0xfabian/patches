@@ -6,8 +6,8 @@
 #include <stdlib.h>
 #include <stdatomic.h>
 
-/* Existing UI triangles use normalized window coordinates and straight RGBA.
- * The additional fields keep the optional standalone UI raster header usable. */
+/* Translated UI draw packets. Coordinates are normalized unless a guest
+ * position transform is attached. No host software rasterizer is used. */
 enum ui_debug_mode { UI_DEBUG_SOLID, UI_DEBUG_SDF_R8, UI_DEBUG_VECTOR_COVERAGE, UI_DEBUG_SHADER_VECTOR, UI_DEBUG_SHADER_RGBA, UI_DEBUG_SHADER_ALPHA, UI_DEBUG_SHADER_DITHER, UI_DEBUG_SHADER_MODULATE, UI_DEBUG_SHADER_SRGB, UI_DEBUG_CLEAR, UI_DEBUG_CALIBRATION };
 /* Immutable RGBA8 image snapshot; owned by the first vertex of a draw. */
 struct ui_debug_image { atomic_uint refs; unsigned width,height; uint64_t address; uint8_t pixels[]; };
@@ -22,6 +22,11 @@ struct ui_debug_vertex {
     float clip[4]; /* target-normalized rectangle */
     uint8_t blend; /* 0 source-over, 1 premultiplied, 2 replace, 3 src-alpha for alpha */
     bool draw_start, has_clip;
+    /* Original indexed UI vertex identity and position transform, retained
+     * for the native GPU backend. Other reconstructed draws leave these zero. */
+    bool gpu_indexed, gpu_transform;
+    uint16_t gpu_index;
+    float guest_xy[2], position_rows[8], gpu_viewport[4];
 };
 static inline void ui_debug_image_release(struct ui_debug_image *im)
 { if(im && atomic_fetch_sub_explicit(&im->refs,1,memory_order_acq_rel)==1) free(im); }
