@@ -539,14 +539,19 @@ static int xg_compute_texture_layout(const struct xg_resource_desc *d,
         (d->layout == 0x105 && !xg_bc_block_bytes(d->format)) ||
         (d->layout == 0x102 && xg_bc_block_bytes(d->format))))
         return 0;
-    /* Allow the observed singleton linear RGBA32_FLOAT render target.
-     * Its software backing has one 16-byte texel, not compression metadata.
-     * Keep all other render-target/depth profiles restricted. */
-    const int linear_singleton_rt = !l->tiled && d->layout == 0x100 &&
-        d->dimension == 3 && d->format == 2 && d->width == 1 &&
-        d->height == 1 && d->depth_or_array_size == 1 && d->mip_levels == 1 &&
-        (d->flags & 7u) == 1u;
-    if (d->layout != 0x10a && (d->flags & 3u) && !linear_singleton_rt)
+    /* Allow linear R8_UNORM render targets and singleton RGBA32_FLOAT
+     * render targets without auxiliary compression metadata.
+     * Other render-target and depth profiles remain restricted. */
+    const int linear_rt =
+        !l->tiled &&
+        d->layout == 0x100 &&
+        d->dimension == 3 &&
+        d->depth_or_array_size == 1 &&
+        d->mip_levels == 1 &&
+        (d->flags & 7u) == 1u &&
+        (d->format == 61 ||
+        (d->format == 2 && d->width == 1 && d->height == 1));
+    if (d->layout != 0x10a && (d->flags & 3u) && !linear_rt)
         return 0;
 
     if (!xg_standard_tile_shape_2d(d->format, &l->tile_width,

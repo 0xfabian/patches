@@ -8,7 +8,7 @@ CPPFLAGS += -isystem ../loader/include
 LDFLAGS += -shared -pthread
 LDLIBS += -lm
 
-SOURCES := $(filter-out src/game_file.c src/xgamesave.c src/native_gpu.c,$(wildcard src/*.c))
+SOURCES := $(filter-out src/game_file.c src/xgamesave.c src/bcpack.c,$(wildcard src/*.c))
 MODULES := $(patsubst src/%.c,%.so,$(SOURCES))
 
 .PHONY: all debug clean
@@ -30,6 +30,7 @@ clean:
 
 synch.so xcrdapi.so: src/game_path.h
 sysinfo.so processthreads.so: src/win32_error.h
+
 # Preserve the original synch.so export/handle registry, without textual .inc inclusion.
 synch.so: src/synch.c src/game_file.c src/xgamesave.c \
           src/game_file.h src/win32_error.h \
@@ -48,7 +49,6 @@ processthreads.so: sysinfo.so
 processthreads.so: LDLIBS += -L. -Wl,-rpath,'$$ORIGIN' -l:sysinfo.so
 $(MODULES): src/patch_diagnostics.h
 
-
 # SDL3 window backend
 window.so: CPPFLAGS += $(shell pkg-config --cflags sdl3)
 window.so: LDLIBS += $(shell pkg-config --libs sdl3)
@@ -59,7 +59,15 @@ d3d12_xs.so: LDLIBS += $(shell pkg-config --libs vulkan) -ldl
 
 crt_stdio.so crt_time.so: CFLAGS += -Wno-format-nonliteral
 
+# DirectStorage backend with integrated BCPack decoder.
 xcrdapi.so: LDLIBS += -lz
+xcrdapi.so: src/xcrdapi.c src/bcpack.c src/bcpack.h \
+            src/game_path.h \
+            ../loader/include/iat_patch.h \
+            ../loader/include/pe_abi.h \
+            ../loader/include/host.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ \
+		src/xcrdapi.c src/bcpack.c $(LDLIBS)
 
 LIBREMPEG_DIR ?= $(HOME)/librempeg
 
@@ -77,14 +85,18 @@ bink2scarlett.so: LDLIBS += \
 # Direct SPIR-V compilation. No DXBC/DXIL or vkd3d dependency.
 GLSLANG ?= glslangValidator
 PYTHON ?= python3
+
 build/replacement_vs.spv: shaders/replacement.vert shaders/replacement_common.glsl
 	mkdir -p build
 	$(GLSLANG) -V --target-env vulkan1.3 -Ishaders -o $@ $<
+
 build/replacement_ps.spv: shaders/replacement.frag shaders/replacement_common.glsl
 	mkdir -p build
 	$(GLSLANG) -V --target-env vulkan1.3 -Ishaders -o $@ $<
+
 build/replacement_shaders.h: build/replacement_vs.spv build/replacement_ps.spv
 	$(PYTHON) -c 'from pathlib import Path; import struct; print("\n".join("static const uint32_t replacement_"+s+"[]={"+",".join(hex(x[0]) for x in struct.iter_unpack("<I",Path("build/replacement_"+s+".spv").read_bytes()))+"};" for s in ("vs","ps")))' > $@.tmp
 	mv $@.tmp $@
+
 d3d12_xs.so: src/d3d12_xs.c build/replacement_shaders.h ../loader/include/iat_patch.h ../loader/include/pe_abi.h ../loader/include/host.h
 	$(CC) $(CPPFLAGS) -Ibuild $(CFLAGS) $(LDFLAGS) -o $@ src/d3d12_xs.c $(LDLIBS)

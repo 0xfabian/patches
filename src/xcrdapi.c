@@ -19,6 +19,7 @@
 
 #include "game_path.h"
 #include "patch_diagnostics.h"
+#include "bcpack.h"
 
 #define S_OK           ((int32_t)0x00000000u)
 #define E_PENDING      ((int32_t)0x8000000au)
@@ -321,9 +322,11 @@ static int32_t PE_MS_ABI configure_size(struct com_object *self, uint32_t bytes)
 #define DS_DESTINATION_PHYSICAL (UINT64_C(1) << 21)
 #define DS_SOURCE_MEMORY (UINT64_C(1) << 22)
 #define DS_ZLIB UINT64_C(1)
+#define DS_BCPACK_MASK (UINT64_C(0xf) << 1)
+#define DS_SWIZZLE_MASK (UINT64_C(0xffff) << 5)
 #define DS_MAX_BUFFER (32u * 1024u * 1024u)
 #define DS_PHYSICAL_PAGE_SIZE ((size_t)0x10000)
-#define DS_SUPPORTED_OPTIONS (DS_ZLIB | DS_DESTINATION_PHYSICAL | DS_SOURCE_MEMORY)
+#define DS_SUPPORTED_OPTIONS (DS_ZLIB | DS_BCPACK_MASK | DS_SWIZZLE_MASK | DS_DESTINATION_PHYSICAL | DS_SOURCE_MEMORY)
 
 extern int xmem_write_physical_pages(const uintptr_t *pages, uint16_t page_offset,
                                      const void *data, size_t size);
@@ -440,26 +443,43 @@ static int32_t execute_request(const struct storage_queue *queue,
     if (r->options & ~DS_SUPPORTED_OPTIONS)
         PATCH_RETURN_ERROR(DS_E_NOTIMPL);
     bool memory = (r->options & DS_SOURCE_MEMORY) != 0;
-    bool compressed = (r->options & DS_ZLIB) != 0;
+    bool zlib = (r->options & DS_ZLIB) != 0;
+    uint8_t bcpack = (uint8_t)((r->options & DS_BCPACK_MASK) >> 1);
+    unsigned swizzle = (unsigned)((r->options & DS_SWIZZLE_MASK) >> 5);
+    bool compressed = zlib || bcpack != 0;
+    if (bcpack > 7 || swizzle > 4)
+        PATCH_RETURN_ERROR(DS_E_NOTIMPL);
     if ((uint64_t)memory != queue->desc.source_type || !r->destination ||
-        !r->source_size || !r->destination_size || r->intermediate_size ||
+        !r->source_size || !r->destination_size ||
         r->source_size > DS_MAX_BUFFER || r->destination_size > DS_MAX_BUFFER)
         PATCH_RETURN_ERROR(E_INVALIDARG);
+    if (swizzle && r->destination_size % (swizzle == 1 ? 16384u : 32768u))
+        PATCH_RETURN_ERROR(E_INVALIDARG);
+    if (zlib && bcpack) {
+        if (!r->intermediate_size || r->intermediate_size > DS_MAX_BUFFER)
+            PATCH_RETURN_ERROR(E_INVALIDARG);
+    } else if (r->intermediate_size) {
+        PATCH_RETURN_ERROR(E_INVALIDARG);
+    }
     if (!compressed && r->source_size != r->destination_size)
+        PATCH_RETURN_ERROR(E_INVALIDARG);
+    if (bcpack && r->destination_size % ((bcpack == 1 || bcpack == 4) ? 8u : 16u))
         PATCH_RETURN_ERROR(E_INVALIDARG);
     if (memory && !r->source.memory)
         PATCH_RETURN_ERROR(E_POINTER);
     if (!memory && !r->source.file)
         PATCH_RETURN_ERROR(E_POINTER);
 
-    if (!compressed && memory && !(r->options & DS_DESTINATION_PHYSICAL)) {
+    if (!compressed && !swizzle && memory && !(r->options & DS_DESTINATION_PHYSICAL)) {
         memmove(r->destination, r->source.memory, r->source_size);
         return S_OK;
     }
 
-    /* Stage output before publishing, so failed reads/inflates do not
-     * modify the guest destination. */
+    /* Read and decompress into host buffers before publishing to the guest. */
     void *input = malloc(r->source_size);
+    void *inflated = NULL;
+    void *decoded = NULL;
+    void *swizzled = NULL;
     if (!input)
         PATCH_RETURN_ERROR(E_OUTOFMEMORY);
     int32_t hr = S_OK;
@@ -470,27 +490,67 @@ static int32_t execute_request(const struct storage_queue *queue,
     if (hr != S_OK)
         goto done;
 
-    if (!compressed) {
-        hr = write_destination(r, input);
-        goto done;
+    const void *data = input;
+    size_t data_size = r->source_size;
+
+    if (zlib) {
+        uint32_t expected = bcpack ? r->intermediate_size : r->destination_size;
+        inflated = malloc(expected);
+        if (!inflated) {
+            hr = E_OUTOFMEMORY;
+            goto done;
+        }
+        uLongf output_size = expected;
+        int z = uncompress(inflated, &output_size, data, data_size);
+        if (z != Z_OK || output_size != expected) {
+            log_err("DirectStorage inflate: zlib=%d output=%lu expected=%u",
+                    z, (unsigned long)output_size, expected);
+            hr = DS_E_FAIL;
+            goto done;
+        }
+        data = inflated;
+        data_size = expected;
     }
 
-    void *output = malloc(r->destination_size);
-    if (!output) {
-        hr = E_OUTOFMEMORY;
+    if (bcpack) {
+        decoded = malloc(r->destination_size);
+        if (!decoded) {
+            hr = E_OUTOFMEMORY;
+            goto done;
+        }
+        int rc = bcpack_decode(bcpack, data, data_size, decoded, r->destination_size);
+        if (rc != 0) {
+            log_err("DirectStorage BCPack: mode=%u src=%zu dst=%u rc=%d",
+                    (unsigned)bcpack, data_size, r->destination_size, rc);
+            if (rc == -4)
+                log_err("DirectStorage BCPack: embedded codec tables missing or invalid");
+            hr = rc == -3 ? E_OUTOFMEMORY : rc == -4 ? DS_E_NOTIMPL : DS_E_FAIL;
+            goto done;
+        }
+        data = decoded;
+        data_size = r->destination_size;
+    }
+
+    if (data_size != r->destination_size) {
+        hr = DS_E_FAIL;
         goto done;
     }
-    uLongf output_size = r->destination_size;
-    int z = uncompress(output, &output_size, input, r->source_size);
-    if (z != Z_OK || output_size != r->destination_size) {
-        log_err("DirectStorage inflate: zlib=%d output=%lu expected=%u",
-                 z, (unsigned long)output_size, r->destination_size);
-        hr = DS_E_FAIL;
-    } else {
-        hr = write_destination(r, output);
+    if (swizzle) {
+        swizzled = malloc(data_size);
+        if (!swizzled) { hr = E_OUTOFMEMORY; goto done; }
+        if (bcpack_swizzle(swizzle, data, swizzled, data_size) != 0) {
+            log_err("DirectStorage swizzle: mode=%u size=%zu", swizzle, data_size);
+            hr = E_INVALIDARG;
+            goto done;
+        }
+        data = swizzled;
     }
-    free(output);
+    hr = write_destination(r, data);
+
 done:
+    free(swizzled);
+    free(decoded);
+    free(inflated);
     free(input);
     return hr;
 }
