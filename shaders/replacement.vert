@@ -6,6 +6,7 @@ layout(location = 0) out vec4 color;
 layout(location = 1) out vec4 uvCoverage;
 layout(location = 2) out vec4 addColor;
 layout(location = 3) out vec4 mulColor;
+layout(location = 4) out vec2 maskUV;
 
 struct Vary {
     vec4 pos;
@@ -13,12 +14,13 @@ struct Vary {
     vec4 uvCoverage;
     vec4 add;
     vec4 mul;
+    vec2 mask;
 };
 
 Vary rawVertex(uint id)
 {
     Vary outputVertex = Vary(vec4(0, 0, 0, 1), vec4(1), vec4(0, 0, 1, 1),
-                             vec4(0), vec4(1));
+                             vec4(0), vec4(1), vec2(0));
     uint address = id * params.stride;
     uint mode = params.mode;
 
@@ -32,6 +34,106 @@ Vary rawVertex(uint id)
     if (mode == 10) {
         outputVertex.pos = vec4(vl3(params.posOffset + id * params.posStride), 1);
         outputVertex.color = vl4(params.colorOffset);
+        return outputVertex;
+    }
+
+    if (mode == 14 || mode == 17) {
+        uint attributes = vl(address + 4);
+        uint offset = mode == 14 ? ((attributes >> 16) & 255u) * 96u : 0u;
+        if (offset + 96u > params.cbBytes) {
+            outputVertex.pos = vec4(2, 2, 0, 1);
+            return outputVertex;
+        }
+
+        vec2 position = vl2(address + 8);
+        outputVertex.color = rgba(vl(address));
+        outputVertex.uvCoverage.z = float(attributes >> 24) / 255.0;
+        outputVertex.add = cb(offset);
+        outputVertex.mul = cb(offset + 16);
+        vec4 maskX = cb(offset + 32);
+        vec4 maskY = cb(offset + 48);
+        vec4 rowX = cb(offset + 64);
+        vec4 rowY = cb(offset + 80);
+        vec2 clip = vec2(dot(position, rowX.xy) + rowX.w,
+                         dot(position, rowY.xy) + rowY.w);
+        outputVertex.pos = vec4(clip, 0, 1);
+        outputVertex.mask = vec2(dot(clip, maskX.xy) + maskX.w,
+                                 dot(clip, maskY.xy) + maskY.w);
+        return outputVertex;
+    }
+
+    if (mode == 15 || mode == 16) {
+        uint attributes = vl(address);
+        uint offset = mode == 16 ? ((attributes >> 16) & 255u) * 128u : 0u;
+        if (offset + 128u > params.cbBytes) {
+            outputVertex.pos = vec4(2, 2, 0, 1);
+            return outputVertex;
+        }
+
+        vec2 position = vl2(address + 4);
+        outputVertex.uvCoverage.z = float(attributes >> 24) / 255.0;
+        outputVertex.add = cb(offset);
+        outputVertex.mul = cb(offset + 16);
+        vec4 maskX = cb(offset + 32);
+        vec4 maskY = cb(offset + 48);
+        vec4 rowX = cb(offset + 64);
+        vec4 rowY = cb(offset + 80);
+        vec4 rowU = cb(offset + 96);
+        vec4 rowV = cb(offset + 112);
+        vec2 clip = vec2(dot(position, rowX.xy) + rowX.w,
+                         dot(position, rowY.xy) + rowY.w);
+        outputVertex.pos = vec4(clip, 0, 1);
+        outputVertex.mask = vec2(dot(clip, maskX.xy) + maskX.w,
+                                 dot(clip, maskY.xy) + maskY.w);
+        outputVertex.uvCoverage.xy = vec2(dot(position, rowU.xy) + rowU.w,
+                                          dot(position, rowV.xy) + rowV.w);
+        return outputVertex;
+    }
+
+    if (mode == 18 || mode == 19) {
+        uint recordSize = mode == 18 ? 96u : 64u;
+        uint offset = (vl(address + 20) & 255u) * recordSize;
+        if (offset + recordSize > params.cbBytes) {
+            outputVertex.pos = vec4(2, 2, 0, 1);
+            return outputVertex;
+        }
+
+        vec2 position = vl2(address + 12);
+        uint positionOffset = offset + (mode == 18 ? 64u : 32u);
+        vec4 rowX = cb(positionOffset);
+        vec4 rowY = cb(positionOffset + 16u);
+        vec2 clip = vec2(dot(position, rowX.xy) + rowX.w,
+                         dot(position, rowY.xy) + rowY.w);
+        outputVertex.pos = vec4(clip, 0, 1);
+        outputVertex.color = rgba(vl(address)) * cb(offset + 16u) + cb(offset);
+        outputVertex.uvCoverage.xy = vl2(address + 4);
+        if (mode == 18) {
+            vec4 maskX = cb(offset + 32u);
+            vec4 maskY = cb(offset + 48u);
+            outputVertex.mask = vec2(dot(clip, maskX.xy) + maskX.w,
+                                     dot(clip, maskY.xy) + maskY.w);
+        }
+        return outputVertex;
+    }
+
+    if (mode == 13) {
+        if (params.cbBytes < 96u) {
+            outputVertex.pos = vec4(2, 2, 0, 1);
+            return outputVertex;
+        }
+
+        vec2 position = vl2(address + 12);
+        vec4 maskX = cb(32);
+        vec4 maskY = cb(48);
+        vec4 rowX = cb(64);
+        vec4 rowY = cb(80);
+        vec2 clip = vec2(dot(position, rowX.xy) + rowX.w,
+                         dot(position, rowY.xy) + rowY.w);
+        outputVertex.pos = vec4(clip, 0, 1);
+        outputVertex.color = rgba(vl(address)) * cb(16) + cb(0);
+        outputVertex.uvCoverage.xy = vl2(address + 4);
+        outputVertex.mask = vec2(dot(clip, maskX.xy) + maskX.w,
+                                 dot(clip, maskY.xy) + maskY.w);
         return outputVertex;
     }
 
@@ -110,6 +212,7 @@ void main()
             a.pos = a.pos + c.pos - b.pos;
             a.color = a.color + c.color - b.color;
             a.uvCoverage = a.uvCoverage + c.uvCoverage - b.uvCoverage;
+            a.mask = a.mask + c.mask - b.mask;
             outputVertex = a;
         }
     } else {
@@ -121,4 +224,5 @@ void main()
     uvCoverage = outputVertex.uvCoverage;
     addColor = outputVertex.add;
     mulColor = outputVertex.mul;
+    maskUV = outputVertex.mask;
 }

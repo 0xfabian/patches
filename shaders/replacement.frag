@@ -9,11 +9,13 @@ layout(location = 0) in vec4 color;
 layout(location = 1) in vec4 uvCoverage;
 layout(location = 2) in vec4 addColor;
 layout(location = 3) in vec4 mulColor;
+layout(location = 4) in vec2 maskUV;
 layout(location = 0) out vec4 fragColor;
 
 const uint VIDEO_LINEARIZE = 1u;
 const uint TARGET_SRGB = 2u;
 const uint SOURCE_SRGB = 4u;
+const uint TARGET_A8 = 8u;
 
 vec3 srgbDecode(vec3 encoded)
 {
@@ -63,6 +65,31 @@ vec4 shade()
 
     if (mode == 1 || mode == 10)
         return sat(vertexColor);
+
+    if (mode == 13 || mode == 18) {
+        // The guest samples both alpha channels directly; this is not SDF.
+        vertexColor.a *= texture(tex0, uv).a;
+        vertexColor.a *= texture(tex1, maskUV).a;
+        return vertexColor;
+    }
+
+    if (mode == 14 || mode == 17) {
+        vertexColor = sat(vertexColor * mulColor + addColor);
+        vertexColor.a *= coverage;
+        vertexColor.a *= texture(tex0, maskUV).a;
+        return vertexColor;
+    }
+
+    if (mode == 15 || mode == 16) {
+        vertexColor = sat(texture(tex0, uv) * mulColor + addColor);
+        vertexColor.a *= coverage * texture(tex1, maskUV).a;
+        return vertexColor;
+    }
+
+    if (mode == 19) {
+        vertexColor.a *= texture(tex0, uv).a;
+        return vertexColor;
+    }
 
     if (mode == 2 || mode == 3) {
         vertexColor = sat(vertexColor * mulColor + addColor);
@@ -123,4 +150,8 @@ vec4 shade()
 void main()
 {
     fragColor = shade();
+    // A8_UNORM attachments are stored as R8_UNORM on the host. Preserve
+    // alpha for blend factors while routing the guest alpha into host red.
+    if ((params.colorFlags & TARGET_A8) != 0u)
+        fragColor.r = fragColor.a;
 }

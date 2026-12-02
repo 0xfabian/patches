@@ -1034,6 +1034,7 @@ static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER,
 struct pso_entry {
     VkFormat rt, ds;
     unsigned blend, top, samples;
+    bool alpha_target;
     VkPipeline pso;
     struct pso_entry *next;
 };
@@ -2547,12 +2548,13 @@ command_segment_dynamic_texture(struct vulkan_command_segment *segment,
     return im;
 }
 static VkPipeline vulkan_get_replacement_pipeline(
-    VkFormat rt, VkFormat ds, unsigned blend, unsigned topology, unsigned samples)
+    VkFormat rt, VkFormat ds, unsigned blend, unsigned topology, unsigned samples,
+    bool alpha_target)
 {
     pthread_mutex_lock(&pso_lock);
     for (struct pso_entry *e = psos; e; e = e->next)
         if (e->rt == rt && e->ds == ds && e->blend == blend && e->top == topology &&
-            e->samples == samples) {
+            e->samples == samples && e->alpha_target == alpha_target) {
             pthread_mutex_unlock(&pso_lock);
             return e->pso;
         }
@@ -2608,6 +2610,15 @@ static VkPipeline vulkan_get_replacement_pipeline(
         .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
         .alphaBlendOp = VK_BLEND_OP_ADD,
         .colorWriteMask = 15};
+    /* DXGI A8 is backed by Vulkan R8. Its stored red component represents
+     * guest alpha, so use the guest alpha blend equation for that component.
+     * Keep the fragment's alpha intact for SRC_ALPHA blend factors. */
+    if (alpha_target) {
+        ba.srcColorBlendFactor = ba.srcAlphaBlendFactor;
+        ba.dstColorBlendFactor = ba.dstAlphaBlendFactor;
+        ba.colorBlendOp = ba.alphaBlendOp;
+        ba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
+    }
     VkPipelineColorBlendStateCreateInfo cb = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .attachmentCount = 1,
@@ -2647,6 +2658,7 @@ static VkPipeline vulkan_get_replacement_pipeline(
     e->blend = blend;
     e->top = topology;
     e->samples = samples;
+    e->alpha_target = alpha_target;
     e->next = psos;
     psos = e;
     pthread_mutex_unlock(&pso_lock);
@@ -2783,12 +2795,14 @@ static bool vulkan_record_draw(struct vulkan_command_segment *segment,
         if (!index_page)
             return false;
     }
+    bool alpha_target = draw->target->desc.format == 65;
     VkPipeline p = vulkan_get_replacement_pipeline(
         draw->target->format,
         draw->depth ? draw->depth->format : VK_FORMAT_UNDEFINED,
         draw->blend,
         draw->topology,
-        draw->target->desc.samples ? draw->target->desc.samples : 1);
+        draw->target->desc.samples ? draw->target->desc.samples : 1,
+        alpha_target);
     if (!p)
         return false;
     VkDescriptorSet set = command_segment_bind_descriptors(segment, draw);
@@ -2850,7 +2864,8 @@ static bool vulkan_record_draw(struct vulkan_command_segment *segment,
             (vulkan_format_is_srgb(draw->target->format) ? 2u : 0u) |
             (draw->textures[0].image && vulkan_format_is_srgb(sampled_image_format(&draw->textures[0]))
                  ? 4u
-                 : 0u)};
+                 : 0u) |
+            (alpha_target ? 8u : 0u)};
     float gamma_exponent = draw->video_gamma > 0.0f ? draw->video_gamma : 1.0f;
     memcpy(&args[10], &gamma_exponent, sizeof(gamma_exponent));
     vkCmdPushConstants(segment->command_buffer,
@@ -2933,8 +2948,11 @@ static bool command_segment_clear_color(struct vulkan_command_segment *segment,
         for (unsigned i = 0; i < 4; ++i)
             v.color.int32[i] = isnan(c[i]) ? 0 : c[i] <= (float)INT32_MIN ? INT32_MIN :
                                c[i] >= (float)INT32_MAX ? INT32_MAX : (int32_t)c[i];
-    } else
+    } else {
         memcpy(v.color.float32, c, 16);
+        if (image->desc.format == 65)
+            v.color.float32[0] = c[3];
+    }
     return clear_attachment(segment, image, VK_IMAGE_ASPECT_COLOR_BIT, v, n, rects);
 }
 static bool command_segment_clear_depth(struct vulkan_command_segment *segment,
@@ -5318,7 +5336,16 @@ enum ui_cpu_shader_id {
     UI_CPU_TEXTURE_SRGB,
     UI_CPU_BINK,
     UI_CPU_STREAM_CLEAR,
-    UI_CPU_STREAM_CALIBRATION
+    UI_CPU_STREAM_CALIBRATION,
+    /* Mode 12 is reserved for the native PresentX blit. */
+    UI_CPU_TEXTURE_MASKED = 13,
+    UI_CPU_VECTOR_MASKED_BATCHED = 14,
+    UI_CPU_RGBA_MASKED = 15,
+    UI_CPU_RGBA_MASKED_BATCHED = 16,
+    UI_CPU_VECTOR_MASKED_SINGLE = 17,
+    UI_CPU_ALPHA_MASKED_BATCHED = 18,
+    UI_CPU_ALPHA_BATCHED = 19,
+    UI_CPU_SHADER_COUNT
 };
 static enum ui_cpu_shader_id ui_cpu_identify(const void *p);
 static unsigned ui_tile_offset(unsigned mode, unsigned bytes, bool rbplus, unsigned x, unsigned y)
@@ -5333,6 +5360,19 @@ static unsigned ui_tile_offset(unsigned mode, unsigned bytes, bool rbplus, unsig
                                            {0, 0, 1, 2, -1, -2, -3, 3, -4, 4, -5, 5},
                                            {0, 0, 0, 1, -1, -2, 2, 3, -3, 4, -4, 5},
                                            {0, 0, 0, 0, -1, -2, 1, 2, -3, 3, -4, 4}};
+    /* SW_64KB_D, 16-byte BC blocks: verified against a live 0x10a BC7
+     * texture. The 64x64 block tile is row-major at the macro level.
+     * Each address bit below is a single coordinate bit, no XOR. */
+    if (mode == 10) {
+        static const int8_t display64[12] = {1, -1, 2, -2, -3, 3, -4, 4, -5, 5, -6, 6};
+        unsigned offset = 0;
+        for (unsigned i = 0; i < 12; ++i) {
+            int bit = display64[i];
+            unsigned value = bit > 0 ? x >> (bit - 1) : y >> (-bit - 1);
+            offset |= (value & 1u) << (i + 4);
+        }
+        return offset;
+    }
     unsigned b = (unsigned)__builtin_ctz(bytes), n = mode == 2 ? 8 : 12, off = 0;
     const int8_t *pat = mode == 2 ? display[b] : standard[b];
     for (unsigned i = 0; i < n; ++i) {
@@ -7486,6 +7526,8 @@ static const char *gfx10_build_image_view(const struct xbox_resource *r,
         mode = 2;
     else if (d->layout == 0x105 && (dim == 4 || volume))
         mode = 5;
+    else if (d->layout == 0x10a && dim == 4 && !volume)
+        mode = 10;
     else
         return "unsupported image swizzle";
 
@@ -7495,6 +7537,8 @@ static const char *gfx10_build_image_view(const struct xbox_resource *r,
     bool bc = code >= 169 && code <= 182;
     if (bc && (uav || volume || !mode))
         return "BC image layout unsupported";
+    if (mode == 10 && (!bc || bytes != 16 || d->mip_levels != 1 || uav || (d->flags & 3u)))
+        return "unverified 64K image layout";
     if (uav && (!(d->flags & 4u) || format == 29))
         return "unsupported image UAV format or flags";
 
@@ -7556,7 +7600,7 @@ static const char *gfx10_build_image_view(const struct xbox_resource *r,
     }
 
     uint64_t va = r->gpu_address;
-    uint64_t alignment = mode == 5 ? 4096 : 256;
+    uint64_t alignment = mode == 10 ? 65536 : mode == 5 ? 4096 : 256;
     if (!va || (va & (alignment - 1)) || va >= (UINT64_C(1) << 48))
         return "image address unsupported";
     if (!d->width || d->width > 16384 || !d->height || d->height > 16384)
@@ -7590,6 +7634,9 @@ static const char *gfx10_build_image_view(const struct xbox_resource *r,
             }
         } else if (!gfx10_micro_mip_size(width, height, bytes, d->mip_levels, &footprint))
             return "image mip footprint unsupported";
+    } else if (mode == 10) {
+        /* A 64 KiB tile holds 64x64 sixteen-byte BC blocks (256x256 texels). */
+        footprint = (uint64_t)((width + 255u) / 256u) * ((height + 255u) / 256u) * 65536u;
     } else {
         static const uint8_t tw[2][5] = {{16, 16, 8, 8, 4}, {64, 64, 32, 32, 16}};
         static const uint8_t th[2][5] = {{16, 8, 8, 4, 4}, {64, 32, 32, 16, 16}};
@@ -9847,6 +9894,26 @@ static enum ui_cpu_shader_id ui_cpu_classify(const struct xbox_graphics_pipeline
          UI_CPU_TEXTURE_MODULATE},
         {576, 512, UINT64_C(0xa88b2180f4358252), UINT64_C(0x2c35f740d0911d14), UI_CPU_TEXTURE_SRGB},
         {576, 576, UINT64_C(0xa2f907d81dd1ab7c), UINT64_C(0x88bc8ab5a612f077), UI_CPU_BINK},
+        {448,
+         512,
+         UINT64_C(0x91e348dabbf73b39),
+         UINT64_C(0x297556b05597c286),
+         UI_CPU_TEXTURE_MASKED},
+        {512,
+         640,
+         UINT64_C(0x93a5c4ff6391b38f),
+         UINT64_C(0x8fcdb37a64869c24),
+         UI_CPU_VECTOR_MASKED_BATCHED},
+        {512, 576, UINT64_C(0x4eae45546a20a061), UINT64_C(0xab7281183f23f2bc),
+         UI_CPU_RGBA_MASKED},
+        {512, 768, UINT64_C(0xbc54e8345ce0769e), UINT64_C(0x825a14cc15b992e5),
+         UI_CPU_RGBA_MASKED_BATCHED},
+        {448, 576, UINT64_C(0x6782f4c0ad1e9c62), UINT64_C(0xc02d0ccbf388ee00),
+         UI_CPU_VECTOR_MASKED_SINGLE},
+        {448, 640, UINT64_C(0xfc986b6b1999e0ff), UINT64_C(0x0e056cae78ed711e),
+         UI_CPU_ALPHA_MASKED_BATCHED},
+        {384, 576, UINT64_C(0x2f09c21fbc7812a3), UINT64_C(0x598d62fae6eeae6e),
+         UI_CPU_ALPHA_BATCHED},
     };
     if (!g || !g->parts[2].data || !g->parts[4].data)
         return UI_CPU_UNKNOWN;
@@ -10595,8 +10662,8 @@ static bool native_guest_read(void *ctx, uint64_t va, void *dst, size_t n)
 }
 static void native_skip(unsigned shader, const char *why)
 {
-    static atomic_uint counts[12];
-    if (shader >= 12)
+    static atomic_uint counts[UI_CPU_SHADER_COUNT];
+    if (shader >= UI_CPU_SHADER_COUNT)
         shader = 0;
     unsigned n = atomic_fetch_add_explicit(&counts[shader], 1, memory_order_relaxed) + 1;
     if (n <= 4 || !(n & (n - 1)))
@@ -10905,7 +10972,8 @@ struct guest_texture_level {
     unsigned tile_width, tile_height, tile_bytes, tile_columns;
 };
 
-/* Only the verified 0x100/0x102/0x105 Xbox layouts. Opaque layout is never
+/* Verified Xbox layouts 0x100/0x102/0x105, plus single-mip 16-byte BC
+ * 0x10a (64 KiB display tiling). Opaque layout is never
  * interpreted as linear RAM. Width/height used for tile allocation are ceil
  * shifted; logical dimensions used by Vulkan are floor shifted. */
 static bool guest_texture_level_layout(unsigned width, unsigned height, unsigned levels,
@@ -10915,7 +10983,9 @@ static bool guest_texture_level_layout(unsigned width, unsigned height, unsigned
 {
     if (!width || !height || width > 16384 || height > 16384 || !levels || levels > 16 ||
         mip >= levels || !bytes || bytes > 16 || (bytes & (bytes - 1)) ||
-        (mode != 0 && mode != 2 && mode != 5))
+        (mode != 0 && mode != 2 && mode != 5 && mode != 10))
+        return false;
+    if (mode == 10 && (!compressed || bytes != 16 || levels != 1))
         return false;
     memset(level, 0, sizeof(*level));
     level->width = image_mip_extent(width, mip);
@@ -10934,9 +11004,15 @@ static bool guest_texture_level_layout(unsigned width, unsigned height, unsigned
     static const unsigned tile_widths[2][5] = {{16, 16, 8, 8, 4}, {64, 64, 32, 32, 16}};
     static const unsigned tile_heights[2][5] = {{16, 8, 8, 4, 4}, {64, 32, 32, 16, 16}};
     unsigned index = (unsigned)__builtin_ctz(bytes);
-    level->tile_width = tile_widths[mode == 5][index];
-    level->tile_height = tile_heights[mode == 5][index];
-    level->tile_bytes = mode == 5 ? 4096 : 256;
+    if (mode == 10) {
+        level->tile_width = 64;
+        level->tile_height = 64;
+        level->tile_bytes = 65536;
+    } else {
+        level->tile_width = tile_widths[mode == 5][index];
+        level->tile_height = tile_heights[mode == 5][index];
+        level->tile_bytes = mode == 5 ? 4096 : 256;
+    }
     unsigned storage_width = width, storage_height = height;
     for (unsigned current = 0; current < levels; ++current) {
         unsigned elements_x = compressed ? (storage_width + 3u) / 4u : storage_width;
@@ -11068,6 +11144,8 @@ static bool copy_texture_from_guest(struct vulkan_command_segment *segment,
             mode = 2;
         else if (description->layout == 0x105)
             mode = 5;
+        else if (description->layout == 0x10a)
+            mode = 10;
         else
             return false;
         unsigned padded_pitch = (((unsigned)description->width * bytes + 255u) & ~255u) / bytes;
@@ -11433,8 +11511,12 @@ static struct vulkan_sampled_image native_texture(struct vulkan_command_segment 
     unsigned mode = (d[3] >> 20) & 31u;
     unsigned levels = ((d[5] >> 4) & 15u) + 1u;
     if (width > 8192 || height > 8192 || first >= levels || last >= levels ||
-        last < first || !b || (mode != 0 && mode != 2 && mode != 5)) {
+        last < first || !b || (mode != 0 && mode != 2 && mode != 5 && mode != 10)) {
         why = "unsupported size, mip chain or tiling";
+        goto rejected;
+    }
+    if (mode == 10 && (va & 65535u)) {
+        why = "unaligned 64K image base";
         goto rejected;
     }
     struct guest_texture_level layout;
@@ -11699,10 +11781,27 @@ static void command_list_record_guest_draw(struct xbox_command_list *list,
         if (!graphics->has_index_buffer || !b || (uint64_t)first + count > index_buffer->size / b)
             goto out;
     }
-    unsigned stride = shader == UI_CPU_VECTOR_BATCHED || shader == UI_CPU_VECTOR_SINGLE  ? 16
-                      : shader == UI_CPU_TEXTURE_ALPHA                                   ? 20
-                      : shader == UI_CPU_TEXTURE_RGBA || shader == UI_CPU_TEXTURE_DITHER ? 12
-                                                                                         : 24;
+    unsigned stride = 24;
+    switch (shader) {
+    case UI_CPU_VECTOR_BATCHED:
+    case UI_CPU_VECTOR_SINGLE:
+    case UI_CPU_VECTOR_MASKED_BATCHED:
+    case UI_CPU_VECTOR_MASKED_SINGLE:
+        stride = 16;
+        break;
+    case UI_CPU_TEXTURE_ALPHA:
+    case UI_CPU_TEXTURE_MASKED:
+        stride = 20;
+        break;
+    case UI_CPU_TEXTURE_RGBA:
+    case UI_CPU_TEXTURE_DITHER:
+    case UI_CPU_RGBA_MASKED:
+    case UI_CPU_RGBA_MASKED_BATCHED:
+        stride = 12;
+        break;
+    default:
+        break;
+    }
     if (shader != UI_CPU_STREAM_CLEAR &&
         (vertex_buffer->stride_or_format != stride || !vertex_buffer->size ||
          vertex_buffer->size > 64u * 1024u * 1024u ||
@@ -11774,6 +11873,84 @@ static void command_list_record_guest_draw(struct xbox_command_list *list,
             draw.textures[0] = native_texture(segment, device, table, texture_offset, false);
             if (!draw.textures[0].image)
                 goto out;
+            break;
+        }
+        case UI_CPU_TEXTURE_MASKED:
+            /* T# at +0x00 and +0x20, VS constant buffer at +0x40. */
+            failure_reason = "masked texture constant descriptor";
+            if (!native_cb_desc(device, table, 64, &constant_address, &constant_size))
+                goto out;
+            draw.constants = command_segment_upload_guest(
+                segment, device, native_guest_read, constant_address, 96);
+            draw.cb_bytes = 96;
+            failure_reason = "masked texture source SRV (table+0x00)";
+            draw.textures[0] = native_texture(segment, device, table, 0, false);
+            if (!draw.textures[0].image)
+                goto out;
+            failure_reason = "masked texture mask SRV (table+0x20)";
+            draw.textures[1] = native_texture(segment, device, table, 32, false);
+            if (!draw.textures[1].image)
+                goto out;
+            break;
+        case UI_CPU_VECTOR_MASKED_BATCHED:
+            /* The vertex selector is an 8-bit index into six float4 rows.
+             * Match the original shader's maximum 256-entry address range. */
+            failure_reason = "masked vector constant descriptor (table+0x20)";
+            if (!native_cb_desc(device, table, 32, &constant_address, &constant_size) ||
+                constant_size < 96)
+                goto out;
+            if (constant_size > 256u * 96u)
+                constant_size = 256u * 96u;
+            draw.constants = command_segment_upload_guest(
+                segment, device, native_guest_read, constant_address, constant_size);
+            draw.cb_bytes = (unsigned)constant_size;
+            failure_reason = "masked vector mask SRV (table+0x00)";
+            draw.textures[0] = native_texture(segment, device, table, 0, false);
+            if (!draw.textures[0].image)
+                goto out;
+            break;
+        case UI_CPU_RGBA_MASKED:
+        case UI_CPU_RGBA_MASKED_BATCHED:
+        case UI_CPU_VECTOR_MASKED_SINGLE:
+        case UI_CPU_ALPHA_MASKED_BATCHED:
+        case UI_CPU_ALPHA_BATCHED: {
+            bool rgba_masked = shader == UI_CPU_RGBA_MASKED ||
+                               shader == UI_CPU_RGBA_MASKED_BATCHED;
+            bool vector_single = shader == UI_CPU_VECTOR_MASKED_SINGLE;
+            bool alpha_masked = shader == UI_CPU_ALPHA_MASKED_BATCHED;
+            bool batched = shader == UI_CPU_RGBA_MASKED_BATCHED ||
+                           shader == UI_CPU_ALPHA_MASKED_BATCHED ||
+                           shader == UI_CPU_ALPHA_BATCHED;
+            bool two_textures = rgba_masked || alpha_masked;
+            size_t record_size = rgba_masked ? 128 :
+                                 shader == UI_CPU_ALPHA_BATCHED ? 64 : 96;
+            unsigned constant_offset = two_textures ? 64 : 32;
+            failure_reason = "settings UI constant descriptor";
+            if (!native_cb_desc(device, table, constant_offset,
+                                &constant_address, &constant_size))
+                goto out;
+            if (batched) {
+                if (constant_size < record_size)
+                    goto out;
+                if (constant_size > record_size * 256)
+                    constant_size = record_size * 256;
+            } else {
+                constant_size = record_size;
+            }
+            draw.constants = command_segment_upload_guest(
+                segment, device, native_guest_read, constant_address, constant_size);
+            draw.cb_bytes = (unsigned)constant_size;
+            failure_reason = vector_single ? "settings vector mask SRV" :
+                                             "settings UI source SRV";
+            draw.textures[0] = native_texture(segment, device, table, 0, false);
+            if (!draw.textures[0].image)
+                goto out;
+            if (two_textures) {
+                failure_reason = "settings UI mask SRV";
+                draw.textures[1] = native_texture(segment, device, table, 32, false);
+                if (!draw.textures[1].image)
+                    goto out;
+            }
             break;
         }
         case UI_CPU_TINT:
