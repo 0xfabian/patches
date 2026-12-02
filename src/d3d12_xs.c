@@ -41,6 +41,7 @@ struct vulkan_image_desc {
     uint32_t width, height, format, flags;
     uint16_t levels, layers;
     uint32_t samples;
+    bool mutable_views;
 };
 typedef bool (*guest_memory_read_fn)(void *, uint64_t, void *, size_t);
 /* Native instance is shared across queues. WSI extension list from SDL. */
@@ -78,7 +79,11 @@ command_segment_dynamic_texture(struct vulkan_command_segment *,
 struct vulkan_sampled_image {
     struct vulkan_image_backing *image;
     unsigned mapping;
+    unsigned view_format; /* DXGI; zero means use the backing format. */
+    unsigned first_mip;
+    unsigned mip_count;   /* Zero retains the existing single-level UI view. */
 };
+
 /* Temporary draw bindings, consumed immediately by vkCmdDraw*. Never queued as frame data. */
 struct vulkan_draw_parameters {
     struct vulkan_image_backing *target;
@@ -1034,19 +1039,21 @@ struct pso_entry {
 };
 static struct pso_entry *psos;
 struct view_entry {
-    unsigned mapping;
+    unsigned mapping, first_mip, mip_count;
+    VkFormat format;
     VkImageView view;
     struct view_entry *next;
 };
 struct vulkan_image_backing {
     atomic_uint refs;
+    atomic_bool copy_recorded;
     struct vulkan_image_desc desc;
     VkImage image;
     VkDeviceMemory memory;
     VkImageView attachment;
     VkFormat format;
     VkImageAspectFlags aspect;
-    bool swap, linear_filter;
+    bool swap, linear_filter, mutable_format;
     VkCommandPool init_pool;
     VkFence init_fence;
     struct view_entry *views;
@@ -1058,12 +1065,17 @@ struct upload_page {
     size_t used, size;
     struct upload_page *next;
 };
+static unsigned ui_tile_offset(unsigned mode, unsigned bytes, bool rbplus, unsigned x, unsigned y);
+
 struct pending_read {
     void *ctx;
     guest_memory_read_fn read;
     uint64_t va;
     void *dest;
     size_t bytes, rows, source_pitch, dest_pitch;
+    unsigned tile_mode, tile_width, tile_height, tile_bytes, tile_columns;
+    unsigned element_bytes, source_x, source_y;
+    size_t tiled_footprint;
     struct pending_read *next;
 };
 struct uploaded_range {
@@ -1360,10 +1372,145 @@ static VkFormat vulkan_format_from_dxgi(unsigned f)
         return VK_FORMAT_BC7_UNORM_BLOCK;
     case 99:
         return VK_FORMAT_BC7_SRGB_BLOCK;
+    case 3:
+        return VK_FORMAT_R32G32B32A32_UINT;
+    case 4:
+        return VK_FORMAT_R32G32B32A32_SINT;
+    case 12:
+        return VK_FORMAT_R16G16B16A16_UINT;
+    case 13:
+        return VK_FORMAT_R16G16B16A16_SNORM;
+    case 14:
+        return VK_FORMAT_R16G16B16A16_SINT;
+    case 17:
+        return VK_FORMAT_R32G32_UINT;
+    case 18:
+        return VK_FORMAT_R32G32_SINT;
+    case 25:
+        return VK_FORMAT_A2B10G10R10_UINT_PACK32;
+    case 30:
+        return VK_FORMAT_R8G8B8A8_UINT;
+    case 31:
+        return VK_FORMAT_R8G8B8A8_SNORM;
+    case 32:
+        return VK_FORMAT_R8G8B8A8_SINT;
+    case 36:
+        return VK_FORMAT_R16G16_UINT;
+    case 37:
+        return VK_FORMAT_R16G16_SNORM;
+    case 38:
+        return VK_FORMAT_R16G16_SINT;
+    case 43:
+        return VK_FORMAT_R32_SINT;
+    case 50:
+        return VK_FORMAT_R8G8_UINT;
+    case 51:
+        return VK_FORMAT_R8G8_SNORM;
+    case 52:
+        return VK_FORMAT_R8G8_SINT;
+    case 59:
+        return VK_FORMAT_R16_SINT;
+    case 62:
+        return VK_FORMAT_R8_UINT;
+    case 63:
+        return VK_FORMAT_R8_SNORM;
+    case 64:
+        return VK_FORMAT_R8_SINT;
     default:
         return VK_FORMAT_UNDEFINED;
     }
 }
+/* DXGI view compatibility families. Do not mix depth/stencil and color aspects. */
+static unsigned dxgi_format_family(unsigned format)
+{
+    if (format >= 1 && format <= 4)
+        return 1;
+    if (format >= 9 && format <= 14)
+        return 9;
+    if (format >= 15 && format <= 18)
+        return 15;
+    if (format >= 23 && format <= 25)
+        return 23;
+    if (format >= 27 && format <= 32)
+        return 27;
+    if (format >= 33 && format <= 38)
+        return 33;
+    if (format == 39 || (format >= 41 && format <= 43))
+        return 39;
+    if (format >= 48 && format <= 52)
+        return 48;
+    if (format == 53 || (format >= 54 && format <= 59 && format != 55))
+        return 53;
+    if (format >= 60 && format <= 64)
+        return 60;
+    if (format >= 70 && format <= 72)
+        return 70;
+    if (format >= 73 && format <= 75)
+        return 73;
+    if (format >= 76 && format <= 78)
+        return 76;
+    if (format >= 79 && format <= 81)
+        return 79;
+    if (format >= 82 && format <= 84)
+        return 82;
+    if (format == 87 || format == 90 || format == 91)
+        return 90;
+    if (format >= 94 && format <= 96)
+        return 94;
+    if (format >= 97 && format <= 99)
+        return 97;
+    return 0;
+}
+
+static bool dxgi_views_compatible(unsigned resource_format, unsigned view_format)
+{
+    unsigned family = dxgi_format_family(resource_format);
+    return resource_format == view_format ||
+           (family != 0 && family == dxgi_format_family(view_format));
+}
+
+static bool vulkan_format_is_uint(VkFormat format)
+{
+    switch (format) {
+    case VK_FORMAT_R32G32B32A32_UINT:
+    case VK_FORMAT_R16G16B16A16_UINT:
+    case VK_FORMAT_R32G32_UINT:
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+    case VK_FORMAT_R8G8B8A8_UINT:
+    case VK_FORMAT_R16G16_UINT:
+    case VK_FORMAT_R8G8_UINT:
+    case VK_FORMAT_R8_UINT:
+    case VK_FORMAT_R16_UINT:
+    case VK_FORMAT_R32_UINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool vulkan_format_is_sint(VkFormat format)
+{
+    switch (format) {
+    case VK_FORMAT_R32G32B32A32_SINT:
+    case VK_FORMAT_R16G16B16A16_SINT:
+    case VK_FORMAT_R32G32_SINT:
+    case VK_FORMAT_R8G8B8A8_SINT:
+    case VK_FORMAT_R16G16_SINT:
+    case VK_FORMAT_R32_SINT:
+    case VK_FORMAT_R8G8_SINT:
+    case VK_FORMAT_R16_SINT:
+    case VK_FORMAT_R8_SINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool vulkan_format_is_integer(VkFormat format)
+{
+    return vulkan_format_is_uint(format) || vulkan_format_is_sint(format);
+}
+
 static bool vulkan_format_is_srgb(VkFormat f)
 {
     switch (f) {
@@ -1400,25 +1547,88 @@ static unsigned dxgi_format_block_bytes(unsigned f, bool *bc)
     case 99:
         *bc = true;
         return 16;
+    case 62:
+    case 63:
+    case 64:
     case 61:
     case 65:
         return 1;
+    case 50:
+    case 51:
+    case 52:
+    case 59:
     case 49:
+    case 55:
     case 54:
     case 56:
     case 57:
     case 58:
         return 2;
+    case 3:
+    case 4:
     case 2:
         return 16;
+    case 12:
+    case 13:
+    case 14:
+    case 17:
+    case 18:
     case 10:
     case 11:
     case 16:
         return 8;
-    default:
+    case 24:
+    case 25:
+    case 30:
+    case 31:
+    case 32:
+    case 36:
+    case 37:
+    case 38:
+    case 43:
+    case 26:
+    case 28:
+    case 29:
+    case 34:
+    case 35:
+    case 40:
+    case 41:
+    case 42:
+    case 45:
+    case 87:
+    case 91:
         return 4;
+    default:
+        return 0;
     }
 }
+static unsigned image_mip_extent(unsigned extent, unsigned mip)
+{
+    if (mip >= 32)
+        return 1;
+    extent >>= mip;
+    return extent ? extent : 1;
+}
+
+static unsigned image_mip_count(const struct vulkan_image_desc *description)
+{
+    return description->levels ? description->levels : 1;
+}
+
+static bool image_mip_rows(const struct vulkan_image_desc *description, unsigned mip,
+                           size_t *row_bytes, size_t *rows)
+{
+    bool compressed;
+    unsigned bytes = dxgi_format_block_bytes(description->format, &compressed);
+    if (!bytes || mip >= image_mip_count(description))
+        return false;
+    unsigned width = image_mip_extent(description->width, mip);
+    unsigned height = image_mip_extent(description->height, mip);
+    *row_bytes = (size_t)(compressed ? (width + 3u) / 4u : width) * bytes;
+    *rows = compressed ? (height + 3u) / 4u : height;
+    return *row_bytes && *rows <= MAX_IMAGE_BYTES / *row_bytes;
+}
+
 static VkImageSubresourceRange image_backing_subresource_range(const struct vulkan_image_backing *i)
 {
     return (VkImageSubresourceRange){
@@ -1522,7 +1732,9 @@ image_backing_create(const struct vulkan_image_desc *description)
     if (!i)
         return NULL;
     atomic_init(&i->refs, 1);
+    atomic_init(&i->copy_recorded, false);
     i->desc = *description;
+    i->desc.levels = image_mip_count(description);
     i->format = f;
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(vulkan.physical_device, f, &fp);
@@ -1538,8 +1750,15 @@ image_backing_create(const struct vulkan_image_desc *description)
         use |= VK_IMAGE_USAGE_SAMPLED_BIT;
         if (description->flags & 1)
             use |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if ((description->flags & 4) &&
+            (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+            use |= VK_IMAGE_USAGE_STORAGE_BIT;
     }
+    i->mutable_format = description->mutable_views &&
+                        i->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+                        dxgi_format_family(description->format) != 0;
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .flags = i->mutable_format ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0,
                             .imageType = VK_IMAGE_TYPE_2D,
                             .format = f,
                             .extent = {description->width, description->height, 1},
@@ -1552,8 +1771,15 @@ image_backing_create(const struct vulkan_image_desc *description)
                             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     VkImageFormatProperties ip;
-    if (vkGetPhysicalDeviceImageFormatProperties(
-            vulkan.physical_device, f, ci.imageType, ci.tiling, use, 0, &ip) != VK_SUCCESS ||
+    VkResult format_result = vkGetPhysicalDeviceImageFormatProperties(
+        vulkan.physical_device, f, ci.imageType, ci.tiling, use, ci.flags, &ip);
+    if (format_result == VK_ERROR_FORMAT_NOT_SUPPORTED && i->mutable_format) {
+        ci.flags = 0;
+        i->mutable_format = false;
+        format_result = vkGetPhysicalDeviceImageFormatProperties(
+            vulkan.physical_device, f, ci.imageType, ci.tiling, use, ci.flags, &ip);
+    }
+    if (format_result != VK_SUCCESS ||
         !(ip.sampleCounts & ci.samples) || ci.mipLevels > ip.maxMipLevels ||
         description->width > ip.maxExtent.width || description->height > ip.maxExtent.height)
         goto fail;
@@ -1605,56 +1831,97 @@ static void image_backing_release(struct vulkan_image_backing *i)
         vkFreeMemory(vulkan.device, i->memory, NULL);
     free(i);
 }
-static VkImageView sample_view(struct vulkan_image_backing *i, unsigned map)
+static VkFormat sampled_image_format(const struct vulkan_sampled_image *binding)
 {
-    if (!i)
-        i = dummy_texture;
-    if (!i || i->aspect != VK_IMAGE_ASPECT_COLOR_BIT || i->format == VK_FORMAT_R32_UINT ||
-        i->format == VK_FORMAT_R16_UINT)
+    if (!binding->image)
+        return dummy_texture ? dummy_texture->format : VK_FORMAT_UNDEFINED;
+    return binding->view_format ? vulkan_format_from_dxgi(binding->view_format)
+                                : binding->image->format;
+}
+
+static VkImageView sample_view(const struct vulkan_sampled_image *binding)
+{
+    struct vulkan_image_backing *image = binding->image ? binding->image : dummy_texture;
+    VkFormat format = sampled_image_format(binding);
+    unsigned first = binding->first_mip;
+    unsigned count = binding->mip_count ? binding->mip_count : 1;
+    unsigned mapping = binding->mapping ? binding->mapping : 0x1688u;
+
+    if (!image || image->aspect != VK_IMAGE_ASPECT_COLOR_BIT || !format ||
+        image->desc.samples > 1 || first >= image->desc.levels ||
+        count > image->desc.levels - first ||
+        (format != image->format &&
+         (!image->mutable_format ||
+          !dxgi_views_compatible(image->desc.format, binding->view_format))))
         return VK_NULL_HANDLE;
-    if (!map)
-        map = 0x1688;
+
     pthread_mutex_lock(&view_lock);
-    for (struct view_entry *v = i->views; v; v = v->next)
-        if (v->mapping == map) {
+    for (struct view_entry *entry = image->views; entry; entry = entry->next) {
+        if (entry->mapping == mapping && entry->format == format &&
+            entry->first_mip == first && entry->mip_count == count) {
             pthread_mutex_unlock(&view_lock);
-            return v->view;
-        }
-    VkComponentSwizzle s[4];
-    static const VkComponentSwizzle sw[] = {VK_COMPONENT_SWIZZLE_R,
-                                            VK_COMPONENT_SWIZZLE_G,
-                                            VK_COMPONENT_SWIZZLE_B,
-                                            VK_COMPONENT_SWIZZLE_A,
-                                            VK_COMPONENT_SWIZZLE_ZERO,
-                                            VK_COMPONENT_SWIZZLE_ONE};
-    for (unsigned k = 0; k < 4; k++) {
-        unsigned m = (map >> (k * 3)) & 7;
-        s[k] = m < 6 ? sw[m] : VK_COMPONENT_SWIZZLE_ZERO;
-    }
-    if (i->desc.format == 65) {
-        for (unsigned k = 0; k < 4; k++) {
-            unsigned m = (map >> (k * 3)) & 7;
-            if (m < 3)
-                s[k] = VK_COMPONENT_SWIZZLE_ZERO;
-            else if (m == 3)
-                s[k] = VK_COMPONENT_SWIZZLE_R;
+            return entry->view;
         }
     }
-    struct view_entry *v = calloc(1, sizeof(*v));
-    VkImageView ret = VK_NULL_HANDLE;
-    if (v) {
-        ret = image_backing_create_view(i, (VkComponentMapping){s[0], s[1], s[2], s[3]});
-        if (ret) {
-            v->view = ret;
-            v->mapping = map;
-            v->next = i->views;
-            i->views = v;
-        } else
-            free(v);
+
+    VkFormatProperties properties;
+    vkGetPhysicalDeviceFormatProperties(vulkan.physical_device, format, &properties);
+    if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+        pthread_mutex_unlock(&view_lock);
+        return VK_NULL_HANDLE;
+    }
+
+    static const VkComponentSwizzle swizzles[] = {
+        VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+        VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A,
+        VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE,
+    };
+    VkComponentSwizzle selectors[4];
+    for (unsigned index = 0; index < 4; ++index) {
+        unsigned selector = (mapping >> (index * 3)) & 7u;
+        selectors[index] = selector < 6 ? swizzles[selector] : VK_COMPONENT_SWIZZLE_ZERO;
+        if (image->desc.format == 65) {
+            if (selector < 3)
+                selectors[index] = VK_COMPONENT_SWIZZLE_ZERO;
+            else if (selector == 3)
+                selectors[index] = VK_COMPONENT_SWIZZLE_R;
+        }
+    }
+
+    /* A sampled sRGB view must not inherit storage-image usage. */
+    VkImageViewUsageCreateInfo usage = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+    };
+    VkImageViewCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .pNext = &usage,
+        .image = image->image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = format,
+        .components = {selectors[0], selectors[1], selectors[2], selectors[3]},
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, first, count, 0, 1},
+    };
+    struct view_entry *entry = calloc(1, sizeof(*entry));
+    VkImageView view = VK_NULL_HANDLE;
+    if (entry) {
+        if (VK(vkCreateImageView(vulkan.device, &info, NULL, &view))) {
+            entry->mapping = mapping;
+            entry->format = format;
+            entry->first_mip = first;
+            entry->mip_count = count;
+            entry->view = view;
+            entry->next = image->views;
+            image->views = entry;
+        } else {
+            free(entry);
+            view = VK_NULL_HANDLE;
+        }
     }
     pthread_mutex_unlock(&view_lock);
-    return ret;
+    return view;
 }
+
 static bool vulkan_create_replacement_layout(void)
 {
     VkDescriptorSetLayoutBinding b[5] = {0};
@@ -1699,7 +1966,7 @@ static bool vulkan_create_replacement_layout(void)
                               .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                               .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                               .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                              .maxLod = 0};
+                              .maxLod = VK_LOD_CLAMP_NONE};
     VkPipelineCacheCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     if (!VK(vkCreateSampler(vulkan.device, &si, NULL, &vulkan.linear_sampler)))
         return false;
@@ -2021,6 +2288,34 @@ static bool upload_rows_later(struct vulkan_command_segment *segment,
 }
 static bool run_pending_read(struct pending_read *p)
 {
+    if (p->tile_mode) {
+        if (!p->element_bytes || !p->tile_width || !p->tile_height || !p->tile_columns ||
+            !p->tile_bytes || p->tiled_footprint < p->element_bytes ||
+            p->tiled_footprint > MAX_IMAGE_BYTES || p->bytes % p->element_bytes)
+            return false;
+        unsigned char *raw = malloc(p->tiled_footprint);
+        if (!raw)
+            return false;
+        bool ok = p->read(p->ctx, p->va, raw, p->tiled_footprint);
+        unsigned elements = (unsigned)(p->bytes / p->element_bytes);
+        for (size_t y = 0; y < p->rows && ok; ++y) {
+            for (unsigned x = 0; x < elements; ++x) {
+                unsigned sx = p->source_x + x;
+                unsigned sy = p->source_y + (unsigned)y;
+                size_t position = ((size_t)(sy / p->tile_height) * p->tile_columns +
+                    sx / p->tile_width) * p->tile_bytes +
+                    ui_tile_offset(p->tile_mode, p->element_bytes, true, sx, sy);
+                if (position > p->tiled_footprint - p->element_bytes) {
+                    ok = false;
+                    break;
+                }
+                memcpy((char *)p->dest + y * p->dest_pitch + (size_t)x * p->element_bytes,
+                       raw + position, p->element_bytes);
+            }
+        }
+        free(raw);
+        return ok;
+    }
     if (!p->rows)
         return p->read(p->ctx, p->va, p->dest, p->bytes);
     if (p->source_pitch == p->dest_pitch && p->bytes == p->source_pitch)
@@ -2052,48 +2347,128 @@ upload_owner(struct vulkan_command_segment *segment, const void *ptr, size_t *of
     }
     return NULL;
 }
+static bool command_segment_upload_image_region(struct vulkan_command_segment *segment,
+                                                struct vulkan_image_backing *image,
+                                                unsigned mip, unsigned x, unsigned y,
+                                                unsigned width, unsigned height,
+                                                const void *raw, size_t source_pitch,
+                                                void *context, guest_memory_read_fn read,
+                                                uint64_t address)
+{
+    if (!segment || segment->closed || !image || image->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+        image->desc.samples > 1 || mip >= image_mip_count(&image->desc) || !width || !height)
+        return false;
+    unsigned mip_width = image_mip_extent(image->desc.width, mip);
+    unsigned mip_height = image_mip_extent(image->desc.height, mip);
+    if (x > mip_width || width > mip_width - x || y > mip_height || height > mip_height - y)
+        return false;
+    bool compressed;
+    unsigned bytes = dxgi_format_block_bytes(image->desc.format, &compressed);
+    if (!bytes || (compressed && ((x & 3u) || (y & 3u) ||
+        ((width & 3u) && x + width != mip_width) ||
+        ((height & 3u) && y + height != mip_height))))
+        return false;
+    size_t row = (size_t)(compressed ? (width + 3u) / 4u : width) * bytes;
+    size_t rows = compressed ? (height + 3u) / 4u : height;
+    if (!row || source_pitch < row || rows > MAX_IMAGE_BYTES / row ||
+        (rows - 1) > (MAX_IMAGE_BYTES - row) / source_pitch)
+        return false;
+    struct vulkan_upload_slice upload = command_segment_upload(segment, row * rows);
+    if (!upload.va)
+        return false;
+    size_t offset;
+    struct upload_page *page = upload_owner(segment, upload.cpu, &offset);
+    if (!page || !command_segment_retain_image(segment, image))
+        return false;
+    if (raw) {
+        for (size_t index = 0; index < rows; ++index)
+            memcpy((char *)upload.cpu + index * row,
+                   (const char *)raw + index * source_pitch, row);
+    } else if (!upload_rows_later(segment, context, read, address, upload.cpu,
+                                 row, rows, source_pitch, row)) {
+        return false;
+    }
+    VkBufferImageCopy copy = {
+        .bufferOffset = offset,
+        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1},
+        .imageOffset = {(int32_t)x, (int32_t)y, 0},
+        .imageExtent = {width, height, 1},
+    };
+    command_segment_end_rendering(segment);
+    vulkan_memory_barrier(segment->command_buffer);
+    vkCmdCopyBufferToImage(segment->command_buffer, page->buffer, image->image,
+                           VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+    vulkan_memory_barrier(segment->command_buffer);
+    atomic_store_explicit(&image->copy_recorded, true, memory_order_release);
+    segment->work = true;
+    return true;
+}
+
 static bool texture_copy(struct vulkan_command_segment *segment,
                          struct vulkan_image_backing *image,
                          const void *raw,
                          size_t pitch,
-                         void *ctx,
+                         void *context,
                          guest_memory_read_fn read,
-                         uint64_t va)
+                         uint64_t address)
 {
-    bool bc;
-    unsigned b = dxgi_format_block_bytes(image->desc.format, &bc);
-    size_t row = (size_t)(bc ? (image->desc.width + 3) / 4 : image->desc.width) * b,
-           rows = bc ? (image->desc.height + 3) / 4 : image->desc.height;
-    if (!row || !rows || pitch < row || rows > MAX_IMAGE_BYTES / row)
+    if (image_mip_count(&image->desc) != 1)
         return false;
-    struct vulkan_upload_slice buf = command_segment_upload(segment, row * rows);
-    if (!buf.va)
+    return command_segment_upload_image_region(segment, image, 0, 0, 0,
+                                               image->desc.width, image->desc.height,
+                                               raw, pitch, context, read, address);
+}
+
+/* The multi-level cache payload contains tightly packed levels, largest first.
+ * Single-level callers may still supply a padded source pitch. */
+static bool texture_payload_valid(const struct vulkan_image_desc *description,
+                                  size_t length, size_t pitch)
+{
+    size_t total = 0;
+    unsigned levels = image_mip_count(description);
+    if (levels > 16)
         return false;
-    if (raw) {
-        for (size_t y = 0; y < rows; y++)
-            memcpy((char *)buf.cpu + y * row, (const char *)raw + y * pitch, row);
-    } else if (!upload_rows_later(segment, ctx, read, va, buf.cpu, row, rows, pitch, row))
+    for (unsigned mip = 0; mip < levels; ++mip) {
+        size_t row, rows;
+        if (!image_mip_rows(description, mip, &row, &rows))
+            return false;
+        if (levels == 1)
+            return pitch >= row && length >= row && (rows - 1) <= (length - row) / pitch;
+        if ((!mip && pitch != row) || total > length || rows > (length - total) / row)
+            return false;
+        total += row * rows;
+    }
+    return total == length;
+}
+
+static bool texture_upload_payload(struct vulkan_command_segment *segment,
+                                    struct vulkan_image_backing *image,
+                                    const void *raw, size_t length, size_t pitch)
+{
+    if (!texture_payload_valid(&image->desc, length, pitch))
         return false;
-    size_t off;
-    struct upload_page *p = upload_owner(segment, buf.cpu, &off);
-    if (!p || !command_segment_retain_image(segment, image))
-        return false;
-    VkBufferImageCopy copy = {.bufferOffset = off,
-                              .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                              .imageExtent = {image->desc.width, image->desc.height, 1}};
-    command_segment_end_rendering(segment);
-    vulkan_memory_barrier(segment->command_buffer);
-    vkCmdCopyBufferToImage(
-        segment->command_buffer, p->buffer, image->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
-    vulkan_memory_barrier(segment->command_buffer);
-    segment->work = true;
+    unsigned levels = image_mip_count(&image->desc);
+    if (levels == 1)
+        return texture_copy(segment, image, raw, pitch, NULL, NULL, 0);
+    size_t offset = 0;
+    for (unsigned mip = 0; mip < levels; ++mip) {
+        size_t row, rows;
+        if (!image_mip_rows(&image->desc, mip, &row, &rows) ||
+            !command_segment_upload_image_region(segment, image, mip, 0, 0,
+                image_mip_extent(image->desc.width, mip), image_mip_extent(image->desc.height, mip),
+                (const char *)raw + offset, row, NULL, NULL, 0))
+            return false;
+        offset += row * rows;
+    }
     return true;
 }
+
 static bool same_image(const struct vulkan_image_desc *a, const struct vulkan_image_desc *b)
 {
     return a->address == b->address && a->width == b->width && a->height == b->height &&
            a->format == b->format && a->levels == b->levels && a->layers == b->layers &&
-           a->samples == b->samples && a->flags == b->flags;
+           a->samples == b->samples && a->flags == b->flags &&
+           a->mutable_views == b->mutable_views;
 }
 static struct vulkan_image_backing *
 command_segment_texture(struct vulkan_command_segment *segment,
@@ -2104,11 +2479,7 @@ command_segment_texture(struct vulkan_command_segment *segment,
 {
     if (!segment || !description || !raw || !n || n > MAX_IMAGE_BYTES)
         return NULL;
-    bool bc;
-    unsigned b = dxgi_format_block_bytes(description->format, &bc);
-    size_t row = (size_t)(bc ? (description->width + 3) / 4 : description->width) * b,
-           rows = bc ? (description->height + 3) / 4 : description->height;
-    if (!row || !rows || pitch < row || n < row || (rows - 1) > (n - row) / pitch)
+    if (!texture_payload_valid(description, n, pitch))
         return NULL;
     pthread_mutex_lock(&cache_lock);
     for (unsigned i = 0; i < CACHE_SLOTS; i++) {
@@ -2125,7 +2496,7 @@ command_segment_texture(struct vulkan_command_segment *segment,
     }
     pthread_mutex_unlock(&cache_lock);
     struct vulkan_image_backing *im = image_backing_create(description);
-    if (!im || !texture_copy(segment, im, raw, pitch, NULL, NULL, 0)) {
+    if (!im || !texture_upload_payload(segment, im, raw, n, pitch)) {
         image_backing_release(im);
         return NULL;
     }
@@ -2300,14 +2671,25 @@ static VkDescriptorSet command_segment_bind_descriptors(struct vulkan_command_se
     if (!buffer_info(segment, draw->vb, buf) || !buffer_info(segment, draw->constants, buf + 1))
         return VK_NULL_HANDLE;
     for (unsigned i = 0; i < 3; i++) {
-        struct vulkan_image_backing *img = draw->textures[i].image;
-        VkImageView v = sample_view(img, draw->textures[i].mapping);
-        if (!v)
+        const struct vulkan_sampled_image *binding = &draw->textures[i];
+        VkFormat format = sampled_image_format(binding);
+        /* The current replacement shaders declare sampler2D, not usampler2D
+         * or isampler2D. Never bind an incompatible numeric image type. */
+        if (!format || vulkan_format_is_integer(format))
             return VK_NULL_HANDLE;
-        im[i] = (VkDescriptorImageInfo){(!img || img->linear_filter) ? vulkan.linear_sampler
-                                                                     : vulkan.nearest_sampler,
-                                        v,
-                                        VK_IMAGE_LAYOUT_GENERAL};
+        VkImageView view = sample_view(binding);
+        if (!view)
+            return VK_NULL_HANDLE;
+        struct vulkan_image_backing *image = binding->image ? binding->image : dummy_texture;
+        bool linear = image->linear_filter;
+        if (format != image->format) {
+            VkFormatProperties properties;
+            vkGetPhysicalDeviceFormatProperties(vulkan.physical_device, format, &properties);
+            linear = (properties.optimalTilingFeatures &
+                      VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+        }
+        im[i] = (VkDescriptorImageInfo){linear ? vulkan.linear_sampler : vulkan.nearest_sampler,
+                                       view, VK_IMAGE_LAYOUT_GENERAL};
     }
     struct descriptor_page *p = segment->descriptors;
     if (!p || p->used >= SETS) {
@@ -2376,7 +2758,7 @@ static bool vulkan_record_draw(struct vulkan_command_segment *segment,
                                const struct vulkan_draw_parameters *draw)
 {
     if (!segment || segment->closed || segment->type != 0 || !draw || !draw->target ||
-        draw->target->format == VK_FORMAT_R32_UINT || draw->target->format == VK_FORMAT_R16_UINT ||
+        vulkan_format_is_integer(draw->target->format) ||
         !(draw->target->desc.flags & 1) || !draw->target->attachment || !draw->count ||
         !draw->instances || draw->topology < 1 || draw->topology > 5 ||
         (draw->depth && (!(draw->depth->desc.flags & 2) ||
@@ -2466,7 +2848,7 @@ static bool vulkan_record_draw(struct vulkan_command_segment *segment,
         draw->blend,
         (draw->video_linearize ? 1u : 0u) |
             (vulkan_format_is_srgb(draw->target->format) ? 2u : 0u) |
-            (draw->textures[0].image && vulkan_format_is_srgb(draw->textures[0].image->format)
+            (draw->textures[0].image && vulkan_format_is_srgb(sampled_image_format(&draw->textures[0]))
                  ? 4u
                  : 0u)};
     float gamma_exponent = draw->video_gamma > 0.0f ? draw->video_gamma : 1.0f;
@@ -2542,11 +2924,15 @@ static bool command_segment_clear_color(struct vulkan_command_segment *segment,
     if (!image || !(image->desc.flags & 1))
         return false;
     VkClearValue v;
-    if (image->format == VK_FORMAT_R32_UINT || image->format == VK_FORMAT_R16_UINT) {
+    if (vulkan_format_is_uint(image->format)) {
         for (unsigned i = 0; i < 4; i++)
-            v.color.uint32[i] = c[i] <= 0                   ? 0
+            v.color.uint32[i] = isnan(c[i]) || c[i] <= 0                   ? 0
                                 : c[i] >= (float)UINT32_MAX ? UINT32_MAX
                                                             : (uint32_t)c[i];
+    } else if (vulkan_format_is_sint(image->format)) {
+        for (unsigned i = 0; i < 4; ++i)
+            v.color.int32[i] = isnan(c[i]) ? 0 : c[i] <= (float)INT32_MIN ? INT32_MIN :
+                               c[i] >= (float)INT32_MAX ? INT32_MAX : (int32_t)c[i];
     } else
         memcpy(v.color.float32, c, 16);
     return clear_attachment(segment, image, VK_IMAGE_ASPECT_COLOR_BIT, v, n, rects);
@@ -2572,34 +2958,77 @@ static bool command_segment_clear_depth(struct vulkan_command_segment *segment,
                             n,
                             rects);
 }
-static bool command_segment_copy_image(struct vulkan_command_segment *segment,
-                                       struct vulkan_image_backing *dst,
-                                       struct vulkan_image_backing *src)
+static bool image_copy_region_valid(const struct vulkan_image_backing *image,
+                                    unsigned mip, unsigned x, unsigned y,
+                                    unsigned width, unsigned height)
 {
-    if (!segment || segment->closed || !dst || !src || dst == src ||
-        dst->desc.width != src->desc.width || dst->desc.height != src->desc.height ||
-        dst->format != src->format || dst->desc.levels != src->desc.levels ||
-        dst->desc.samples != src->desc.samples || dst->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
-        !command_segment_retain_image(segment, dst) || !command_segment_retain_image(segment, src))
+    if (!image || image->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+        mip >= image_mip_count(&image->desc) || !width || !height)
         return false;
+    unsigned mip_width = image_mip_extent(image->desc.width, mip);
+    unsigned mip_height = image_mip_extent(image->desc.height, mip);
+    if (x > mip_width || width > mip_width - x || y > mip_height || height > mip_height - y)
+        return false;
+    bool compressed;
+    if (!dxgi_format_block_bytes(image->desc.format, &compressed))
+        return false;
+    if (compressed && ((x & 3u) || (y & 3u) ||
+        ((width & 3u) && x + width != mip_width) ||
+        ((height & 3u) && y + height != mip_height)))
+        return false;
+    if (image->desc.samples > 1 && (x || y || width != mip_width || height != mip_height))
+        return false;
+    return true;
+}
+
+static bool command_segment_copy_image_region(struct vulkan_command_segment *segment,
+                                               struct vulkan_image_backing *destination,
+                                               unsigned destination_mip, unsigned dx, unsigned dy,
+                                               struct vulkan_image_backing *source,
+                                               unsigned source_mip, unsigned sx, unsigned sy,
+                                               unsigned width, unsigned height)
+{
+    if (!segment || segment->closed || !destination || !source || destination == source ||
+        !dxgi_views_compatible(destination->desc.format, source->desc.format) ||
+        destination->desc.samples != source->desc.samples ||
+        !image_copy_region_valid(destination, destination_mip, dx, dy, width, height) ||
+        !image_copy_region_valid(source, source_mip, sx, sy, width, height) ||
+        !command_segment_retain_image(segment, destination) ||
+        !command_segment_retain_image(segment, source))
+        return false;
+    VkImageCopy copy = {
+        .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, source_mip, 0, 1},
+        .srcOffset = {(int32_t)sx, (int32_t)sy, 0},
+        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, destination_mip, 0, 1},
+        .dstOffset = {(int32_t)dx, (int32_t)dy, 0},
+        .extent = {width, height, 1},
+    };
     command_segment_end_rendering(segment);
     vulkan_memory_barrier(segment->command_buffer);
-    for (unsigned m = 0; m < (src->desc.levels ? src->desc.levels : 1); m++) {
-        unsigned w = src->desc.width >> m, h = src->desc.height >> m;
-        VkImageCopy c = {.srcSubresource = {src->aspect, m, 0, 1},
-                         .dstSubresource = {dst->aspect, m, 0, 1},
-                         .extent = {w ? w : 1, h ? h : 1, 1}};
-        vkCmdCopyImage(segment->command_buffer,
-                       src->image,
-                       VK_IMAGE_LAYOUT_GENERAL,
-                       dst->image,
-                       VK_IMAGE_LAYOUT_GENERAL,
-                       1,
-                       &c);
-    }
+    vkCmdCopyImage(segment->command_buffer, source->image, VK_IMAGE_LAYOUT_GENERAL,
+                   destination->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+    vulkan_memory_barrier(segment->command_buffer);
+    atomic_store_explicit(&destination->copy_recorded, true, memory_order_release);
     segment->work = true;
     return true;
 }
+
+static bool command_segment_copy_image(struct vulkan_command_segment *segment,
+                                       struct vulkan_image_backing *destination,
+                                       struct vulkan_image_backing *source)
+{
+    if (!destination || !source || destination->desc.width != source->desc.width ||
+        destination->desc.height != source->desc.height ||
+        image_mip_count(&destination->desc) != image_mip_count(&source->desc))
+        return false;
+    for (unsigned mip = 0; mip < image_mip_count(&source->desc); ++mip) {
+        if (!command_segment_copy_image_region(segment, destination, mip, 0, 0, source, mip, 0, 0,
+                image_mip_extent(source->desc.width, mip), image_mip_extent(source->desc.height, mip)))
+            return false;
+    }
+    return true;
+}
+
 static void queue_retire_completed_segments(struct xbox_command_queue *command_queue)
 {
     while (command_queue->in_flight_head &&
@@ -2855,6 +3284,7 @@ static bool queue_create_swapchain(struct xbox_command_queue *command_queue)
             goto fail;
         }
         atomic_init(&im->refs, 1);
+        atomic_init(&im->copy_recorded, false);
         im->desc =
             (struct vulkan_image_desc){.width = e.width,
                                        .height = e.height,
@@ -4080,7 +4510,7 @@ static bool command_list_close_segments(struct xbox_command_list *l)
 }
 static struct vulkan_command_segment *command_list_get_vulkan_segment(struct xbox_command_list *l)
 {
-    if (l->closed || l->native_error || l->desc.type != 0)
+    if (l->closed || l->native_error || !queue_type_supported(l->desc.type))
         return NULL;
     if (l->segment_count && l->segments[l->segment_count - 1].before == l->write_count)
         return l->segments[l->segment_count - 1].record;
@@ -4306,6 +4736,13 @@ static void PE_MS_ABI command_list_barrier(struct xbox_command_list *list,
                  groups[i].type,
                  groups[i].count,
                  groups[i].barriers);
+    }
+    if (count && !list->closed && list->segment_count) {
+        struct native_segment *last = &list->segments[list->segment_count - 1];
+        if (last->before == list->write_count && last->record->work) {
+            command_segment_end_rendering(last->record);
+            vulkan_memory_barrier(last->record->command_buffer);
+        }
     }
 }
 
@@ -5614,6 +6051,13 @@ static void PE_MS_ABI list_copy_buffer(struct xbox_command_list *,
 static void PE_MS_ABI list_copy_resource(struct xbox_command_list *,
                                          struct xbox_resource *,
                                          struct xbox_resource *);
+struct xbox_texture_copy_location;
+struct xbox_texture_copy_box;
+static void PE_MS_ABI list_copy_texture_region(struct xbox_command_list *,
+    const struct xbox_texture_copy_location *, uint32_t, uint32_t, uint32_t,
+    const struct xbox_texture_copy_location *, const struct xbox_texture_copy_box *);
+static bool list_copy_texture_resource(struct xbox_command_list *, struct xbox_resource *,
+                                       struct xbox_resource *);
 
 static void PE_MS_ABI list_depth_bias(struct xbox_command_list *l,
                                       float b,
@@ -5665,7 +6109,7 @@ static int32_t PE_MS_ABI list_metadata_unsupported(struct xbox_command_list *l)
  * interpreted; their side effects are intentionally absent. */
 static void list_install_extra(struct xbox_command_list *list)
 {
-    static const unsigned skipped[] = {16, 18, 19, 26, 27, 28, 29, 30, 49, 53, 54, 55, 59,
+    static const unsigned skipped[] = {18, 19, 26, 27, 28, 29, 30, 49, 53, 54, 55, 59,
                                        60, 68, 78, 81, 83, 84, 85, 87, 88, 89, 93, 94, 128};
     for (size_t i = 0; i < sizeof(skipped) / sizeof(skipped[0]); ++i)
         list->base.methods[skipped[i]] = com_stubs[skipped[i]];
@@ -5678,6 +6122,7 @@ static void list_install_extra(struct xbox_command_list *list)
     COM_METHOD(&list->base, 132, list_flush_cache);
     COM_METHOD(&list->base, 11, list_clear_state);
     COM_METHOD(&list->base, 15, list_copy_buffer);
+    COM_METHOD(&list->base, 16, list_copy_texture_region);
     COM_METHOD(&list->base, 17, list_copy_resource);
     COM_METHOD(&list->base, 61, command_list_execute_indirect);
     COM_METHOD(&list->base, 62, list_copy_memory);
@@ -5993,6 +6438,8 @@ struct xbox_resource {
     struct xbox_resource *resource_next;
 };
 
+static struct vulkan_image_backing *resource_get_vulkan_image(struct xbox_resource *, bool);
+static bool native_guest_read(void *, uint64_t, void *, size_t);
 static struct vulkan_image_backing *device_get_vulkan_image(struct xbox_device *, uint64_t);
 static void PE_MS_ABI list_copy_buffer(struct xbox_command_list *list,
                                        struct xbox_resource *dst,
@@ -6021,15 +6468,8 @@ static void PE_MS_ABI list_copy_resource(struct xbox_command_list *list,
                                          struct xbox_resource *src)
 {
     if (dst && src && dst->desc.dimension == 3 && src->desc.dimension == 3) {
-        struct xbox_device *dev = (void *)list->base.parent;
-        struct vulkan_image_backing *d = device_get_vulkan_image(dev, dst->gpu_address),
-                                    *s = device_get_vulkan_image(dev, src->gpu_address);
-        struct vulkan_command_segment *r = d && s ? command_list_get_vulkan_segment(list) : NULL;
-        bool ok = r && command_segment_copy_image(r, d, s);
-        image_backing_release(d);
-        image_backing_release(s);
-        if (!ok)
-            log_warn("CopyResource: unsupported native image pair");
+        if (dst != src && !list_copy_texture_resource(list, dst, src))
+            log_warn("CopyResource: unsupported texture pair");
         return;
     }
     if (!dst || !src || dst->desc.width != src->desc.width || dst->desc.dimension != 1 ||
@@ -6114,8 +6554,7 @@ static int32_t PE_MS_ABI queue_present_x(struct xbox_command_queue *queue,
         job->token = planes[0].token;
         if (planes[0].resource_count) {
             job->present_address = planes[0].resources[0]->gpu_address;
-            job->present_image = device_get_vulkan_image((struct xbox_device *)queue->base.parent,
-                                                         job->present_address);
+            job->present_image = resource_get_vulkan_image(planes[0].resources[0], true);
         }
     }
     if (!queue_enqueue(queue, job)) {
@@ -6832,6 +7271,121 @@ static bool gfx10_image_format(uint32_t dxgi, uint32_t *bytes, uint32_t *code, u
         *code = 5;
         *channels = 1;
         return true;
+    case 3:
+        *bytes = 16;
+        *code = 75;
+        *channels = 4;
+        return true;
+    case 4:
+        *bytes = 16;
+        *code = 76;
+        *channels = 4;
+        return true;
+    case 11:
+        *bytes = 8;
+        *code = 65;
+        *channels = 4;
+        return true;
+    case 12:
+        *bytes = 8;
+        *code = 69;
+        *channels = 4;
+        return true;
+    case 13:
+        *bytes = 8;
+        *code = 66;
+        *channels = 4;
+        return true;
+    case 14:
+        *bytes = 8;
+        *code = 70;
+        *channels = 4;
+        return true;
+    case 17:
+        *bytes = 8;
+        *code = 62;
+        *channels = 2;
+        return true;
+    case 18:
+        *bytes = 8;
+        *code = 63;
+        *channels = 2;
+        return true;
+    case 24:
+        *bytes = 4;
+        *code = 44;
+        *channels = 4;
+        return true;
+    case 25:
+        *bytes = 4;
+        *code = 48;
+        *channels = 4;
+        return true;
+    case 30:
+        *bytes = 4;
+        *code = 60;
+        *channels = 4;
+        return true;
+    case 31:
+        *bytes = 4;
+        *code = 57;
+        *channels = 4;
+        return true;
+    case 32:
+        *bytes = 4;
+        *code = 61;
+        *channels = 4;
+        return true;
+    case 36:
+        *bytes = 4;
+        *code = 27;
+        *channels = 2;
+        return true;
+    case 37:
+        *bytes = 4;
+        *code = 24;
+        *channels = 2;
+        return true;
+    case 38:
+        *bytes = 4;
+        *code = 28;
+        *channels = 2;
+        return true;
+    case 43:
+        *bytes = 4;
+        *code = 21;
+        *channels = 1;
+        return true;
+    case 50:
+        *bytes = 2;
+        *code = 18;
+        *channels = 2;
+        return true;
+    case 51:
+        *bytes = 2;
+        *code = 15;
+        *channels = 2;
+        return true;
+    case 52:
+        *bytes = 2;
+        *code = 19;
+        *channels = 2;
+        return true;
+    case 59:
+        *bytes = 2;
+        *code = 12;
+        *channels = 1;
+        return true;
+    case 63:
+        *bytes = 1;
+        *code = 2;
+        *channels = 1;
+        return true;
+    case 64:
+        *bytes = 1;
+        *code = 6;
+        *channels = 1;
+        return true;
     default:
         return false;
     }
@@ -7149,58 +7703,51 @@ _Static_assert(sizeof(struct d3d12_srv_desc) == 40, "Invalid SRV descriptor layo
  * submitted as an AMD hardware descriptor. Opaque RT memory is owned by
  * Vulkan, so no Xbox tiling or pitch is needed to sample its native image. */
 #define NATIVE_RT_SRV_TAG UINT32_C(0x4e525456)
-static bool native_rt_srv_reference(const struct xbox_resource *r,
-                                    const struct d3d12_srv_desc *v,
-                                    uint32_t words[8])
+static bool native_image_srv_reference(const struct xbox_resource *resource,
+                                       const struct d3d12_srv_desc *view,
+                                       uint32_t words[8])
 {
-    const struct d3d12_resource_desc *d = &r->desc;
-    uint64_t va = r->gpu_address;
-    if (d->dimension != 3 || !(d->flags & 1u) || (d->flags & 2u) || d->depth_or_array_size != 1 ||
-        d->sample_count != 1 || !d->width || d->width > 16384 || !d->height || d->height > 16384 ||
-        !va || (va & 255u) || va >= (UINT64_C(1) << 48) || v->dimension != 4 ||
-        v->format != d->format || gfx10_view_dword(v->data, 0) || gfx10_view_dword(v->data, 2) ||
-        (gfx10_view_dword(v->data, 3) & 0x7fffffffu) || !(v->component_mapping & 0x1000u) ||
-        (v->component_mapping & ~0x1fffu))
+    const struct d3d12_resource_desc *description = &resource->desc;
+    uint64_t address = resource->gpu_address;
+    unsigned first = gfx10_view_dword(view->data, 0);
+    unsigned count = gfx10_view_dword(view->data, 1);
+    unsigned plane = gfx10_view_dword(view->data, 2);
+    unsigned lod = gfx10_view_dword(view->data, 3);
+
+    if (description->dimension != 3 || description->depth_or_array_size != 1 ||
+        !description->width || description->width > 16384 || !description->height ||
+        description->height > 16384 || !address || (address & 255u) ||
+        address >= (UINT64_C(1) << 48) || view->dimension != 4 ||
+        !description->mip_levels || description->mip_levels > 16 ||
+        first >= description->mip_levels || plane > UINT16_MAX || view->format > UINT16_MAX ||
+        !(view->component_mapping & 0x1000u) || (view->component_mapping & ~0x1fffu))
         return false;
-    /* Only float/normalized color views, not integer/depth/MSAA views. */
-    switch (v->format) {
-    case 2:
-    case 10:
-    case 16:
-    case 26:
-    case 28:
-    case 29:
-    case 34:
-    case 35:
-    case 41:
-    case 49:
-    case 54:
-    case 56:
-    case 61:
-    case 65:
-    case 67:
-    case 87:
-    case 91:
-        break;
-    default:
+    if (count == UINT32_MAX)
+        count = description->mip_levels - first;
+    if (!count || count > description->mip_levels - first)
         return false;
-    }
+
     uint32_t selectors = 0;
-    for (unsigned i = 0; i < 4; ++i) {
-        unsigned c = (v->component_mapping >> (3 * i)) & 7u;
-        if (c > 5)
+    for (unsigned index = 0; index < 4; ++index) {
+        unsigned selector = (view->component_mapping >> (3 * index)) & 7u;
+        if (selector > 5)
             return false;
-        selectors |= (c < 4 ? c + 4 : c - 4) << (3 * i);
+        selectors |= (selector < 4 ? selector + 4 : selector - 4) << (3 * index);
     }
     uint32_t bytes = 0, code = 0, channels = 0;
-    (void)gfx10_image_format(v->format, &bytes, &code, &channels);
-    uint32_t w = (uint32_t)d->width - 1, h = d->height - 1;
+    unsigned encoded_format = view->format == 87 ? 28 : view->format == 91 ? 29 : view->format;
+    (void)gfx10_image_format(encoded_format, &bytes, &code, &channels);
+    uint32_t width = (uint32_t)description->width - 1;
+    uint32_t height = description->height - 1;
     memset(words, 0, 32);
-    words[0] = (uint32_t)(va >> 8);
-    words[1] = (uint32_t)(va >> 40) | (code << 20) | ((w & 3u) << 30);
-    words[2] = (w >> 2) | (h << 14) | (1u << 31);
-    words[3] = selectors | (31u << 20) | (9u << 28);
-    words[6] = v->component_mapping;
+    words[0] = (uint32_t)(address >> 8);
+    words[1] = (uint32_t)(address >> 40) | (code << 20) | ((width & 3u) << 30);
+    words[2] = (width >> 2) | (height << 14) | (1u << 31);
+    words[3] = selectors | (first << 12) | ((first + count - 1) << 16) |
+               (31u << 20) | (9u << 28);
+    words[4] = view->format | (plane << 16);
+    words[5] = lod;
+    words[6] = view->component_mapping;
     words[7] = NATIVE_RT_SRV_TAG;
     return true;
 }
@@ -7248,10 +7795,20 @@ static void PE_MS_ABI device_create_shader_resource_view(struct xbox_device *dev
     if (!destination)
         return;
 
-    if (resource == NULL && desc != NULL) {
+    if (resource == NULL) {
         /* Provisional null descriptor representation. */
         memset((void *)(uintptr_t)destination, 0, 32);
         return;
+    }
+
+    struct d3d12_srv_desc default_view = {0};
+    if (!desc && resource && resource->desc.dimension == 3 &&
+        resource->desc.depth_or_array_size == 1 && resource->desc.sample_count == 1) {
+        default_view.format = resource->desc.format;
+        default_view.dimension = 4;
+        default_view.component_mapping = 0x1688u;
+        default_view.data[0] = (uint64_t)UINT32_MAX << 32;
+        desc = &default_view;
     }
 
     uint32_t words[8];
@@ -7283,12 +7840,11 @@ static void PE_MS_ABI device_create_shader_resource_view(struct xbox_device *dev
                                                     words);
         if (!reason)
             gfx10_store_image_view("SRV", destination, words);
-        else if (native_rt_srv_reference(resource, desc, words)) {
+        else if (native_image_srv_reference(resource, desc, words)) {
             memcpy((void *)(uintptr_t)destination, words, sizeof(words));
-            log_info("Native RT SRV: va=%#llx dst=%#llx format=%u (opaque layout reference)",
-                     (unsigned long long)resource->gpu_address,
-                     (unsigned long long)destination,
-                     desc->format);
+            log_dbg("Deferred image SRV: va=%#llx dst=%#llx format=%u reason=%s",
+                    (unsigned long long)resource->gpu_address,
+                    (unsigned long long)destination, desc->format, reason);
         } else {
             memset((void *)(uintptr_t)destination, 0, sizeof(words));
             gfx10_log_view("SRV", resource, desc->format, desc->dimension, destination, reason);
@@ -7583,46 +8139,112 @@ static void PE_MS_ABI device_create_unordered_access_view(struct xbox_device *de
                                                    : "unsupported buffer profile");
 }
 
+/* Observed CreateRawSRVX Texture2D ABI: the ordinary 40-byte SRV
+ * description is followed by the GPU virtual address of the allocation.
+ * Unlike CreateShaderResourceView, this call has no COM resource argument.
+ */
+struct d3d12_raw_srv_desc_x {
+    struct d3d12_srv_desc view;
+    uint64_t gpu_address;
+};
+
+_Static_assert(offsetof(struct d3d12_raw_srv_desc_x, gpu_address) == 0x28,
+               "Invalid raw SRV GPU address offset");
+_Static_assert(sizeof(struct d3d12_raw_srv_desc_x) == 0x30,
+               "Invalid raw SRV descriptor layout");
+
+static const char *gfx10_build_raw_srv_x(const struct d3d12_resource_desc *description,
+                                        const struct d3d12_raw_srv_desc_x *raw_view,
+                                        uint32_t words[8])
+{
+    const struct d3d12_srv_desc *view = &raw_view->view;
+
+    /* The address extension is verified for Texture2D. Other raw view
+     * dimensions have not yet been verified against the guest ABI. */
+    if (description->dimension != 3 || view->dimension != 4)
+        return "unverified raw SRV dimension";
+
+    /* The encoder only needs resource metadata, not a COM object. Do not
+     * register this temporary snapshot as an owned resource or allocate a
+     * Vulkan image here: streaming may populate the guest VA later. */
+    struct xbox_resource resource = {
+        .gpu_address = raw_view->gpu_address,
+        .desc = *description,
+    };
+
+    /* Preserve the real T# address fields, not a private reference tag.
+     * The guest can copy or update those fields after creation. Reads at
+     * draw time resolve the current GPU VA through the device page map. */
+    return gfx10_build_image_view(&resource,
+                                  view->format,
+                                  view->dimension,
+                                  view->component_mapping,
+                                  view->data,
+                                  false,
+                                  words);
+}
+
 static void PE_MS_ABI device_create_raw_srv_x(struct xbox_device *device,
                                               const void *resource_desc,
                                               const void *view_desc,
                                               uint64_t destination)
 {
-    log_info("D3D12Device::CreateRawSRVX: "
-             "caller=%p device=%p resource_desc=%p "
-             "view_desc=%p destination=0x%llx",
-             __builtin_return_address(0),
-             (void *)device,
-             resource_desc,
-             view_desc,
-             (unsigned long long)destination);
+    if (!destination)
+        return;
 
-    if (resource_desc != NULL) {
-        uint32_t words[4];
-        memcpy(words, resource_desc, sizeof(words));
+    struct d3d12_resource_desc description = {0};
+    struct d3d12_raw_srv_desc_x raw_view = {0};
+    uint32_t words[8] = {0};
+    const char *reason = "missing raw resource or view description";
 
-        log_info("RawSRVX resource: "
-                 "%08x %08x %08x %08x",
-                 words[0],
-                 words[1],
-                 words[2],
-                 words[3]);
+    if (!page_mapping_read(&description, (uintptr_t)resource_desc, sizeof(description)) ||
+        !page_mapping_read(&raw_view.view, (uintptr_t)view_desc, sizeof(raw_view.view)))
+        goto rejected;
+
+    if (description.dimension != 3 || raw_view.view.dimension != 4) {
+        reason = "unverified raw SRV dimension";
+        goto rejected;
     }
 
-    if (view_desc != NULL) {
-        uint32_t words[4];
-        memcpy(words, view_desc, sizeof(words));
-
-        log_info("RawSRVX view: "
-                 "%08x %08x %08x %08x",
-                 words[0],
-                 words[1],
-                 words[2],
-                 words[3]);
+    if ((uintptr_t)view_desc > UINTPTR_MAX - offsetof(struct d3d12_raw_srv_desc_x, gpu_address) ||
+        !page_mapping_read(&raw_view.gpu_address,
+                           (uintptr_t)view_desc + offsetof(struct d3d12_raw_srv_desc_x, gpu_address),
+                           sizeof(raw_view.gpu_address))) {
+        reason = "missing raw SRV GPU address";
+        goto rejected;
     }
 
-    if (destination != 0)
-        memset((void *)(uintptr_t)destination, 0, 32);
+    reason = gfx10_build_raw_srv_x(&description, &raw_view, words);
+    if (!reason) {
+        gfx10_store_image_view("RawSRVX", destination, words);
+        log_dbg("RawSRVX image: device=%p va=%#llx dst=%#llx size=%llux%u "
+                "format=%u layout=%#x mips=%u",
+                (void *)device,
+                (unsigned long long)raw_view.gpu_address,
+                (unsigned long long)destination,
+                (unsigned long long)description.width,
+                description.height,
+                raw_view.view.format,
+                description.layout,
+                description.mip_levels);
+        return;
+    }
+
+rejected:
+    /* Keep the previous null-descriptor behavior for unverified profiles.
+     * Never treat an unknown layout as linear or an unknown pointer as a VA. */
+    memset((void *)(uintptr_t)destination, 0, sizeof(words));
+    log_dbg("RawSRVX rejected: %s resource_dim=%u view_dim=%u format=%u "
+            "layout=%#x size=%llux%u va=%#llx dst=%#llx",
+            reason,
+            description.dimension,
+            raw_view.view.dimension,
+            raw_view.view.format,
+            description.layout,
+            (unsigned long long)description.width,
+            description.height,
+            (unsigned long long)raw_view.gpu_address,
+            (unsigned long long)destination);
 }
 
 struct d3d12_resource_allocation_info {
@@ -9797,54 +10419,171 @@ static void resource_unregister_vulkan_backing(struct xbox_resource *resource)
     image_backing_release(image);
 }
 
+/* resource_lock protects publication and lookup of persistent native images.
+ * Do not create a blank VkImage merely because a CPU texture is sampled. */
+static struct vulkan_image_backing *resource_image_locked(struct xbox_resource *resource,
+                                                          bool create)
+{
+    const struct d3d12_resource_desc *description = &resource->desc;
+    if (description->dimension != 3 || description->depth_or_array_size != 1 ||
+        !description->width || description->width > 16384 || !description->height)
+        return NULL;
+    if (!resource->vulkan_image && create) {
+        struct vulkan_image_desc image_description = {
+            .address = resource->gpu_address,
+            .width = (uint32_t)description->width,
+            .height = description->height,
+            .format = description->format,
+            .flags = description->flags & 7u,
+            .levels = description->mip_levels ? description->mip_levels : 1,
+            .layers = 1,
+            .samples = description->sample_count,
+            .mutable_views = true,
+        };
+        if (image_description.flags & 2u) {
+            if (description->format == 39)
+                image_description.format = 40;
+            if (description->format == 44)
+                image_description.format = 45;
+            if (description->format == 53)
+                image_description.format = 55;
+        } else {
+            switch (description->format) {
+            case 1:
+                image_description.format = 2;
+                break;
+            case 9:
+                image_description.format = 10;
+                break;
+            case 15:
+                image_description.format = 16;
+                break;
+            case 23:
+                image_description.format = 24;
+                break;
+            case 27:
+                image_description.format = 28;
+                break;
+            case 33:
+                image_description.format = 35;
+                break;
+            case 39:
+                image_description.format = 41;
+                break;
+            case 48:
+                image_description.format = 49;
+                break;
+            case 53:
+                image_description.format = 56;
+                break;
+            case 60:
+                image_description.format = 61;
+                break;
+            case 70:
+                image_description.format = 71;
+                break;
+            case 73:
+                image_description.format = 74;
+                break;
+            case 76:
+                image_description.format = 77;
+                break;
+            case 79:
+                image_description.format = 80;
+                break;
+            case 82:
+                image_description.format = 83;
+                break;
+            case 90:
+                image_description.format = 87;
+                break;
+            case 94:
+                image_description.format = 95;
+                break;
+            case 97:
+                image_description.format = 98;
+                break;
+            }
+        }
+        resource->vulkan_image = image_backing_create(&image_description);
+    }
+    image_backing_retain(resource->vulkan_image);
+    return resource->vulkan_image;
+}
+
+static struct vulkan_image_backing *resource_get_vulkan_image(struct xbox_resource *resource,
+                                                              bool create)
+{
+    if (!resource)
+        return NULL;
+    struct xbox_device *device = (void *)resource->base.parent;
+    pthread_mutex_lock(&device->resource_lock);
+    struct vulkan_image_backing *image = resource_image_locked(resource, create);
+    pthread_mutex_unlock(&device->resource_lock);
+    return image;
+}
+
 static struct vulkan_image_backing *device_get_vulkan_image(struct xbox_device *device,
                                                             uint64_t address)
 {
     if (!address)
         return NULL;
-
     struct vulkan_image_backing *image = NULL;
     pthread_mutex_lock(&device->resource_lock);
     for (struct xbox_resource *resource = device->resources; resource;
          resource = resource->resource_next) {
         if (resource->gpu_address != address || resource->desc.dimension != 3 ||
-            !(resource->desc.flags & 3) || resource->desc.depth_or_array_size != 1 ||
-            resource->desc.width > 16384)
+            !(resource->desc.flags & 3u))
             continue;
-
-        if (!resource->vulkan_image) {
-            struct vulkan_image_desc description = {
-                .address = address,
-                .width = (uint32_t)resource->desc.width,
-                .height = resource->desc.height,
-                .format = resource->desc.format,
-                .flags = resource->desc.flags & 7,
-                .levels = resource->desc.mip_levels,
-                .layers = 1,
-                .samples = resource->desc.sample_count,
-            };
-
-            /* Resolve the known typeless allocation formats to typed views. */
-            if (description.format == 27)
-                description.format = 28;
-            if (description.format == 90)
-                description.format = 87;
-            if (description.flags & 2) {
-                if (description.format == 39)
-                    description.format = 40;
-                if (description.format == 44)
-                    description.format = 45;
-                if (description.format == 53)
-                    description.format = 55;
-            }
-            resource->vulkan_image = image_backing_create(&description);
-        }
-        image = resource->vulkan_image;
-        image_backing_retain(image);
-        break;
+        image = resource_image_locked(resource, true);
+        if (image)
+            break;
     }
     pthread_mutex_unlock(&device->resource_lock);
     return image;
+}
+
+/* Select by address, extent and format family to avoid resolving unrelated
+ * aliased resources. Copy only the metadata needed to reconstruct a CPU view. */
+static bool find_texture_resource(struct xbox_device *device, uint64_t address,
+                                  unsigned width, unsigned height, unsigned format,
+                                  struct xbox_resource *snapshot,
+                                  struct vulkan_image_backing **image)
+{
+    bool found = false;
+    pthread_mutex_lock(&device->resource_lock);
+    struct xbox_resource *selected = NULL;
+    for (struct xbox_resource *resource = device->resources; resource;
+         resource = resource->resource_next) {
+        if (resource->gpu_address != address || resource->desc.dimension != 3 ||
+            resource->desc.depth_or_array_size != 1 || resource->desc.width != width ||
+            resource->desc.height != height ||
+            !dxgi_views_compatible(resource->desc.format, format))
+            continue;
+        if (!selected || (resource->desc.format == format && selected->desc.format != format))
+            selected = resource;
+        if (resource->desc.format == format && resource->vulkan_image) {
+            selected = resource;
+            break;
+        }
+    }
+    if (selected) {
+        snapshot->gpu_address = selected->gpu_address;
+        snapshot->owned_size = selected->owned_size;
+        snapshot->desc = selected->desc;
+        /* RTs/depth had persistent native backing before this change. A plain
+         * opaque texture needs an actual translated producer or upload. */
+        *image = resource_image_locked(selected, (selected->desc.flags & 1u) != 0 &&
+                                       selected->desc.layout == 0);
+        if (*image && !(selected->desc.flags & 1u) &&
+            !atomic_load_explicit(&(*image)->copy_recorded, memory_order_acquire)) {
+            image_backing_release(*image);
+            *image = NULL;
+        }
+        found = true;
+    }
+    pthread_mutex_unlock(&device->resource_lock);
+    return found;
 }
 
 static bool native_guest_read(void *ctx, uint64_t va, void *dst, size_t n)
@@ -10020,10 +10759,517 @@ static bool native_format(unsigned code, unsigned *dx, unsigned *b, unsigned *ch
         *channels = 4;
         *bc = true;
         return true;
+    case 75:
+        *dx = 3;
+        *b = 16;
+        *channels = 4;
+        return true;
+    case 76:
+        *dx = 4;
+        *b = 16;
+        *channels = 4;
+        return true;
+    case 65:
+        *dx = 11;
+        *b = 8;
+        *channels = 4;
+        return true;
+    case 69:
+        *dx = 12;
+        *b = 8;
+        *channels = 4;
+        return true;
+    case 66:
+        *dx = 13;
+        *b = 8;
+        *channels = 4;
+        return true;
+    case 70:
+        *dx = 14;
+        *b = 8;
+        *channels = 4;
+        return true;
+    case 62:
+        *dx = 17;
+        *b = 8;
+        *channels = 2;
+        return true;
+    case 63:
+        *dx = 18;
+        *b = 8;
+        *channels = 2;
+        return true;
+    case 44:
+        *dx = 24;
+        *b = 4;
+        *channels = 4;
+        return true;
+    case 48:
+        *dx = 25;
+        *b = 4;
+        *channels = 4;
+        return true;
+    case 60:
+        *dx = 30;
+        *b = 4;
+        *channels = 4;
+        return true;
+    case 57:
+        *dx = 31;
+        *b = 4;
+        *channels = 4;
+        return true;
+    case 61:
+        *dx = 32;
+        *b = 4;
+        *channels = 4;
+        return true;
+    case 27:
+        *dx = 36;
+        *b = 4;
+        *channels = 2;
+        return true;
+    case 24:
+        *dx = 37;
+        *b = 4;
+        *channels = 2;
+        return true;
+    case 28:
+        *dx = 38;
+        *b = 4;
+        *channels = 2;
+        return true;
+    case 21:
+        *dx = 43;
+        *b = 4;
+        *channels = 1;
+        return true;
+    case 18:
+        *dx = 50;
+        *b = 2;
+        *channels = 2;
+        return true;
+    case 15:
+        *dx = 51;
+        *b = 2;
+        *channels = 2;
+        return true;
+    case 19:
+        *dx = 52;
+        *b = 2;
+        *channels = 2;
+        return true;
+    case 12:
+        *dx = 59;
+        *b = 2;
+        *channels = 1;
+        return true;
+    case 5:
+        *dx = 62;
+        *b = 1;
+        *channels = 1;
+        return true;
+    case 2:
+        *dx = 63;
+        *b = 1;
+        *channels = 1;
+        return true;
+    case 6:
+        *dx = 64;
+        *b = 1;
+        *channels = 1;
+        return true;
+    case 43:
+        *dx = 26;
+        *b = 4;
+        *channels = 3;
+        return true;
+    case 20:
+        *dx = 42;
+        *b = 4;
+        *channels = 1;
+        return true;
+    case 11:
+        *dx = 57;
+        *b = 2;
+        *channels = 1;
+        return true;
     default:
         return false;
     }
 }
+struct guest_texture_level {
+    uint64_t offset;
+    size_t footprint, row_pitch;
+    unsigned width, height;
+    unsigned tile_width, tile_height, tile_bytes, tile_columns;
+};
+
+/* Only the verified 0x100/0x102/0x105 Xbox layouts. Opaque layout is never
+ * interpreted as linear RAM. Width/height used for tile allocation are ceil
+ * shifted; logical dimensions used by Vulkan are floor shifted. */
+static bool guest_texture_level_layout(unsigned width, unsigned height, unsigned levels,
+                                       unsigned mip, unsigned mode, unsigned bytes,
+                                       bool compressed, unsigned linear_pitch,
+                                       struct guest_texture_level *level)
+{
+    if (!width || !height || width > 16384 || height > 16384 || !levels || levels > 16 ||
+        mip >= levels || !bytes || bytes > 16 || (bytes & (bytes - 1)) ||
+        (mode != 0 && mode != 2 && mode != 5))
+        return false;
+    memset(level, 0, sizeof(*level));
+    level->width = image_mip_extent(width, mip);
+    level->height = image_mip_extent(height, mip);
+    if (!mode) {
+        if (compressed || levels != 1 || mip || linear_pitch < width)
+            return false;
+        level->row_pitch = (size_t)linear_pitch * bytes;
+        if (height > MAX_IMAGE_BYTES / level->row_pitch)
+            return false;
+        level->footprint = level->row_pitch * height;
+        return true;
+    }
+    if (mode == 5 && levels != 1)
+        return false;
+    static const unsigned tile_widths[2][5] = {{16, 16, 8, 8, 4}, {64, 64, 32, 32, 16}};
+    static const unsigned tile_heights[2][5] = {{16, 8, 8, 4, 4}, {64, 32, 32, 16, 16}};
+    unsigned index = (unsigned)__builtin_ctz(bytes);
+    level->tile_width = tile_widths[mode == 5][index];
+    level->tile_height = tile_heights[mode == 5][index];
+    level->tile_bytes = mode == 5 ? 4096 : 256;
+    unsigned storage_width = width, storage_height = height;
+    for (unsigned current = 0; current < levels; ++current) {
+        unsigned elements_x = compressed ? (storage_width + 3u) / 4u : storage_width;
+        unsigned elements_y = compressed ? (storage_height + 3u) / 4u : storage_height;
+        unsigned columns = (elements_x + level->tile_width - 1u) / level->tile_width;
+        unsigned rows = (elements_y + level->tile_height - 1u) / level->tile_height;
+        uint64_t size = (uint64_t)columns * rows * level->tile_bytes;
+        if (current == mip) {
+            if (!size || size > MAX_IMAGE_BYTES)
+                return false;
+            level->footprint = (size_t)size;
+            level->tile_columns = columns;
+        } else if (current > mip) {
+            level->offset += size;
+        }
+        storage_width = (storage_width + 1u) / 2u;
+        storage_height = (storage_height + 1u) / 2u;
+    }
+    return level->footprint != 0;
+}
+
+static bool detile_guest_level(struct xbox_device *device, uint64_t base,
+                               const struct guest_texture_level *level, unsigned mode,
+                               unsigned bytes, bool compressed, void *linear)
+{
+    if (!level->footprint || level->offset > UINT64_MAX - base ||
+        level->footprint > UINT64_MAX - base - level->offset)
+        return false;
+    unsigned char *raw = malloc(level->footprint);
+    if (!raw)
+        return false;
+    bool ok = native_guest_read(device, base + level->offset, raw, level->footprint);
+    unsigned width = compressed ? (level->width + 3u) / 4u : level->width;
+    unsigned height = compressed ? (level->height + 3u) / 4u : level->height;
+    size_t row = (size_t)width * bytes;
+    if (ok) {
+        for (unsigned y = 0; y < height && ok; ++y) {
+            for (unsigned x = 0; x < width; ++x) {
+                size_t position = ((size_t)(y / level->tile_height) * level->tile_columns +
+                    x / level->tile_width) * level->tile_bytes +
+                    ui_tile_offset(mode, bytes, true, x, y);
+                if (position > level->footprint - bytes) {
+                    ok = false;
+                    break;
+                }
+                memcpy((char *)linear + (size_t)y * row + (size_t)x * bytes,
+                       raw + position, bytes);
+            }
+        }
+    }
+    free(raw);
+    return ok;
+}
+
+struct xbox_texture_copy_location {
+    struct xbox_resource *resource;
+    uint32_t type;
+    uint32_t padding;
+    union {
+        struct {
+            uint64_t offset;
+            uint32_t format, width, height, depth, row_pitch;
+        } placed;
+        uint32_t subresource;
+    } data;
+};
+
+struct xbox_texture_copy_box {
+    uint32_t left, top, front, right, bottom, back;
+};
+
+_Static_assert(sizeof(struct xbox_texture_copy_location) == 48, "texture copy location ABI");
+_Static_assert(offsetof(struct xbox_texture_copy_location, data) == 16, "texture copy union ABI");
+_Static_assert(sizeof(struct xbox_texture_copy_box) == 24, "texture copy box ABI");
+
+static bool copy_texture_from_guest(struct vulkan_command_segment *segment,
+                                    struct xbox_device *device,
+                                    struct vulkan_image_backing *destination,
+                                    unsigned destination_mip, unsigned dx, unsigned dy,
+                                    const struct xbox_texture_copy_location *source,
+                                    unsigned sx, unsigned sy, unsigned width, unsigned height)
+{
+    struct xbox_resource *resource = source->resource;
+    if (!resource || !resource->gpu_address || destination->desc.samples > 1 ||
+        !image_copy_region_valid(destination, destination_mip, dx, dy, width, height))
+        return false;
+    unsigned format = destination->desc.format;
+    bool compressed;
+    unsigned bytes = dxgi_format_block_bytes(format, &compressed);
+    if (!bytes)
+        return false;
+    unsigned unit = compressed ? 4u : 1u;
+    size_t row_bytes = (size_t)((width + unit - 1u) / unit) * bytes;
+    unsigned rows = (height + unit - 1u) / unit;
+    if ((sx % unit) || (sy % unit) || !row_bytes || rows > MAX_IMAGE_BYTES / row_bytes)
+        return false;
+    uint64_t address = resource->gpu_address;
+    uint64_t limit = resource->owned_size;
+    size_t pitch = 0;
+    unsigned source_width, source_height;
+    struct guest_texture_level layout = {0};
+    unsigned mode = 0;
+    if (source->type == 1) {
+        if (resource->desc.dimension != 1 || source->data.placed.depth != 1 ||
+            !dxgi_views_compatible(format, source->data.placed.format))
+            return false;
+        source_width = source->data.placed.width;
+        source_height = source->data.placed.height;
+        pitch = source->data.placed.row_pitch;
+        uint64_t offset = source->data.placed.offset;
+        limit = resource->desc.width;
+        if (resource->owned_size && resource->owned_size < limit)
+            limit = resource->owned_size;
+        if (offset > limit || offset > UINT64_MAX - address)
+            return false;
+        address += offset;
+        limit -= offset;
+        if (!limit)
+            return false;
+    } else if (source->type == 0) {
+        const struct d3d12_resource_desc *description = &resource->desc;
+        if (description->dimension != 3 || description->depth_or_array_size != 1 ||
+            description->sample_count != 1 || description->width > 16384 ||
+            !dxgi_views_compatible(format, description->format))
+            return false;
+        if (description->layout == 0x100 || description->layout == 1)
+            mode = 0;
+        else if (description->layout == 0x102)
+            mode = 2;
+        else if (description->layout == 0x105)
+            mode = 5;
+        else
+            return false;
+        unsigned padded_pitch = (((unsigned)description->width * bytes + 255u) & ~255u) / bytes;
+        if (!guest_texture_level_layout((unsigned)description->width, description->height,
+            description->mip_levels, source->data.subresource, mode, bytes, compressed,
+            padded_pitch, &layout) || (limit && (layout.offset > limit ||
+            layout.footprint > limit - layout.offset)))
+            return false;
+        source_width = layout.width;
+        source_height = layout.height;
+        pitch = layout.row_pitch;
+    } else {
+        return false;
+    }
+    if (!source_width || !source_height || source_width > 16384 || source_height > 16384 ||
+        sx > source_width || width > source_width - sx || sy > source_height ||
+        height > source_height - sy ||
+        (compressed && (((width & 3u) && sx + width != source_width) ||
+                        ((height & 3u) && sy + height != source_height))))
+        return false;
+    if (mode) {
+        if (layout.offset > UINT64_MAX - address ||
+            layout.footprint > UINT64_MAX - address - layout.offset)
+            return false;
+        if (!command_segment_upload_image_region(segment, destination, destination_mip,
+                dx, dy, width, height, NULL, row_bytes, device, native_guest_read,
+                address + layout.offset))
+            return false;
+        struct pending_read *read = segment->reads;
+        read->tile_mode = mode;
+        read->tile_width = layout.tile_width;
+        read->tile_height = layout.tile_height;
+        read->tile_bytes = layout.tile_bytes;
+        read->tile_columns = layout.tile_columns;
+        read->element_bytes = bytes;
+        read->source_x = sx / unit;
+        read->source_y = sy / unit;
+        read->tiled_footprint = layout.footprint;
+        return true;
+    }
+    size_t full_row = (size_t)((source_width + unit - 1u) / unit) * bytes;
+    if (pitch < full_row || pitch > MAX_IMAGE_BYTES || rows > MAX_IMAGE_BYTES / row_bytes)
+        return false;
+    uint64_t offset = (uint64_t)(sy / unit) * pitch + (uint64_t)(sx / unit) * bytes;
+    uint64_t span = (uint64_t)(rows - 1u) * pitch + row_bytes;
+    if (offset > UINT64_MAX - address || span > UINT64_MAX - address - offset ||
+        (limit && (offset > limit || span > limit - offset)))
+        return false;
+    return command_segment_upload_image_region(segment, destination, destination_mip,
+        dx, dy, width, height, NULL, pitch, device, native_guest_read, address + offset);
+}
+
+static struct vulkan_image_backing *resource_get_copy_source(struct xbox_resource *resource)
+{
+    struct vulkan_image_backing *image = resource_get_vulkan_image(resource, false);
+    if (image && !(resource->desc.flags & 1u) &&
+        !atomic_load_explicit(&image->copy_recorded, memory_order_acquire)) {
+        image_backing_release(image);
+        image = NULL;
+    }
+    return image;
+}
+
+static bool list_copy_texture_resource(struct xbox_command_list *list,
+                                       struct xbox_resource *destination,
+                                       struct xbox_resource *source)
+{
+    if (!destination || !source || destination == source ||
+        destination->desc.dimension != 3 || source->desc.dimension != 3 ||
+        destination->desc.depth_or_array_size != 1 || source->desc.depth_or_array_size != 1 ||
+        destination->desc.width != source->desc.width || destination->desc.height != source->desc.height ||
+        destination->desc.mip_levels != source->desc.mip_levels ||
+        destination->desc.sample_count != source->desc.sample_count ||
+        !dxgi_views_compatible(destination->desc.format, source->desc.format) ||
+        (destination->desc.flags & 2u) || (source->desc.flags & 2u))
+        return false;
+    struct vulkan_image_backing *src = resource_get_copy_source(source);
+    if (!src && !source->desc.layout)
+        return false;
+    struct vulkan_command_segment *segment = command_list_get_vulkan_segment(list);
+    struct vulkan_image_backing *dst = segment ? resource_get_vulkan_image(destination, true) : NULL;
+    bool ok = dst != NULL;
+    if (ok && src) {
+        ok = command_segment_copy_image(segment, dst, src);
+    } else if (ok) {
+        struct xbox_device *device = (void *)list->base.parent;
+        for (unsigned mip = 0; mip < destination->desc.mip_levels && ok; ++mip) {
+            struct xbox_texture_copy_location location = {
+                .resource = source, .type = 0, .data.subresource = mip,
+            };
+            ok = copy_texture_from_guest(segment, device, dst, mip, 0, 0, &location, 0, 0,
+                image_mip_extent(dst->desc.width, mip), image_mip_extent(dst->desc.height, mip));
+        }
+    }
+    image_backing_release(dst);
+    image_backing_release(src);
+    return ok;
+}
+
+static struct xbox_resource *device_acquire_copy_resource(struct xbox_device *device,
+                                                         struct xbox_resource *pointer)
+{
+    struct xbox_resource *result = NULL;
+    pthread_mutex_lock(&device->resource_lock);
+    for (struct xbox_resource *resource = device->resources; resource;
+         resource = resource->resource_next) {
+        if (resource != pointer)
+            continue;
+        unsigned refs = atomic_load_explicit(&resource->base.refs, memory_order_relaxed);
+        while (refs && refs != UINT_MAX) {
+            if (atomic_compare_exchange_weak_explicit(&resource->base.refs, &refs, refs + 1,
+                    memory_order_acquire, memory_order_relaxed)) {
+                result = resource;
+                break;
+            }
+        }
+        break;
+    }
+    pthread_mutex_unlock(&device->resource_lock);
+    return result;
+}
+
+static void PE_MS_ABI list_copy_texture_region(struct xbox_command_list *list,
+    const struct xbox_texture_copy_location *destination, uint32_t dx, uint32_t dy, uint32_t dz,
+    const struct xbox_texture_copy_location *source, const struct xbox_texture_copy_box *box)
+{
+    /* Slots 0..27 follow the standard D3D12 layout. Validate guest copy
+     * location pointers before using this newly implemented slot. */
+    struct xbox_device *device = (void *)list->base.parent;
+    struct xbox_texture_copy_location destination_copy, source_copy;
+    struct xbox_texture_copy_box box_copy;
+    struct xbox_resource *destination_reference = NULL, *source_reference = NULL;
+    if (!page_mapping_read(&destination_copy, (uintptr_t)destination, sizeof(destination_copy)) ||
+        !page_mapping_read(&source_copy, (uintptr_t)source, sizeof(source_copy)) ||
+        (box && !page_mapping_read(&box_copy, (uintptr_t)box, sizeof(box_copy))))
+        goto unsupported;
+    destination = &destination_copy;
+    source = &source_copy;
+    if (box)
+        box = &box_copy;
+    destination_reference = device_acquire_copy_resource(device, destination->resource);
+    source_reference = device_acquire_copy_resource(device, source->resource);
+    if (!destination_reference || !source_reference || dz ||
+        destination->type != 0 || source->type > 1 ||
+        destination->resource->desc.dimension != 3 ||
+        destination->resource->desc.depth_or_array_size != 1 ||
+        destination->data.subresource >= destination->resource->desc.mip_levels ||
+        (destination->resource->desc.flags & 2u))
+        goto unsupported;
+    struct xbox_resource *source_resource = source->resource;
+    unsigned source_width, source_height;
+    if (source->type == 0) {
+        if (source_resource->desc.dimension != 3 || source_resource->desc.depth_or_array_size != 1 ||
+            source_resource->desc.width > 16384 ||
+            source->data.subresource >= source_resource->desc.mip_levels ||
+            (source_resource->desc.flags & 2u))
+            goto unsupported;
+        source_width = image_mip_extent((unsigned)source_resource->desc.width, source->data.subresource);
+        source_height = image_mip_extent(source_resource->desc.height, source->data.subresource);
+    } else {
+        if (source_resource->desc.dimension != 1 || source->data.placed.depth != 1)
+            goto unsupported;
+        source_width = source->data.placed.width;
+        source_height = source->data.placed.height;
+    }
+    unsigned sx = box ? box->left : 0;
+    unsigned sy = box ? box->top : 0;
+    unsigned right = box ? box->right : source_width;
+    unsigned bottom = box ? box->bottom : source_height;
+    if ((box && (box->front != 0 || box->back != 1)) || right <= sx || bottom <= sy ||
+        right > source_width || bottom > source_height)
+        goto unsupported;
+    unsigned width = right - sx, height = bottom - sy;
+    struct vulkan_image_backing *src = source->type == 0 ?
+        resource_get_copy_source(source_resource) : NULL;
+    if (!src && source->type == 0 && !source_resource->desc.layout)
+        goto unsupported;
+    struct vulkan_command_segment *segment = command_list_get_vulkan_segment(list);
+    struct vulkan_image_backing *dst = segment ? resource_get_vulkan_image(destination->resource, true) : NULL;
+    bool ok = false;
+    if (dst && src) {
+        ok = command_segment_copy_image_region(segment, dst, destination->data.subresource,
+            dx, dy, src, source->data.subresource, sx, sy, width, height);
+    } else if (dst) {
+        ok = copy_texture_from_guest(segment, (void *)list->base.parent, dst,
+            destination->data.subresource, dx, dy, source, sx, sy, width, height);
+    }
+    image_backing_release(dst);
+    image_backing_release(src);
+    if (ok) {
+        com_release(&source_reference->base);
+        com_release(&destination_reference->base);
+        return;
+    }
+unsupported:
+    if (source_reference)
+        com_release(&source_reference->base);
+    if (destination_reference)
+        com_release(&destination_reference->base);
+    log_warn("CopyTextureRegion: unsupported location, layout or region");
+}
+
 static void native_texture_rejected(unsigned offset, const uint32_t d[8], const char *why)
 {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -10033,7 +11279,8 @@ static void native_texture_rejected(unsigned offset, const uint32_t d[8], const 
         const char *why;
     } seen[128];
     static unsigned used;
-    uint32_t a = d[1] & 0xfff00000u, b = d[2], c = d[3];
+    uint32_t a = d[7] == NATIVE_RT_SRV_TAG ? d[4] : d[1] & 0xfff00000u;
+    uint32_t b = d[2], c = d[3];
     pthread_mutex_lock(&lock);
     unsigned i;
     for (i = 0; i < used; i++)
@@ -10047,10 +11294,11 @@ static void native_texture_rejected(unsigned offset, const uint32_t d[8], const 
         seen[used].offset = offset;
         seen[used++].why = why;
         fprintf(stderr,
-                "[native-texture] table+%#x %s format=%u layout=%u mip=%u..%u size=%ux%u words:",
+                "[native-texture] table+%#x %s format=%u%s layout=%u mip=%u..%u size=%ux%u words:",
                 offset,
                 why,
-                (d[1] >> 20) & 511,
+                d[7] == NATIVE_RT_SRV_TAG ? d[4] & 0xffffu : (d[1] >> 20) & 511u,
+                d[7] == NATIVE_RT_SRV_TAG ? " (DXGI)" : " (GFX10)",
                 (d[3] >> 20) & 31,
                 (d[3] >> 12) & 15,
                 (d[3] >> 16) & 15,
@@ -10080,145 +11328,191 @@ static struct vulkan_sampled_image native_texture(struct vulkan_command_segment 
         why = "null or non-2D descriptor";
         goto rejected;
     }
-    unsigned first = (d[3] >> 12) & 15, mode_tag = (d[3] >> 20) & 31;
+    unsigned first = (d[3] >> 12) & 15u;
+    unsigned last = (d[3] >> 16) & 15u;
+    unsigned mode_tag = (d[3] >> 20) & 31u;
+    unsigned width = (((d[2] & 0x3fff) << 2) | (d[1] >> 30)) + 1;
+    unsigned height = ((d[2] >> 14) & 0x3fff) + 1;
     unsigned map = 0x1000;
     bool valid_map = true;
-    for (unsigned i = 0; i < 4; i++) {
-        unsigned sel = (d[3] >> (3 * i)) & 7;
-        if (sel == 2 || sel == 3) {
+    for (unsigned index = 0; index < 4; ++index) {
+        unsigned selector = (d[3] >> (3 * index)) & 7u;
+        if (selector == 2 || selector == 3) {
             valid_map = false;
             break;
         }
-        map |= (sel < 2 ? sel + 4 : sel - 4) << (3 * i);
+        map |= (selector < 2 ? selector + 4 : selector - 4) << (3 * index);
     }
-    /* Resolve GPU-produced images before checking CPU texture layout bits.
-     * A private RT descriptor must never fall back to reading stale RAM. */
-    if (!first && (out.image = device_get_vulkan_image(dev, va))) {
-        out.mapping = valid_map ? map : 0x1688u;
-        if (mode_tag == 31 && d[7] == NATIVE_RT_SRV_TAG)
-            out.mapping = d[6];
-        return out;
-    }
-    if (mode_tag == 31 || d[7] == NATIVE_RT_SRV_TAG || !(d[2] & 0x80000000u) || !valid_map) {
-        why = "unresolved RT or invalid descriptor";
+    unsigned dx = 0, b = 0, ch = 0;
+    bool bc = false;
+    unsigned private_format = 0;
+    bool deferred = mode_tag == 31 && d[7] == NATIVE_RT_SRV_TAG;
+    if (deferred) {
+        private_format = d[4] & 0xffffu;
+        if ((d[4] >> 16) || (d[5] & 0x7fffffffu) || !private_format || last < first) {
+            why = "deferred image view plane, LOD or format unsupported";
+            goto rejected;
+        }
+        map = d[6];
+        struct xbox_resource snapshot = {0};
+        if (!find_texture_resource(dev, va, width, height, private_format, &snapshot, &out.image)) {
+            why = "deferred image resource not found";
+            goto rejected;
+        }
+        if (out.image) {
+            if (!vulkan_format_from_dxgi(private_format) ||
+                vulkan_format_is_integer(vulkan_format_from_dxgi(private_format))) {
+                image_backing_release(out.image);
+                out.image = NULL;
+                why = "replacement shader requires a floating-point sampler";
+                goto rejected;
+            }
+            out.mapping = map;
+            out.view_format = private_format;
+            out.first_mip = first;
+            out.mip_count = last - first + 1;
+            return out;
+        }
+        if (!snapshot.desc.layout) {
+            why = "opaque image has no translated producer";
+            goto rejected;
+        }
+        /* Reconstruct the verified CPU layout using the typed view format.
+         * BGRA has the same storage geometry as RGBA, but keeps its own
+         * VkFormat and original component mapping at upload time. */
+        unsigned storage_format = private_format == 87 ? 28 : private_format == 91 ? 29 : private_format;
+        struct d3d12_srv_desc view = {
+            .format = storage_format,
+            .dimension = 4,
+            .component_mapping = map,
+            .data = {(uint64_t)first | ((uint64_t)(last - first + 1) << 32)},
+        };
+        snapshot.desc.format = storage_format;
+        const char *reason = gfx10_build_image_view(&snapshot, view.format, view.dimension,
+                                                    view.component_mapping, view.data, false, d);
+        if (reason) {
+            why = reason;
+            goto rejected;
+        }
+        valid_map = true;
+    } else if (mode_tag == 31 || d[7] == NATIVE_RT_SRV_TAG ||
+               !(d[2] & 0x80000000u) || !valid_map || last < first) {
+        why = "invalid image descriptor";
         goto rejected;
     }
-    out.mapping = map;
-    unsigned dx, b, ch;
-    bool bc;
     if (!native_format((d[1] >> 20) & 511, &dx, &b, &ch, &bc)) {
         why = "unsupported format";
         goto rejected;
     }
-    unsigned w = (((d[2] & 0x3fff) << 2) | (d[1] >> 30)) + 1, h = ((d[2] >> 14) & 0x3fff) + 1;
-    unsigned pitch = (d[4] & 0x1fff) + 1, mode = (d[3] >> 20) & 31, levels = ((d[5] >> 4) & 15) + 1;
-    if (w > 8192 || h > 8192 || first >= levels || (mode != 0 && mode != 2 && mode != 5) ||
-        (!mode && (bc || first || levels != 1)) || (mode == 5 && levels != 1)) {
+    if (private_format)
+        dx = private_format;
+    else {
+        struct xbox_resource snapshot = {0};
+        (void)find_texture_resource(dev, va, width, height, dx, &snapshot, &out.image);
+        if (out.image) {
+            if (!vulkan_format_from_dxgi(dx) ||
+                vulkan_format_is_integer(vulkan_format_from_dxgi(dx))) {
+                image_backing_release(out.image);
+                out.image = NULL;
+                why = "replacement shader requires a floating-point sampler";
+                goto rejected;
+            }
+            out.mapping = map;
+            out.view_format = dx;
+            out.first_mip = first;
+            out.mip_count = last - first + 1;
+            return out;
+        }
+    }
+    if (!vulkan_format_from_dxgi(dx) || vulkan_format_is_integer(vulkan_format_from_dxgi(dx))) {
+        why = "replacement shader requires a floating-point sampler";
+        goto rejected;
+    }
+    out.mapping = map;
+    unsigned pitch = (d[4] & 0x1fffu) + 1u;
+    unsigned mode = (d[3] >> 20) & 31u;
+    unsigned levels = ((d[5] >> 4) & 15u) + 1u;
+    if (width > 8192 || height > 8192 || first >= levels || last >= levels ||
+        last < first || !b || (mode != 0 && mode != 2 && mode != 5)) {
         why = "unsupported size, mip chain or tiling";
         goto rejected;
     }
-    static const unsigned tw[2][5] = {{16, 16, 8, 8, 4}, {64, 64, 32, 32, 16}},
-                          th[2][5] = {{16, 8, 8, 4, 4}, {64, 32, 32, 16, 16}};
-    unsigned t = mode == 5, bits = (unsigned)__builtin_ctz(b), tile_w = tw[t][bits],
-             tile_h = th[t][bits], tile_bytes = t ? 4096 : 256;
-    uint64_t skip = 0;
-    unsigned sw = w, sh = h, mw = w, mh = h;
-    if (mode)
-        for (unsigned m = 0; m < levels; m++) {
-            unsigned ew = bc ? (mw + 3) / 4 : mw, eh = bc ? (mh + 3) / 4 : mh;
-            if (m == first) {
-                sw = mw;
-                sh = mh;
-            }
-            if (m > first)
-                skip += (uint64_t)((ew + tile_w - 1) / tile_w) * ((eh + tile_h - 1) / tile_h) *
-                        tile_bytes;
-            mw = (mw + 1) / 2;
-            mh = (mh + 1) / 2;
-        }
-    w >>= first;
-    h >>= first;
-    if (!w)
-        w = 1;
-    if (!h)
-        h = 1;
-    struct vulkan_image_desc desc = {.address = va + skip,
-                                     .width = w,
-                                     .height = h,
-                                     .format = dx,
-                                     .levels = 1,
-                                     .layers = 1,
-                                     .samples = 1};
-    unsigned ew = bc ? (w + 3) / 4 : w, eh = bc ? (h + 3) / 4 : h;
-    size_t row = (size_t)ew * b, n = row * eh;
-    if (!n || n > 128u * 1024u * 1024u || skip > UINT64_MAX - va) {
-        why = "texture size overflow";
+    struct guest_texture_level layout;
+    if (!guest_texture_level_layout(width, height, levels, first, mode, b, bc, pitch, &layout) ||
+        layout.offset > UINT64_MAX - va) {
+        why = "unsupported guest texture footprint";
         goto rejected;
     }
+    struct vulkan_image_desc desc = {
+        .address = va + layout.offset,
+        .width = layout.width,
+        .height = layout.height,
+        .format = dx,
+        .levels = last - first + 1,
+        .layers = 1,
+        .samples = 1,
+    };
     if (!mode) {
-        if (pitch < w || (d[4] & ~0x1fffu)) {
+        if ((d[4] & ~0x1fffu) || layout.footprint > UINT64_MAX - va) {
             why = "unsupported linear pitch";
             goto rejected;
         }
-        size_t source_pitch = (size_t)pitch * b;
-        if (source_pitch * h > 128u * 1024u * 1024u) {
-            why = "linear image too large";
-            goto rejected;
-        }
         if (dynamic) {
-            out.image =
-                command_segment_dynamic_texture(r, &desc, dev, native_guest_read, va, source_pitch);
-            if (!out.image) {
-                why = "dynamic upload";
-                goto rejected;
-            }
-            return out;
+            out.image = command_segment_dynamic_texture(r, &desc, dev, native_guest_read,
+                                                        va, layout.row_pitch);
+        } else {
+            unsigned char *raw = malloc(layout.footprint);
+            if (raw && native_guest_read(dev, va, raw, layout.footprint))
+                out.image = command_segment_texture(r, &desc, raw, layout.footprint,
+                                                    layout.row_pitch);
+            free(raw);
         }
-        unsigned char *raw = malloc(source_pitch * h);
-        if (!raw) {
-            why = "linear allocation";
-            goto rejected;
-        }
-        if (native_guest_read(dev, va, raw, source_pitch * h))
-            out.image = command_segment_texture(r, &desc, raw, source_pitch * h, source_pitch);
-        free(raw);
         if (!out.image) {
             why = "linear read/upload";
             goto rejected;
         }
         return out;
     }
-    /* Xbox tiling conversion only: retain native compressed blocks, no CPU
-     * color decoding, vertex transforms, rasterization, or image composition. */
-    unsigned storage_w = bc ? (sw + 3) / 4 : sw, storage_h = bc ? (sh + 3) / 4 : sh;
-    size_t columns = (storage_w + tile_w - 1) / tile_w;
-    size_t raw_n = columns * ((storage_h + tile_h - 1) / tile_h) * tile_bytes;
-    if (!raw_n || raw_n > 128u * 1024u * 1024u) {
-        why = "tiled footprint";
+
+    /* Detile each requested mip into a tight native compressed or color image.
+     * This preserves compression blocks and does not perform CPU shading. */
+    size_t total = 0, first_pitch = 0;
+    for (unsigned mip = 0; mip < desc.levels; ++mip) {
+        size_t row, rows;
+        if (!image_mip_rows(&desc, mip, &row, &rows) || rows > (MAX_IMAGE_BYTES - total) / row) {
+            why = "mip upload size overflow";
+            goto rejected;
+        }
+        if (!mip)
+            first_pitch = row;
+        total += row * rows;
+    }
+    unsigned char *linear = malloc(total);
+    if (!linear) {
+        why = "mip upload allocation";
         goto rejected;
     }
-    unsigned char *raw = malloc(raw_n), *linear = malloc(n);
-    if (raw && linear && native_guest_read(dev, va + skip, raw, raw_n)) {
-        bool ok = true;
-        for (unsigned y = 0; y < eh && ok; y++)
-            for (unsigned x = 0; x < ew; x++) {
-                size_t pos = ((size_t)(y / tile_h) * columns + x / tile_w) * tile_bytes +
-                             ui_tile_offset(mode, b, true, x, y);
-                if (pos > raw_n - b) {
-                    ok = false;
-                    break;
-                }
-                memcpy(linear + (size_t)y * row + (size_t)x * b, raw + pos, b);
-            }
-        if (ok)
-            out.image = command_segment_texture(r, &desc, linear, n, row);
+    size_t destination = 0;
+    bool ok = true;
+    for (unsigned mip = 0; mip < desc.levels; ++mip) {
+        size_t row, rows;
+        if (!image_mip_rows(&desc, mip, &row, &rows) ||
+            !guest_texture_level_layout(width, height, levels, first + mip, mode, b, bc, pitch,
+                                        &layout) ||
+            !detile_guest_level(dev, va, &layout, mode, b, bc, linear + destination)) {
+            ok = false;
+            break;
+        }
+        destination += row * rows;
     }
-    free(raw);
+    if (ok)
+        out.image = command_segment_texture(r, &desc, linear, total, first_pitch);
     free(linear);
     if (!out.image) {
         why = "tiled read/detile/upload";
         goto rejected;
     }
+    out.mip_count = desc.levels;
     return out;
 rejected:
     native_texture_rejected(offset, d, why);
@@ -10246,7 +11540,7 @@ static void command_list_record_guest_clear_color(struct xbox_command_list *l,
                                                   uint32_t n,
                                                   const struct d3d12_rect *rects)
 {
-    if (n && !rects)
+    if (l->desc.type != 0 || (n && !rects))
         return;
     struct xbox_device *dev = (void *)l->base.parent;
     struct vulkan_image_backing *im = native_view_image(dev, handle, false);
@@ -10265,6 +11559,8 @@ static void command_list_record_guest_clear_depth(struct xbox_command_list *l,
                                                   uint32_t n,
                                                   const struct d3d12_rect *rects)
 {
+    if (l->desc.type != 0 || (n && !rects))
+        return;
     struct xbox_device *dev = (void *)l->base.parent;
     struct vulkan_image_backing *im = native_view_image(dev, handle, true);
     if (im) {
