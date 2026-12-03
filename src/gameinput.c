@@ -246,21 +246,35 @@ static void *autoplay_startup(void *unused)
     if (!autoplay_tap(GI_A))
         return NULL;
 
-    while (!atomic_load_explicit(&autoplay_video_started, memory_order_acquire))
+    uint64_t video_wait_started = now_us();
+    while (!atomic_load_explicit(&autoplay_video_started, memory_order_acquire)) {
+        if (now_us() - video_wait_started > 120000000u) {
+            log_warn("GameInput autoplay: timed out waiting for the intro video to start");
+
+            return NULL;
+        }
+
         sleep_milliseconds(20);
+    }
 
     unsigned duration_ms = atomic_load_explicit(&autoplay_video_duration_ms, memory_order_relaxed);
-    log_info("GameInput autoplay: intro video duration is about %u seconds", duration_ms / 1000);
+    uint64_t video_end_deadline = now_us() + ((uint64_t)duration_ms + 30000u) * 1000u;
+    log_info("GameInput autoplay: intro video is about %u seconds", duration_ms / 1000);
 
-    while (duration_ms > 0 &&
-           !atomic_load_explicit(&autoplay_video_finished, memory_order_acquire)) {
-        unsigned delay = duration_ms < 50 ? duration_ms : 50;
-        sleep_milliseconds(delay);
-        duration_ms -= delay;
+    while (!atomic_load_explicit(&autoplay_video_finished, memory_order_acquire)) {
+        if (now_us() > video_end_deadline) {
+            log_warn("GameInput autoplay: intro video did not report completion");
+
+            return NULL;
+        }
+
+        sleep_milliseconds(50);
     }
 
     log_info("GameInput autoplay: intro video ended; advancing setup screens");
 
+    /* Each A tap advances one observed onboarding page; wait for GameInput to
+     * sample and release every tap so adjacent screens cannot swallow input. */
     for (unsigned i = 0; i < 5; i++) {
         if (!autoplay_tap(GI_A))
             return NULL;
@@ -278,7 +292,8 @@ static void *autoplay_startup(void *unused)
     if (!autoplay_tap(GI_A))
         return NULL;
 
-    /* The legal-terms screen opens with the Privacy Policy checkbox selected. */
+    /* The legal screen uses focus navigation: toggle each checkbox, then
+     * move focus to Confirm and activate it. */
     if (!autoplay_tap(GI_A))
         return NULL;
 
