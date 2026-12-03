@@ -227,9 +227,7 @@ static bool autoplay_tap(uint32_t buttons)
     gameinput_host_set_autoplay_buttons(0);
 
     if (!wait_for_guest_buttons(0, sequence)) {
-        log_warn("GameInput autoplay: guest did not read button release");
-
-        return false;
+        log_warn("GameInput autoplay: release was not sampled; continuing after neutral interval");
     }
 
     sleep_milliseconds(500);
