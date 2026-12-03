@@ -9297,7 +9297,7 @@ static void shader_dump_init(void)
             setvbuf(shader_dump_trace, NULL, _IOLBF, 0);
             fputs("kind\tlist\tpso\tcaller\tcount\tinstances\tfirst\tbase\tfirst_"
                   "instance\ttopology\tvb0\tvb_size\tstride\tib\tib_size\tib_format\troot0_"
-                  "kind\troot0_address\trtv0\tdepth\n",
+                  "kind\troot0_address\trtv0\tdepth\troot_bindings\theaps\n",
                   shader_dump_trace);
             fflush(shader_dump_trace);
         } else
@@ -9445,11 +9445,12 @@ static void shader_dump_draw(const struct xbox_command_list *list,
     if (shader_dump_trace_count < SHADER_DUMP_MAX_TRACE) {
         const struct discovery_graphics_state *g = &list->graphics;
         const struct discovery_buffer_view *vb = &g->vertex_buffers[0], *ib = &g->index_buffer;
-        const struct discovery_root_binding *root =
-            !strcmp(kind, "dispatch_xyz") ? &g->compute[0] : &g->graphics[0];
+        const struct discovery_root_binding *roots =
+            !strcmp(kind, "dispatch_xyz") ? g->compute : g->graphics;
+        const struct discovery_root_binding *root = &roots[0];
         fprintf(shader_dump_trace,
                 "%s\t%p\t%p\t%p\t%u\t%u\t%u\t%d\t%u\t%u\t%#llx\t%u\t%u\t%#llx\t%u\t%u\t%u\t%#llx\t%"
-                "#llx\t%#llx\n",
+                "#llx\t%#llx",
                 kind,
                 (const void *)list,
                 list->pipeline_state,
@@ -9470,6 +9471,53 @@ static void shader_dump_draw(const struct xbox_command_list *list,
                 (unsigned long long)root->address,
                 (unsigned long long)g->render_targets[0],
                 (unsigned long long)g->depth_target);
+
+        fputc('\t', shader_dump_trace);
+        bool first_root = true;
+
+        for (unsigned i = 0; i < DISCOVERY_ROOT_SLOTS; ++i) {
+            const struct discovery_root_binding *binding = &roots[i];
+
+            if (binding->kind == DISCOVERY_ROOT_NONE)
+                continue;
+
+            fprintf(shader_dump_trace,
+                    "%s%u:%u:%#llx:%#llx",
+                    first_root ? "" : ";",
+                    i,
+                    (unsigned)binding->kind,
+                    (unsigned long long)binding->address,
+                    (unsigned long long)binding->constant_mask);
+            first_root = false;
+
+            if (binding->kind == DISCOVERY_ROOT_CONSTANTS) {
+                for (unsigned j = 0; j < 64; ++j) {
+                    if (binding->constant_mask & (UINT64_C(1) << j))
+                        fprintf(shader_dump_trace, ",%u=%#x", j, binding->constants[j]);
+                }
+            }
+        }
+
+        fputc('\t', shader_dump_trace);
+
+        for (unsigned i = 0; i < list->descriptor_heap_count; ++i) {
+            const struct xbox_descriptor_heap *heap = list->descriptor_heaps[i];
+
+            if (i != 0)
+                fputc(';', shader_dump_trace);
+
+            if (heap != NULL)
+                fprintf(shader_dump_trace,
+                        "%u:%u:%p:%zu:%u:%u",
+                        i,
+                        heap->desc.type,
+                        heap->memory,
+                        heap->memory_size,
+                        heap->desc.num_descriptors,
+                        heap->increment_size);
+        }
+
+        fputc('\n', shader_dump_trace);
         ++shader_dump_trace_count;
         if (!(shader_dump_trace_count & 63u) || shader_dump_trace_count == SHADER_DUMP_MAX_TRACE)
             fflush(shader_dump_trace);
