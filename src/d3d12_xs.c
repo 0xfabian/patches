@@ -5930,6 +5930,7 @@ static void PE_MS_ABI command_list_dispatch_mesh(struct xbox_command_list *list,
                                                  uint32_t z)
 {
     ++list->graphics.mesh_dispatch_count;
+    shader_dump_draw(list, __builtin_return_address(0), "mesh", x, y, z, 0, 0);
     log_info("DispatchMesh: list=%p groups=[%u,%u,%u] (discovery only)", (void *)list, x, y, z);
 }
 
