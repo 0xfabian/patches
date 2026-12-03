@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <inttypes.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -155,22 +156,245 @@ struct gi_reading { struct gi_object base; struct sample value; };
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static struct sample history[GI_HISTORY];
 static uint64_t newest;
+static atomic_uint current_reading_calls;
+static atomic_uint_fast64_t last_logged_pad_sequence;
+static atomic_uint last_guest_buttons;
+static atomic_uint_fast64_t last_guest_sequence;
+static atomic_bool autoplay_video_finished;
+static atomic_bool autoplay_video_started;
+static atomic_uint autoplay_video_duration_ms;
+static atomic_bool autoplay_started;
+static atomic_uint autoplay_buttons;
+static struct gi_pad_state latest_host_pad;
+
+static void sleep_milliseconds(long milliseconds)
+{
+    struct timespec delay = {
+        .tv_sec = milliseconds / 1000,
+        .tv_nsec = (milliseconds % 1000) * 1000000,
+    };
+
+    while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {
+    }
+}
+
+static uint64_t latest_host_sequence(void)
+{
+    pthread_mutex_lock(&lock);
+    uint64_t sequence = newest;
+    pthread_mutex_unlock(&lock);
+
+    return sequence;
+}
+
+static bool wait_for_guest_buttons(uint32_t buttons, uint64_t after_sequence)
+{
+    uint64_t deadline = now_us() + 2000000u;
+
+    while (now_us() < deadline) {
+        uint64_t sequence = atomic_load_explicit(&last_guest_sequence, memory_order_acquire);
+        unsigned observed_buttons = atomic_load_explicit(&last_guest_buttons, memory_order_acquire);
+
+        if (sequence > after_sequence && observed_buttons == buttons)
+            return true;
+
+        sleep_milliseconds(10);
+    }
+
+    uint64_t sequence = atomic_load_explicit(&last_guest_sequence, memory_order_acquire);
+    unsigned observed_buttons = atomic_load_explicit(&last_guest_buttons, memory_order_acquire);
+
+    return sequence > after_sequence && observed_buttons == buttons;
+}
+
+static bool autoplay_tap(uint32_t buttons)
+{
+    log_info("GameInput autoplay: injecting buttons %#x", buttons);
+
+    uint64_t sequence = latest_host_sequence();
+    gameinput_host_set_autoplay_buttons(buttons);
+
+    if (!wait_for_guest_buttons(buttons, sequence)) {
+        log_warn("GameInput autoplay: guest did not read button state %#x", buttons);
+        gameinput_host_set_autoplay_buttons(0);
+
+        return false;
+    }
+
+    log_info("GameInput autoplay: guest observed buttons %#x", buttons);
+    sleep_milliseconds(250);
+    sequence = latest_host_sequence();
+    gameinput_host_set_autoplay_buttons(0);
+
+    if (!wait_for_guest_buttons(0, sequence)) {
+        log_warn("GameInput autoplay: guest did not read button release");
+
+        return false;
+    }
+
+    sleep_milliseconds(500);
+    return true;
+}
+
+static void *autoplay_startup(void *unused)
+{
+    (void)unused;
+
+    while (atomic_load_explicit(&current_reading_calls, memory_order_relaxed) < 20)
+        sleep_milliseconds(10);
+
+    log_info("GameInput autoplay: account picker ready; pressing A");
+
+    if (!autoplay_tap(GI_A))
+        return NULL;
+
+    while (!atomic_load_explicit(&autoplay_video_started, memory_order_acquire))
+        sleep_milliseconds(20);
+
+    unsigned duration_ms = atomic_load_explicit(&autoplay_video_duration_ms, memory_order_relaxed);
+    log_info("GameInput autoplay: intro video duration is about %u seconds", duration_ms / 1000);
+
+    while (duration_ms > 0 &&
+           !atomic_load_explicit(&autoplay_video_finished, memory_order_acquire)) {
+        unsigned delay = duration_ms < 50 ? duration_ms : 50;
+        sleep_milliseconds(delay);
+        duration_ms -= delay;
+    }
+
+    log_info("GameInput autoplay: intro video ended; advancing setup screens");
+
+    for (unsigned i = 0; i < 5; i++) {
+        if (!autoplay_tap(GI_A))
+            return NULL;
+    }
+
+    if (!autoplay_tap(GI_DOWN))
+        return NULL;
+
+    log_info("GameInput autoplay: photosensitivity notice; waiting five seconds");
+    sleep_milliseconds(5000);
+
+    if (!autoplay_tap(GI_DOWN))
+        return NULL;
+
+    if (!autoplay_tap(GI_A))
+        return NULL;
+
+    /* The legal-terms screen opens with the Privacy Policy checkbox selected. */
+    if (!autoplay_tap(GI_A))
+        return NULL;
+
+    if (!autoplay_tap(GI_DOWN))
+        return NULL;
+
+    /* Accept Terms of Service, then move to the enabled confirmation button. */
+    if (!autoplay_tap(GI_A))
+        return NULL;
+
+    if (!autoplay_tap(GI_DOWN))
+        return NULL;
+
+    if (!autoplay_tap(GI_A))
+        return NULL;
+
+    log_info("GameInput autoplay: startup inputs sent");
+
+    return NULL;
+}
+
+static void start_autoplay_if_requested(void)
+{
+    const char *enabled = getenv("LOADER_AUTOPLAY");
+
+    if (!enabled || strcmp(enabled, "1") != 0)
+        return;
+
+    bool expected = false;
+
+    if (!atomic_compare_exchange_strong(&autoplay_started, &expected, true))
+        return;
+
+    pthread_t thread;
+    int error = pthread_create(&thread, NULL, autoplay_startup, NULL);
+
+    if (error != 0) {
+        atomic_store(&autoplay_started, false);
+        log_err("GameInput autoplay: cannot start input sequence (%d)", error);
+
+        return;
+    }
+
+    pthread_detach(thread);
+    log_info("GameInput autoplay: enabled; waiting for game input polling");
+}
+
+/* Called by the Bink patch when the intro stream opens and closes. */
+void gameinput_host_autoplay_video_started(uint32_t frames, uint32_t rate, uint32_t rate_div)
+{
+    if(atomic_load_explicit(&autoplay_video_started,memory_order_acquire)) return;
+
+    uint64_t duration_ms=rate?((uint64_t)frames*rate_div*1000u)/rate:0;
+    if(duration_ms>120000u) duration_ms=120000u;
+    atomic_store_explicit(&autoplay_video_duration_ms,(unsigned)duration_ms,memory_order_relaxed);
+    atomic_store_explicit(&autoplay_video_started,true,memory_order_release);
+    log_info("GameInput autoplay: Bink intro opened (%u frames at %u/%u)",frames,rate,rate_div);
+}
+
+void gameinput_host_autoplay_video_finished(uint32_t decoded_frames)
+{
+    atomic_store_explicit(&autoplay_video_finished,true,memory_order_release);
+    log_info("GameInput autoplay: Bink intro closed (%u decoded frames)",decoded_frames);
+}
+
 static void ensure_history_locked(void)
 {
-    if(!newest) { newest=1; history[1]=(struct sample){.seq=1,.time=now_us()}; }
+    if (!newest) {
+        newest = 1;
+        history[1] = (struct sample){.seq = 1, .time = now_us()};
+    }
 }
-void gameinput_host_publish(const struct gi_pad_state *pad)
+
+static void publish_pad_locked(const struct gi_pad_state *pad)
 {
-    if(!pad) return;
-    pthread_mutex_lock(&lock);
     ensure_history_locked();
-    if(memcmp(&history[newest%GI_HISTORY].pad,pad,sizeof(*pad))) {
-        uint64_t t=now_us(), prev=history[newest%GI_HISTORY].time;
-        if(t<=prev) t=prev+1;
+
+    if (memcmp(&history[newest % GI_HISTORY].pad, pad, sizeof(*pad))) {
+        uint64_t t = now_us();
+        uint64_t prev = history[newest % GI_HISTORY].time;
+
+        if (t <= prev)
+            t = prev + 1;
+
         ++newest;
-        history[newest%GI_HISTORY]=(struct sample){newest,t,*pad};
+        history[newest % GI_HISTORY] = (struct sample){newest, t, *pad};
         log_info("GameInput host: seq=%" PRIu64 " buttons=%#x sticks=[%.2f %.2f %.2f %.2f] triggers=[%.1f %.1f]",newest,pad->buttons,pad->lx,pad->ly,pad->rx,pad->ry,pad->lt,pad->rt);
     }
+}
+
+void gameinput_host_set_autoplay_buttons(uint32_t buttons)
+{
+    pthread_mutex_lock(&lock);
+    atomic_store_explicit(&autoplay_buttons, buttons, memory_order_release);
+
+    struct gi_pad_state effective = latest_host_pad;
+    effective.buttons |= buttons;
+    publish_pad_locked(&effective);
+
+    pthread_mutex_unlock(&lock);
+}
+
+void gameinput_host_publish(const struct gi_pad_state *pad)
+{
+    if (!pad)
+        return;
+
+    pthread_mutex_lock(&lock);
+    latest_host_pad = *pad;
+
+    struct gi_pad_state effective = *pad;
+    effective.buttons |= atomic_load_explicit(&autoplay_buttons, memory_order_acquire);
+    publish_pad_locked(&effective);
+
     pthread_mutex_unlock(&lock);
 }
 static struct gi_reading *new_reading(const struct sample *s)
@@ -193,11 +417,26 @@ static bool PE_MS_ABI reading_unsupported(struct gi_reading *r,void *out)
 { (void)r;(void)out;return false; }
 static bool PE_MS_ABI reading_pad(struct gi_reading *r,struct gi_pad_state *out)
 {
-    if(!out) return false;
-    *out=r->value.pad;
+    if (!out)
+        return false;
+
+    *out = r->value.pad;
+    atomic_store_explicit(&last_guest_buttons, out->buttons, memory_order_release);
+    atomic_store_explicit(&last_guest_sequence, r->value.seq, memory_order_release);
+
+    uint64_t previous = atomic_exchange_explicit(&last_logged_pad_sequence,
+                                                 r->value.seq,
+                                                 memory_order_relaxed);
+
+    if (previous != r->value.seq)
+        log_info("GameInput guest read: seq=%" PRIu64 " buttons=%#x",r->value.seq,out->buttons);
+
     static atomic_uint calls;
-    unsigned n=atomic_fetch_add_explicit(&calls,1,memory_order_relaxed)+1;
-    if(n<=8 || !(n&(n-1))) log_info("GameInput: GetGamepadState seq=%" PRIu64 " buttons=%#x calls=%u",r->value.seq,out->buttons,n);
+    unsigned n = atomic_fetch_add_explicit(&calls, 1, memory_order_relaxed) + 1;
+
+    if (n <= 8 || !(n & (n - 1)))
+        log_info("GameInput: GetGamepadState seq=%" PRIu64 " buttons=%#x calls=%u",r->value.seq,out->buttons,n);
+
     return true;
 }
 static const raw_method reading_vtable[]={
@@ -309,7 +548,11 @@ static int32_t return_sample(uint32_t kind,void *d,void **out,struct gi_reading 
     *out=r;return GI_OK;
 }
 static int32_t PE_MS_ABI current_reading(struct gi_object *o,uint32_t kind,void *d,void **out)
-{ (void)o;return return_sample(kind,d,out,NULL,0); }
+{
+    (void)o;
+    atomic_fetch_add_explicit(&current_reading_calls,1,memory_order_relaxed);
+    return return_sample(kind,d,out,NULL,0);
+}
 static int32_t PE_MS_ABI next_reading(struct gi_object *o,struct gi_reading *r,uint32_t kind,void *d,void **out)
 { (void)o;return return_sample(kind,d,out,r,1); }
 static int32_t PE_MS_ABI previous_reading(struct gi_object *o,struct gi_reading *r,uint32_t kind,void *d,void **out)
@@ -400,6 +643,7 @@ static int32_t PE_MS_ABI GameInputCreate(struct gi_object **out)
     pthread_mutex_lock(&lock);ensure_history_locked();pthread_mutex_unlock(&lock);
     addref(&input);*out=&input;
     log_info("GameInputCreate: keyboard-backed Xbox gamepad, v0 discovery ABI");
+    start_autoplay_if_requested();
     return GI_OK;
 }
 static const struct iat_patch_export exports[]={

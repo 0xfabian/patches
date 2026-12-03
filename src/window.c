@@ -66,6 +66,8 @@ static bool sdl_initialized;
 /* SDL owner thread only. Keep keyboard events separate from guest COM calls. */
 static bool pad_keys[SDL_SCANCODE_COUNT];
 static SDL_WindowID pad_focus;
+static struct gi_pad_state last_keyboard_pad;
+static bool have_keyboard_pad;
 
 static void publish_keyboard_pad(void)
 {
@@ -95,6 +97,15 @@ static void publish_keyboard_pad(void)
     /* Normalize diagonal digital sticks to the unit circle. */
     if (p.lx && p.ly) { p.lx *= 0.70710678f; p.ly *= 0.70710678f; }
     if (p.rx && p.ry) { p.rx *= 0.70710678f; p.ry *= 0.70710678f; }
+
+    /* A neutral sample every SDL pump would erase autoplay or host-device
+     * input before the guest polls it. Publish this source only on changes. */
+    if (have_keyboard_pad &&
+        memcmp(&last_keyboard_pad, &p, sizeof(p)) == 0)
+        return;
+
+    last_keyboard_pad = p;
+    have_keyboard_pad = true;
     gameinput_host_publish(&p);
 }
 

@@ -15,4 +15,7 @@ struct gi_pad_state {
 _Static_assert(sizeof(struct gi_pad_state)==28, "GameInput gamepad ABI");
 /* Host ABI only. May be called by SDL's owner thread; never calls guest code. */
 void gameinput_host_publish(const struct gi_pad_state *state);
+
+/* Publishes a synthetic button transition into the guest-readable input history. */
+void gameinput_host_set_autoplay_buttons(uint32_t buttons);
 #endif
