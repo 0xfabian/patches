@@ -1,5 +1,5 @@
 CC ?= cc
-CFLAGS ?= -O2 -g
+CFLAGS ?= -O3 -g -march=native -mtune=native
 
 CFLAGS += -std=c11 -Wall -Wextra -Wpedantic -Wformat=2 \
           -Wshadow -Wstrict-prototypes -fPIC -pthread
@@ -17,7 +17,7 @@ all: $(MODULES)
 
 debug:
 	$(MAKE) clean
-	$(MAKE) CFLAGS='$(CFLAGS) -O0 -g3 -DENABLE_LOGGING' all
+	$(MAKE) CFLAGS='$(CFLAGS) -O0 -g3' all
 
 %.so: src/%.c ../loader/include/iat_patch.h \
               ../loader/include/pe_abi.h \
@@ -60,7 +60,7 @@ d3d12_xs.so: LDLIBS += $(shell pkg-config --libs vulkan) -ldl
 crt_stdio.so crt_time.so: CFLAGS += -Wno-format-nonliteral
 
 # DirectStorage backend with integrated BCPack decoder.
-xcrdapi.so: LDLIBS += -lz
+xcrdapi.so: LDLIBS += -lz -luring
 xcrdapi.so: src/xcrdapi.c src/bcpack.c src/bcpack.h \
             src/game_path.h \
             ../loader/include/iat_patch.h \
