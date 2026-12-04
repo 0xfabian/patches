@@ -5298,6 +5298,10 @@ static void shader_dump_mesh_dispatch(const struct xbox_command_list *list,
                                       uint32_t x,
                                       uint32_t y,
                                       uint32_t z);
+static void shader_dump_pipeline_state(FILE *meta,
+                                       const char *dir,
+                                       const void *pipeline,
+                                       size_t *remaining);
 static void PE_MS_ABI command_list_draw_instanced(struct xbox_command_list *list,
                                                   uint32_t vertices,
                                                   uint32_t instances,
@@ -10154,6 +10158,8 @@ static void shader_dump_mesh_dispatch(const struct xbox_command_list *list,
             pipeline && pipeline->name ? pipeline->name : "unknown",
             list->graphics.render_target_count);
 
+    shader_dump_pipeline_state(meta, dir, pipeline, &remaining);
+
     for (unsigned i = 0; i < DISCOVERY_RENDER_TARGETS; ++i) {
         if (i >= list->graphics.render_target_count)
             break;
@@ -10711,6 +10717,81 @@ struct xbox_graphics_pipeline_state {
     enum ui_cpu_shader_id shader_id;
     uint8_t bytes[];
 };
+
+static void shader_dump_pipeline_state(FILE *meta,
+                                       const char *dir,
+                                       const void *pipeline,
+                                       size_t *remaining)
+{
+    for (unsigned depth = 0; pipeline && depth < 16; ++depth) {
+        const struct com_object *object = pipeline;
+
+        if (!object->name) {
+            fprintf(meta, "pipeline_chain[%u] skipped=unnamed-object address=%p\n", depth, pipeline);
+
+            return;
+        }
+
+        fprintf(meta, "pipeline_chain[%u] address=%p name=%s\n", depth, pipeline, object->name);
+
+        if (!strcmp(object->name, "GraphicsPipelineStateX")) {
+            const struct xbox_graphics_pipeline_state *graphics = pipeline;
+
+            for (unsigned i = 0; i < 6; ++i) {
+                const struct compute_pipeline_part *part = &graphics->parts[i];
+                char name[48];
+
+                fprintf(meta,
+                        "pipeline_part[%u] address=%p size=%zu\n",
+                        i,
+                        part->data,
+                        part->size);
+                snprintf(name, sizeof(name), "pipeline_part_%u", i);
+                shader_dump_mesh_blob(meta, dir, name, part->data, part->size, remaining);
+            }
+
+            return;
+        }
+
+        if (strcmp(object->name, "DerivedPipelineStateX")) {
+            fprintf(meta, "pipeline_chain[%u] skipped=unsupported-pipeline-type\n", depth);
+
+            return;
+        }
+
+        const struct xbox_derived_pipeline_state *derived = pipeline;
+        size_t records_size;
+
+        fprintf(meta,
+                "derived_record_count=%u derived_record_stride=%zu\n",
+                derived->record_count,
+                sizeof(*derived->records));
+
+        if (derived->record_count > 64 ||
+            __builtin_mul_overflow((size_t)derived->record_count,
+                                   sizeof(*derived->records),
+                                   &records_size)) {
+            fputs("derived_records skipped=count-limit\n", meta);
+        } else {
+            shader_dump_mesh_blob(meta,
+                                  dir,
+                                  "derived_records",
+                                  derived->records,
+                                  records_size,
+                                  remaining);
+
+            for (uint32_t i = 0; i < derived->record_count; ++i)
+                fprintf(meta, "derived_record[%u].type=%u\n", i, derived->records[i].type);
+        }
+
+        pipeline = derived->original;
+    }
+
+    if (!pipeline)
+        fputs("pipeline_state skipped=null\n", meta);
+    else
+        fputs("pipeline_state skipped=chain-depth-limit\n", meta);
+}
 
 static const struct xbox_graphics_pipeline_state *ui_cpu_original_graphics(const void *p)
 {
