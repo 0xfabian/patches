@@ -9907,7 +9907,8 @@ static bool shader_dump_mesh_root_table_span(const struct xbox_root_signature *s
     for (uint32_t i = 0; i < range_count; ++i) {
         size_t range_word = ranges_word + (size_t)i * range_words;
         uint32_t range_size = blob_word(payload + (range_word + 1) * 4);
-        uint32_t range_offset = blob_word(payload + (range_word + 4) * 4);
+        size_t range_offset_word = range_word + (version == 1 ? 4 : 5);
+        uint32_t range_offset = blob_word(payload + range_offset_word * 4);
         uint64_t start = range_offset == UINT32_MAX ? append_offset : range_offset;
 
         if (range_size == UINT32_MAX) {
