@@ -310,6 +310,14 @@ static void *autoplay_startup(void *unused)
     if (!autoplay_tap(GI_A))
         return NULL;
 
+    /* The game presents one more Continue prompt after consent and loading. */
+    sleep_milliseconds(2000);
+
+    log_info("GameInput autoplay: activating the post-setup Continue prompt");
+
+    if (!autoplay_tap(GI_A))
+        return NULL;
+
     log_info("GameInput autoplay: startup inputs sent");
 
     return NULL;
