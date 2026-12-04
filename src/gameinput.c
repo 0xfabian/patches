@@ -25,13 +25,28 @@
 #define GI_READING_NOT_FOUND ((int32_t)0x838a0003u)
 #define GI_TOO_OLD ((int32_t)0x838a0004u)
 #define GI_PAD_KIND 0x00040000u
+/* GameInput v0 exposes logical menu navigation alongside gamepad state. */
+#define GI_UI_NAV_KIND 0x01000000u
 #define GI_CONNECTED 3u /* connected | input enabled */
 #define GI_HISTORY 256u
 #define GI_CALLBACKS 64u
 
+enum gi_ui_navigation_button {
+    GI_UI_NAV_MENU = 1u << 0,
+    GI_UI_NAV_VIEW = 1u << 1,
+    GI_UI_NAV_ACCEPT = 1u << 2,
+    GI_UI_NAV_CANCEL = 1u << 3,
+    GI_UI_NAV_UP = 1u << 4,
+    GI_UI_NAV_DOWN = 1u << 5,
+    GI_UI_NAV_LEFT = 1u << 6,
+    GI_UI_NAV_RIGHT = 1u << 7,
+};
+
 typedef void (PE_MS_ABI *raw_method)(void);
 struct guid { uint32_t a; uint16_t b,c; uint8_t d[8]; };
 struct gi_object { const raw_method *vtable; atomic_uint refs; };
+struct gi_ui_navigation_state { uint32_t buttons; };
+_Static_assert(sizeof(struct gi_ui_navigation_state) == 4, "GameInput UI navigation ABI");
 static const struct guid iid_unknown = {0,0,0,{0xc0,0,0,0,0,0,0,0x46}};
 static const struct guid iid_input = {0x11be2a7e,0x4254,0x445a,{0x9c,9,0xff,0xc4,0x0f,0,0x69,0x18}};
 /* The previous stub accepted this IID despite its v0 slot layout. Retain
@@ -110,7 +125,7 @@ static const struct gi_device_info pad_info={
     .usage_page=1,.usage_id=5,.hardware={1},.firmware={1},
     .id={0x4c,0x4f,0x41,0x44,0x45,0x52,0x2d,0x50,0x41,0x44,1},
     .root_id={0x4c,0x4f,0x41,0x44,0x45,0x52,0x2d,0x50,0x41,0x44,1},
-    .family=1,.supported_input=GI_PAD_KIND,.gamepad_info=pad_labels,.display_name=&pad_display
+    .family=1,.supported_input=GI_PAD_KIND | GI_UI_NAV_KIND,.gamepad_info=pad_labels,.display_name=&pad_display
 };
 static const struct gi_device_info *PE_MS_ABI device_info(struct gi_object *o)
 { (void)o; log_info("GameInput: GetDeviceInfo virtual Xbox pad"); return &pad_info; }
@@ -157,7 +172,7 @@ static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static struct sample history[GI_HISTORY];
 static uint64_t newest;
 static atomic_uint current_reading_calls;
-static atomic_uint_fast64_t last_logged_pad_sequence;
+static atomic_uint_fast64_t last_logged_reading_sequence;
 static atomic_uint last_guest_buttons;
 static atomic_uint_fast64_t last_guest_sequence;
 static atomic_bool autoplay_video_finished;
@@ -418,8 +433,17 @@ static struct gi_reading *new_reading(const struct sample *s)
     if(r){r->base.vtable=reading_vtable;atomic_init(&r->base.refs,1);r->value=*s;}
     return r;
 }
-static uint32_t PE_MS_ABI reading_kind(struct gi_reading *r) { (void)r;return GI_PAD_KIND; }
-static uint64_t PE_MS_ABI reading_seq(struct gi_reading *r,uint32_t kind) { return kind&GI_PAD_KIND?r->value.seq:0; }
+static uint32_t PE_MS_ABI reading_kind(struct gi_reading *r)
+{
+    (void)r;
+    return GI_PAD_KIND | GI_UI_NAV_KIND;
+}
+
+static uint64_t PE_MS_ABI reading_seq(struct gi_reading *r,uint32_t kind)
+{
+    return kind & (GI_PAD_KIND | GI_UI_NAV_KIND) ? r->value.seq : 0;
+}
+
 static uint64_t PE_MS_ABI reading_time(struct gi_reading *r) { return r->value.time; }
 static void PE_MS_ABI reading_device(struct gi_reading *r,void **out)
 { (void)r;if(out){addref(&device);*out=&device;} }
@@ -430,21 +454,33 @@ static uint32_t PE_MS_ABI reading_array_zero(struct gi_reading *r,uint32_t n,voi
 { (void)r;(void)n;(void)out;return 0; }
 static bool PE_MS_ABI reading_unsupported(struct gi_reading *r,void *out)
 { (void)r;(void)out;return false; }
+
+static void acknowledge_guest_reading(const struct gi_reading *reading)
+{
+    atomic_store_explicit(&last_guest_buttons,
+                          reading->value.pad.buttons,
+                          memory_order_release);
+    atomic_store_explicit(&last_guest_sequence,
+                          reading->value.seq,
+                          memory_order_release);
+
+    uint64_t previous = atomic_exchange_explicit(&last_logged_reading_sequence,
+                                                 reading->value.seq,
+                                                 memory_order_relaxed);
+
+    if (previous != reading->value.seq)
+        log_info("GameInput guest read: seq=%" PRIu64 " buttons=%#x",
+                 reading->value.seq,
+                 reading->value.pad.buttons);
+}
+
 static bool PE_MS_ABI reading_pad(struct gi_reading *r,struct gi_pad_state *out)
 {
     if (!out)
         return false;
 
     *out = r->value.pad;
-    atomic_store_explicit(&last_guest_buttons, out->buttons, memory_order_release);
-    atomic_store_explicit(&last_guest_sequence, r->value.seq, memory_order_release);
-
-    uint64_t previous = atomic_exchange_explicit(&last_logged_pad_sequence,
-                                                 r->value.seq,
-                                                 memory_order_relaxed);
-
-    if (previous != r->value.seq)
-        log_info("GameInput guest read: seq=%" PRIu64 " buttons=%#x",r->value.seq,out->buttons);
+    acknowledge_guest_reading(r);
 
     static atomic_uint calls;
     unsigned n = atomic_fetch_add_explicit(&calls, 1, memory_order_relaxed) + 1;
@@ -454,12 +490,62 @@ static bool PE_MS_ABI reading_pad(struct gi_reading *r,struct gi_pad_state *out)
 
     return true;
 }
+
+/* UI navigation is a separate logical view of the same GameInput reading. */
+static bool PE_MS_ABI reading_ui_navigation(struct gi_reading *r,
+                                            struct gi_ui_navigation_state *out)
+{
+    if (!out)
+        return false;
+
+    uint32_t pad = r->value.pad.buttons;
+    uint32_t buttons = 0;
+
+    if (pad & GI_MENU)
+        buttons |= GI_UI_NAV_MENU;
+
+    if (pad & GI_VIEW)
+        buttons |= GI_UI_NAV_VIEW;
+
+    if (pad & GI_A)
+        buttons |= GI_UI_NAV_ACCEPT;
+
+    if (pad & GI_B)
+        buttons |= GI_UI_NAV_CANCEL;
+
+    if (pad & GI_UP)
+        buttons |= GI_UI_NAV_UP;
+
+    if (pad & GI_DOWN)
+        buttons |= GI_UI_NAV_DOWN;
+
+    if (pad & GI_LEFT)
+        buttons |= GI_UI_NAV_LEFT;
+
+    if (pad & GI_RIGHT)
+        buttons |= GI_UI_NAV_RIGHT;
+
+    out->buttons = buttons;
+    acknowledge_guest_reading(r);
+
+    static atomic_uint calls;
+    unsigned n = atomic_fetch_add_explicit(&calls, 1, memory_order_relaxed) + 1;
+
+    if (n <= 8 || !(n & (n - 1)))
+        log_info("GameInput: GetUiNavigationState seq=%" PRIu64 " buttons=%#x calls=%u",
+                 r->value.seq,
+                 buttons,
+                 n);
+
+    return true;
+}
+
 static const raw_method reading_vtable[]={
     M(query),M(addref),M(release),M(reading_kind),M(reading_seq),M(reading_time),M(reading_device),M(reading_report),
     M(reading_count_zero),M(reading_array_zero),M(reading_count_zero),M(reading_array_zero),
     M(reading_count_zero),M(reading_array_zero),M(reading_count_zero),M(reading_array_zero),
     M(reading_unsupported),M(reading_count_zero),M(reading_array_zero),M(reading_unsupported),
-    M(reading_unsupported),M(reading_unsupported),M(reading_pad),M(reading_unsupported),M(reading_unsupported)
+    M(reading_unsupported),M(reading_unsupported),M(reading_pad),M(reading_unsupported),M(reading_ui_navigation)
 };
 _Static_assert(sizeof(reading_vtable)/sizeof(*reading_vtable)==25,"v0 reading slots");
 
@@ -539,7 +625,10 @@ static void dispatch_pending(void)
 }
 static uint64_t PE_MS_ABI current_time(struct gi_object *o)
 { (void)o;dispatch_pending();return now_us(); }
-static bool matches(uint32_t kind,void *d) { return (kind&GI_PAD_KIND) && (!d||d==&device); }
+static bool matches(uint32_t kind,void *d)
+{
+    return (kind & (GI_PAD_KIND | GI_UI_NAV_KIND)) != 0 && (!d || d == &device);
+}
 static int32_t return_sample(uint32_t kind,void *d,void **out,struct gi_reading *ref,int direction)
 {
     if(!out)return GI_PTR;
