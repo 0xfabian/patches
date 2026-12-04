@@ -223,14 +223,8 @@ static bool autoplay_tap(uint32_t buttons)
 
     log_info("GameInput autoplay: guest observed buttons %#x", buttons);
     sleep_milliseconds(250);
-    sequence = latest_host_sequence();
     gameinput_host_set_autoplay_buttons(0);
-
-    if (!wait_for_guest_buttons(0, sequence)) {
-        log_warn("GameInput autoplay: release was not sampled; continuing after neutral interval");
-    }
-
-    sleep_milliseconds(500);
+    sleep_milliseconds(350);
     return true;
 }
 

@@ -62,6 +62,7 @@ struct register_class_request {
 static struct window_class *window_classes;
 static uint32_t next_class_atom = 0xc000;
 static bool sdl_initialized;
+static SDL_WindowID game_window_id;
 
 /* SDL owner thread only. Keep keyboard events separate from guest COM calls. */
 static bool pad_keys[SDL_SCANCODE_COUNT];
@@ -123,28 +124,29 @@ static void window_pump(void *userdata)
         _Exit(EXIT_SUCCESS);
 
     SDL_Window *focus = SDL_GetKeyboardFocus();
-    SDL_WindowID id = focus ? SDL_GetWindowID(focus) : 0;
-    if (id != pad_focus) {
+    SDL_WindowID focused_id = focus ? SDL_GetWindowID(focus) : 0;
+    if (focused_id != pad_focus) {
         memset(pad_keys, 0, sizeof(pad_keys));
-        pad_focus = id;
+        pad_focus = focused_id;
         publish_keyboard_pad();
     }
     /* Consume only keyboard events, preserving existing non-key event behavior.
-     * Process each edge rather than sampling once so short taps enter history. */
+     * Target the guest window ID instead of SDL's focus query so compositor-
+     * injected inputs still work when the guest window is not focused. */
     SDL_Event events[32];
     int n;
     do {
         n = SDL_PeepEvents(events, 32, SDL_GETEVENT, SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP);
         for (int i = 0; i < n; ++i) {
             const SDL_KeyboardEvent *e = &events[i].key;
-            if (!id || e->windowID != id || e->repeat ||
+            if (game_window_id == 0 || e->windowID != game_window_id || e->repeat ||
                 (unsigned)e->scancode >= SDL_SCANCODE_COUNT) continue;
             pad_keys[e->scancode] = events[i].type == SDL_EVENT_KEY_DOWN;
             publish_keyboard_pad();
         }
     } while (n == 32);
     /* Reconcile missed releases (e.g. focus changes inside one pump). */
-    if (id) {
+    if (focused_id == game_window_id && game_window_id != 0) {
         int count = 0;
         const bool *keys = SDL_GetKeyboardState(&count);
         if (keys && count > 0) {
@@ -406,6 +408,8 @@ static void host_create_window(void *userdata)
     }
 
     window->id = SDL_GetWindowID(window->native);
+    if (game_window_id == 0)
+        game_window_id = window->id;
     window->window_class = window_class;
     window->owner = request->owner;
     window->style = request->style;
