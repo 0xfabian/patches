@@ -9966,7 +9966,7 @@ static void shader_dump_mesh_root_table(const struct xbox_command_list *list,
         size_t available = heap_bytes - offset;
         size_t capture_size = available < SHADER_DUMP_MESH_TABLE_LIMIT ?
             available : SHADER_DUMP_MESH_TABLE_LIMIT;
-        uint64_t descriptor_end;
+        uint64_t descriptor_end = UINT64_MAX;
         bool span_verified = shader_dump_mesh_root_table_span(list->graphics_root_signature,
                                                               root_index,
                                                               &descriptor_end);
@@ -10050,6 +10050,50 @@ static void shader_dump_mesh_root_table(const struct xbox_command_list *list,
                                         scan);
 
         free(copy);
+
+        /* Keep a one-descriptor lookahead separate from the legal table
+         * snapshot. Some shader metadata offsets appear to address the next
+         * slot past the serialized root range; this lets a later capture
+         * inspect those bytes without treating them as declared bindings. */
+        if (span_verified && descriptor_end != UINT64_MAX &&
+            descriptor_end <= SIZE_MAX / heap->increment_size) {
+            size_t table_bytes = (size_t)descriptor_end * heap->increment_size;
+
+            if (table_bytes <= capture_size && table_bytes <= available &&
+                heap->increment_size <= 256 &&
+                heap->increment_size <= available - table_bytes &&
+                *remaining >= heap->increment_size) {
+                uint8_t tail[256];
+                uintptr_t tail_address = heap_base + offset + table_bytes;
+
+                if (page_mapping_read(tail, tail_address, heap->increment_size)) {
+                    char tail_name[48];
+
+                    fprintf(meta,
+                            "root_table[%u]_tail index=%llu bytes=%u outside=declared_range\n",
+                            root_index,
+                            (unsigned long long)descriptor_end,
+                            heap->increment_size);
+                    snprintf(tail_name, sizeof(tail_name), "root_%02u_table_tail", root_index);
+                    shader_dump_mesh_blob(meta,
+                                          dir,
+                                          tail_name,
+                                          tail,
+                                          heap->increment_size,
+                                          remaining);
+                } else {
+                    fprintf(meta,
+                            "root_table[%u]_tail index=%llu skipped=unreadable\n",
+                            root_index,
+                            (unsigned long long)descriptor_end);
+                }
+            } else {
+                fprintf(meta,
+                        "root_table[%u]_tail index=%llu skipped=unavailable\n",
+                        root_index,
+                        (unsigned long long)descriptor_end);
+            }
+        }
 
         return;
     }
