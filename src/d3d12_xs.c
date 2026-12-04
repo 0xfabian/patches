@@ -9838,6 +9838,100 @@ static void shader_dump_mesh_scan_table(struct xbox_device *device,
     }
 }
 
+/* Heap descriptors past the active root ranges can be stale or unrelated views. */
+static bool shader_dump_mesh_root_table_span(const struct xbox_root_signature *signature,
+                                             unsigned root_index,
+                                             uint64_t *descriptor_end)
+{
+    if (!signature || !descriptor_end || signature->size < 36)
+        return false;
+
+    size_t chunk_offset = blob_word(signature->bytes + 32);
+
+    if (chunk_offset > signature->size - 8 ||
+        blob_word(signature->bytes + chunk_offset) != UINT32_C(0x30535452))
+        return false;
+
+    size_t payload_size = blob_word(signature->bytes + chunk_offset + 4);
+
+    if (payload_size > signature->size - chunk_offset - 8 || payload_size < 24 ||
+        payload_size % sizeof(uint32_t) != 0)
+        return false;
+
+    const uint8_t *payload = signature->bytes + chunk_offset + 8;
+    size_t payload_words = payload_size / sizeof(uint32_t);
+    uint32_t version = blob_word(payload);
+    uint32_t parameter_count = blob_word(payload + 4);
+    uint32_t parameters_offset = blob_word(payload + 8);
+
+    if ((version != 1 && version != 2) || parameter_count > DISCOVERY_ROOT_SLOTS ||
+        root_index >= parameter_count || parameters_offset % sizeof(uint32_t) != 0)
+        return false;
+
+    size_t parameters_word = parameters_offset / sizeof(uint32_t);
+
+    if (parameters_word > payload_words ||
+        parameter_count > (payload_words - parameters_word) / 3)
+        return false;
+
+    size_t parameter_word = parameters_word + (size_t)root_index * 3;
+
+    if (blob_word(payload + parameter_word * 4) != 0)
+        return false;
+
+    uint32_t table_offset = blob_word(payload + (parameter_word + 2) * 4);
+
+    if (table_offset % sizeof(uint32_t) != 0)
+        return false;
+
+    size_t table_word = table_offset / sizeof(uint32_t);
+
+    if (table_word > payload_words || payload_words - table_word < 2)
+        return false;
+
+    uint32_t range_count = blob_word(payload + table_word * 4);
+    uint32_t ranges_offset = blob_word(payload + (table_word + 1) * 4);
+    size_t range_words = version == 1 ? 5 : 6;
+
+    if (ranges_offset % sizeof(uint32_t) != 0)
+        return false;
+
+    size_t ranges_word = ranges_offset / sizeof(uint32_t);
+
+    if (ranges_word > payload_words || range_count > (payload_words - ranges_word) / range_words)
+        return false;
+
+    uint64_t append_offset = 0;
+    uint64_t maximum_end = 0;
+
+    for (uint32_t i = 0; i < range_count; ++i) {
+        size_t range_word = ranges_word + (size_t)i * range_words;
+        uint32_t range_size = blob_word(payload + (range_word + 1) * 4);
+        uint32_t range_offset = blob_word(payload + (range_word + 4) * 4);
+        uint64_t start = range_offset == UINT32_MAX ? append_offset : range_offset;
+
+        if (range_size == UINT32_MAX) {
+            *descriptor_end = UINT64_MAX;
+
+            return true;
+        }
+
+        uint64_t end = start + range_size;
+
+        if (end > UINT32_MAX)
+            return false;
+
+        if (end > maximum_end)
+            maximum_end = end;
+
+        append_offset = end;
+    }
+
+    *descriptor_end = maximum_end;
+
+    return true;
+}
+
 static void shader_dump_mesh_root_table(const struct xbox_command_list *list,
                                         unsigned root_index,
                                         uint64_t address,
@@ -9872,6 +9966,21 @@ static void shader_dump_mesh_root_table(const struct xbox_command_list *list,
         size_t available = heap_bytes - offset;
         size_t capture_size = available < SHADER_DUMP_MESH_TABLE_LIMIT ?
             available : SHADER_DUMP_MESH_TABLE_LIMIT;
+        uint64_t descriptor_end;
+        bool span_verified = shader_dump_mesh_root_table_span(list->graphics_root_signature,
+                                                              root_index,
+                                                              &descriptor_end);
+
+        if (span_verified && descriptor_end != UINT64_MAX) {
+            if (descriptor_end > SIZE_MAX / heap->increment_size)
+                capture_size = 0;
+            else {
+                size_t table_bytes = (size_t)descriptor_end * heap->increment_size;
+
+                if (table_bytes < capture_size)
+                    capture_size = table_bytes;
+            }
+        }
 
         if (capture_size > *remaining)
             capture_size = *remaining;
@@ -9918,6 +10027,15 @@ static void shader_dump_mesh_root_table(const struct xbox_command_list *list,
                 offset % heap->increment_size == 0,
                 capture_size,
                 capture_size < available);
+        if (!span_verified)
+            fprintf(meta, "root_table[%u]_range_span=unverified\n", root_index);
+        else if (descriptor_end == UINT64_MAX)
+            fprintf(meta, "root_table[%u]_range_span=unbounded\n", root_index);
+        else
+            fprintf(meta,
+                    "root_table[%u]_range_span=%llu descriptors\n",
+                    root_index,
+                    (unsigned long long)descriptor_end);
         shader_dump_mesh_blob(meta, dir, name, copy, capture_size, remaining);
 
         if (heap->desc.type == 0 && heap->increment_size == 32 && offset % 32 == 0)
