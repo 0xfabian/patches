@@ -5293,6 +5293,11 @@ static void shader_dump_draw(const struct xbox_command_list *list,
                              uint32_t first,
                              int32_t base,
                              uint32_t first_instance);
+static void shader_dump_mesh_dispatch(const struct xbox_command_list *list,
+                                      const void *caller,
+                                      uint32_t x,
+                                      uint32_t y,
+                                      uint32_t z);
 static void PE_MS_ABI command_list_draw_instanced(struct xbox_command_list *list,
                                                   uint32_t vertices,
                                                   uint32_t instances,
@@ -5931,6 +5936,7 @@ static void PE_MS_ABI command_list_dispatch_mesh(struct xbox_command_list *list,
 {
     ++list->graphics.mesh_dispatch_count;
     shader_dump_draw(list, __builtin_return_address(0), "mesh", x, y, z, 0, 0);
+    shader_dump_mesh_dispatch(list, __builtin_return_address(0), x, y, z);
     log_info("DispatchMesh: list=%p groups=[%u,%u,%u] (discovery only)", (void *)list, x, y, z);
 }
 
@@ -9252,6 +9258,16 @@ struct xbox_derived_pipeline_state {
 /* Optional, per-process capture. No guest-facing object layout changes. */
 #define SHADER_DUMP_MAX_BLOB (16u * 1024u * 1024u)
 #define SHADER_DUMP_MAX_TRACE 200000u
+#define SHADER_DUMP_MESH_DISPATCH_LIMIT 8u
+#define SHADER_DUMP_MESH_DISPATCH_BUDGET (1024u * 1024u)
+#define SHADER_DUMP_MESH_ROOT_SIGNATURE_LIMIT (128u * 1024u)
+#define SHADER_DUMP_MESH_TABLE_LIMIT (16u * 1024u)
+#define SHADER_DUMP_MESH_TABLE_COUNT_LIMIT 16u
+#define SHADER_DUMP_MESH_ROOT_PREVIEW_LIMIT 4096u
+#define SHADER_DUMP_MESH_INPUT_BUDGET (256u * 1024u)
+#define SHADER_DUMP_MESH_INPUT_VIEW_LIMIT 8u
+#define SHADER_DUMP_MESH_INPUT_VIEW_SIZE (64u * 1024u)
+#define SHADER_DUMP_MESH_DESCRIPTOR_SCAN_LIMIT 4096u
 static pthread_once_t shader_dump_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t shader_dump_lock = PTHREAD_MUTEX_INITIALIZER;
 static char shader_dump_dir[128];
@@ -9259,6 +9275,7 @@ static bool shader_dump_enabled, shader_dump_draws;
 static uint64_t shader_dump_serial;
 static FILE *shader_dump_trace;
 static unsigned shader_dump_trace_count;
+static unsigned shader_dump_mesh_count;
 
 static uint64_t shader_blob_hash(const void *data, size_t size)
 {
@@ -9276,12 +9293,22 @@ static void shader_dump_init(void)
     const char *value = getenv("LOADER_DUMP_SHADERS");
     if (!value || strcmp(value, "1"))
         return;
-    if (mkdir("shader_dump", 0700) && errno != EEXIST) {
-        log_err("shader dump: cannot create shader_dump: %s", strerror(errno));
+    const char *base_dir = getenv("LOADER_SHADER_DUMP_DIR");
+    if (!base_dir || !base_dir[0])
+        base_dir = "../tmp/shader_dump";
+    if (mkdir(base_dir, 0700) && errno != EEXIST) {
+        log_err("shader dump: cannot create %s: %s", base_dir, strerror(errno));
         return;
     }
-    snprintf(
-        shader_dump_dir, sizeof(shader_dump_dir), "shader_dump/run-%ld-XXXXXX", (long)getpid());
+    int path_length = snprintf(shader_dump_dir,
+                               sizeof(shader_dump_dir),
+                               "%s/run-%ld-XXXXXX",
+                               base_dir,
+                               (long)getpid());
+    if (path_length < 0 || (size_t)path_length >= sizeof(shader_dump_dir)) {
+        log_err("shader dump: output directory path is too long");
+        return;
+    }
     if (!mkdtemp(shader_dump_dir)) {
         log_err("shader dump: cannot create run directory: %s", strerror(errno));
         return;
@@ -9525,6 +9552,599 @@ static void shader_dump_draw(const struct xbox_command_list *list,
             log_info("shader dump: draw trace reached %u records", SHADER_DUMP_MAX_TRACE);
     }
     pthread_mutex_unlock(&shader_dump_lock);
+}
+
+static void shader_dump_mesh_blob(FILE *meta,
+                                  const char *dir,
+                                  const char *name,
+                                  const void *data,
+                                  size_t size,
+                                  size_t *remaining)
+{
+    if (size > *remaining) {
+        fprintf(meta, "%s size=%zu skipped=dispatch-budget\n", name, size);
+
+        return;
+    }
+
+    shader_dump_blob(meta, dir, name, data, size);
+    *remaining -= size;
+}
+
+struct shader_dump_buffer_view {
+    uint64_t base;
+    uint64_t span;
+    uint32_t count;
+    uint32_t stride;
+    uint32_t format;
+    const char *profile;
+};
+
+struct shader_dump_mesh_scan {
+    uint64_t captured_bases[SHADER_DUMP_MESH_INPUT_VIEW_LIMIT];
+    unsigned captured_count;
+    unsigned descriptor_slots_scanned;
+    size_t input_remaining;
+};
+
+static bool shader_dump_gfx10_buffer_view(const uint8_t *data,
+                                          size_t size,
+                                          struct shader_dump_buffer_view *view)
+{
+    static const uint8_t format_sizes[256] = {
+        [11] = 2,
+        [20] = 4,
+        [21] = 4,
+        [22] = 4,
+        [27] = 4,
+        [62] = 8,
+        [63] = 8,
+        [64] = 8,
+        [69] = 8,
+        [71] = 8,
+        [75] = 16,
+        [76] = 16,
+        [77] = 16,
+    };
+
+    if (size < 32)
+        return false;
+
+    uint32_t words[8];
+    memcpy(words, data, sizeof(words));
+
+    uint32_t format = (words[3] >> 12) & 0xffu;
+    uint32_t stride = (words[1] >> 16) & 0x3fffu;
+    uint32_t count = words[2];
+    uint32_t oob = (words[3] >> 28) & 0xfu;
+
+    if (words[4] || words[5] || words[6] || words[7] || !(words[3] & (1u << 24)) ||
+        ((words[3] >> 25) & 7u) != 0 || !count || !format_sizes[format])
+        return false;
+
+    uint32_t element_size;
+    const char *profile;
+
+    if (format == 22 && stride == 0 && oob == 3) {
+        element_size = 4;
+        profile = "raw";
+    } else if (oob == 0 && stride != 0 && stride % 4 == 0) {
+        if (format != 22 && stride != format_sizes[format])
+            return false;
+
+        element_size = stride;
+        profile = format == 22 ? "structured" : "formatted";
+    } else {
+        return false;
+    }
+
+    uint64_t base = words[0] | ((uint64_t)(words[1] & 0xffffu) << 32);
+    uint64_t span = (uint64_t)count * element_size;
+
+    if (!base || base >= (UINT64_C(1) << 48) || !span ||
+        span > (UINT64_C(1) << 48) - base)
+        return false;
+
+    *view = (struct shader_dump_buffer_view){
+        .base = base,
+        .span = span,
+        .count = count,
+        .stride = stride,
+        .format = format,
+        .profile = profile,
+    };
+
+    return true;
+}
+
+static struct xbox_resource *shader_dump_pin_buffer_resource(struct xbox_device *device,
+                                                               uint64_t address,
+                                                               uint64_t span,
+                                                               uint64_t *offset_out)
+{
+    struct xbox_resource *found = NULL;
+
+    if (!device || !address || !span || address > UINT64_MAX - span)
+        return NULL;
+
+    pthread_mutex_lock(&device->resource_lock);
+
+    for (struct xbox_resource *resource = device->resources; resource;
+         resource = resource->resource_next) {
+        if (resource->desc.dimension != 1 || address < resource->gpu_address)
+            continue;
+
+        uint64_t resource_size = resource->desc.width;
+
+        if (resource->owned_size && resource->owned_size < resource_size)
+            resource_size = resource->owned_size;
+
+        uint64_t offset = address - resource->gpu_address;
+
+        if (offset > resource_size || span > resource_size - offset)
+            continue;
+
+        unsigned refs = atomic_load_explicit(&resource->base.refs, memory_order_relaxed);
+
+        while (refs && refs != UINT_MAX) {
+            if (atomic_compare_exchange_weak_explicit(&resource->base.refs,
+                                                      &refs,
+                                                      refs + 1,
+                                                      memory_order_acquire,
+                                                      memory_order_relaxed)) {
+                *offset_out = offset;
+                found = resource;
+                break;
+            }
+        }
+
+        if (found)
+            break;
+    }
+
+    pthread_mutex_unlock(&device->resource_lock);
+
+    return found;
+}
+
+static void shader_dump_mesh_scan_table(struct xbox_device *device,
+                                        unsigned root_index,
+                                        size_t table_offset,
+                                        const uint8_t *table_data,
+                                        size_t table_size,
+                                        FILE *meta,
+                                        const char *dir,
+                                        size_t *remaining,
+                                        struct shader_dump_mesh_scan *scan)
+{
+    if (!table_data || table_size < 32 || table_offset % 32 != 0)
+        return;
+
+    size_t descriptor_count = table_size / 32;
+
+    for (size_t slot = 0; slot < descriptor_count; ++slot) {
+        if (scan->descriptor_slots_scanned >= SHADER_DUMP_MESH_DESCRIPTOR_SCAN_LIMIT)
+            return;
+
+        ++scan->descriptor_slots_scanned;
+        struct shader_dump_buffer_view view;
+
+        if (!shader_dump_gfx10_buffer_view(table_data + slot * 32, 32, &view))
+            continue;
+
+        uint64_t resource_offset = 0;
+        struct xbox_resource *resource =
+            shader_dump_pin_buffer_resource(device, view.base, view.span, &resource_offset);
+
+        if (!resource) {
+            fprintf(meta,
+                    "v#_candidate root=%u heap_offset=%zu descriptor_offset=%zu slot=%zu "
+                    "profile=%s base=%#llx span=%#llx count=%u stride=%u format=%u "
+                    "resource=unmatched heuristic=yes\n",
+                    root_index,
+                    table_offset,
+                    table_offset + slot * 32,
+                    slot,
+                    view.profile,
+                    (unsigned long long)view.base,
+                    (unsigned long long)view.span,
+                    view.count,
+                    view.stride,
+                    view.format);
+            continue;
+        }
+
+        bool duplicate = false;
+
+        for (unsigned i = 0; i < scan->captured_count; ++i) {
+            if (scan->captured_bases[i] == view.base) {
+                duplicate = true;
+                break;
+            }
+        }
+
+        if (duplicate || scan->captured_count >= SHADER_DUMP_MESH_INPUT_VIEW_LIMIT ||
+            !scan->input_remaining || !*remaining) {
+            fprintf(meta,
+                    "v#_candidate root=%u heap_offset=%zu descriptor_offset=%zu slot=%zu "
+                    "profile=%s base=%#llx span=%#llx bytes=0 resource=matched skipped=%s "
+                    "heuristic=yes\n",
+                    root_index,
+                    table_offset,
+                    table_offset + slot * 32,
+                    slot,
+                    view.profile,
+                    (unsigned long long)view.base,
+                    (unsigned long long)view.span,
+                    duplicate ? "duplicate-base" : "input-budget");
+            com_release(&resource->base);
+            continue;
+        }
+
+        size_t capture_size = view.span < SHADER_DUMP_MESH_INPUT_VIEW_SIZE ?
+            (size_t)view.span : SHADER_DUMP_MESH_INPUT_VIEW_SIZE;
+
+        if (capture_size > scan->input_remaining)
+            capture_size = scan->input_remaining;
+
+        if (capture_size > *remaining)
+            capture_size = *remaining;
+
+        uint8_t *payload = malloc(capture_size);
+        bool readable = payload && native_guest_read(device, view.base, payload, capture_size);
+
+        if (readable) {
+            char name[64];
+            snprintf(name, sizeof(name), "candidate_%02u", scan->captured_count);
+            fprintf(meta,
+                    "v#_candidate root=%u heap_offset=%zu descriptor_offset=%zu slot=%zu "
+                    "profile=%s base=%#llx "
+                    "span=%#llx count=%u stride=%u format=%u resource_offset=%#llx "
+                    "bytes=%zu truncated=%u file=%s.bin heuristic=yes\n",
+                    root_index,
+                    table_offset,
+                    table_offset + slot * 32,
+                    slot,
+                    view.profile,
+                    (unsigned long long)view.base,
+                    (unsigned long long)view.span,
+                    view.count,
+                    view.stride,
+                    view.format,
+                    (unsigned long long)resource_offset,
+                    capture_size,
+                    capture_size < view.span,
+                    name);
+            shader_dump_mesh_blob(meta, dir, name, payload, capture_size, remaining);
+            scan->captured_bases[scan->captured_count++] = view.base;
+            scan->input_remaining -= capture_size;
+        } else {
+            fprintf(meta,
+                    "v#_candidate root=%u heap_offset=%zu descriptor_offset=%zu slot=%zu "
+                    "profile=%s base=%#llx span=%#llx bytes=0 resource=matched skipped=%s "
+                    "heuristic=yes\n",
+                    root_index,
+                    table_offset,
+                    table_offset + slot * 32,
+                    slot,
+                    view.profile,
+                    (unsigned long long)view.base,
+                    (unsigned long long)view.span,
+                    payload ? "unreadable" : "out-of-memory");
+        }
+
+        free(payload);
+        com_release(&resource->base);
+    }
+}
+
+static void shader_dump_mesh_root_table(const struct xbox_command_list *list,
+                                        unsigned root_index,
+                                        uint64_t address,
+                                        FILE *meta,
+                                        const char *dir,
+                                        size_t *remaining,
+                                        struct shader_dump_mesh_scan *scan)
+{
+    unsigned heap_count = list->descriptor_heap_count;
+
+    if (heap_count > 2)
+        heap_count = 2;
+
+    for (unsigned heap_index = 0; heap_index < heap_count; ++heap_index) {
+        const struct xbox_descriptor_heap *heap = list->descriptor_heaps[heap_index];
+
+        if (!heap || !heap->memory || !heap->increment_size ||
+            !heap->desc.num_descriptors || !heap->memory_size)
+            continue;
+
+        if ((size_t)heap->desc.num_descriptors > SIZE_MAX / heap->increment_size)
+            continue;
+
+        size_t descriptor_bytes = (size_t)heap->desc.num_descriptors * heap->increment_size;
+        size_t heap_bytes = descriptor_bytes < heap->memory_size ? descriptor_bytes : heap->memory_size;
+        uintptr_t heap_base = (uintptr_t)heap->memory;
+
+        if (address < heap_base || address - heap_base >= heap_bytes)
+            continue;
+
+        size_t offset = (size_t)(address - heap_base);
+        size_t available = heap_bytes - offset;
+        size_t capture_size = available < SHADER_DUMP_MESH_TABLE_LIMIT ?
+            available : SHADER_DUMP_MESH_TABLE_LIMIT;
+
+        if (capture_size > *remaining)
+            capture_size = *remaining;
+
+        if (!capture_size) {
+            fprintf(meta, "root_table[%u] skipped=dispatch-budget\n", root_index);
+
+            return;
+        }
+
+        uint8_t *copy = malloc(capture_size);
+
+        if (!copy) {
+            fprintf(meta, "root_table[%u] skipped=out-of-memory\n", root_index);
+
+            return;
+        }
+
+        if (!page_mapping_read(copy, address, capture_size)) {
+            fprintf(meta,
+                    "root_table[%u] heap=%u address=%#llx size=%zu skipped=unreadable\n",
+                    root_index,
+                    heap_index,
+                    (unsigned long long)address,
+                    capture_size);
+            free(copy);
+
+            return;
+        }
+
+        char name[48];
+        snprintf(name, sizeof(name), "root_%02u_table", root_index);
+        fprintf(meta,
+                "root_table[%u] heap=%u type=%u address=%#llx heap_base=%p heap_bytes=%zu "
+                "offset=%zu increment=%u aligned=%u captured=%zu truncated=%u\n",
+                root_index,
+                heap_index,
+                heap->desc.type,
+                (unsigned long long)address,
+                heap->memory,
+                heap_bytes,
+                offset,
+                heap->increment_size,
+                offset % heap->increment_size == 0,
+                capture_size,
+                capture_size < available);
+        shader_dump_mesh_blob(meta, dir, name, copy, capture_size, remaining);
+
+        if (heap->desc.type == 0 && heap->increment_size == 32 && offset % 32 == 0)
+            shader_dump_mesh_scan_table((struct xbox_device *)list->base.parent,
+                                        root_index,
+                                        offset,
+                                        copy,
+                                        capture_size,
+                                        meta,
+                                        dir,
+                                        remaining,
+                                        scan);
+
+        free(copy);
+
+        return;
+    }
+
+    fprintf(meta, "root_table[%u] address=%#llx skipped=outside-bound-heaps\n",
+            root_index,
+            (unsigned long long)address);
+}
+
+static void shader_dump_mesh_dispatch(const struct xbox_command_list *list,
+                                      const void *caller,
+                                      uint32_t x,
+                                      uint32_t y,
+                                      uint32_t z)
+{
+    if (!shader_dump_active() || !shader_dump_draws || !shader_dump_trace ||
+        !x || !y || !z || list->graphics.render_target_count < 3 ||
+        !list->graphics.depth_target)
+        return;
+
+    pthread_mutex_lock(&shader_dump_lock);
+
+    if (shader_dump_mesh_count >= SHADER_DUMP_MESH_DISPATCH_LIMIT) {
+        pthread_mutex_unlock(&shader_dump_lock);
+
+        return;
+    }
+
+    unsigned capture_index = ++shader_dump_mesh_count;
+    pthread_mutex_unlock(&shader_dump_lock);
+
+    char dir[256];
+    FILE *meta = shader_dump_begin(dir, "mesh-dispatch", list, caller);
+
+    if (!meta)
+        return;
+
+    size_t remaining = SHADER_DUMP_MESH_DISPATCH_BUDGET;
+    struct shader_dump_mesh_scan scan = {
+        .input_remaining = SHADER_DUMP_MESH_INPUT_BUDGET,
+    };
+    const struct com_object *pipeline = list->pipeline_state;
+    struct xbox_device *device = (struct xbox_device *)list->base.parent;
+    const struct xbox_root_signature *signature = list->graphics_root_signature;
+
+    fprintf(meta,
+            "capture_index=%u\ngroups=%u,%u,%u\nselection=nonzero_groups_3plus_rt_depth\n"
+            "command_list=%p\ncaller=%p\npipeline=%p\npipeline_name=%s\n"
+            "render_target_count=%u\n",
+            capture_index,
+            x,
+            y,
+            z,
+            (const void *)list,
+            caller,
+            (const void *)pipeline,
+            pipeline && pipeline->name ? pipeline->name : "unknown",
+            list->graphics.render_target_count);
+
+    for (unsigned i = 0; i < DISCOVERY_RENDER_TARGETS; ++i) {
+        if (i >= list->graphics.render_target_count)
+            break;
+
+        uintptr_t handle = list->graphics.render_targets[i];
+        uint8_t descriptor[32];
+        char name[48];
+
+        fprintf(meta, "rtv[%u]=%#llx\n", i, (unsigned long long)handle);
+
+        if (handle && page_mapping_read(descriptor, handle, sizeof(descriptor))) {
+            snprintf(name, sizeof(name), "rtv_%02u_descriptor", i);
+            shader_dump_mesh_blob(meta, dir, name, descriptor, sizeof(descriptor), &remaining);
+        } else {
+            fprintf(meta, "rtv[%u]_descriptor skipped=unreadable\n", i);
+        }
+    }
+
+    uintptr_t depth_handle = list->graphics.depth_target;
+    uint8_t depth_descriptor[32];
+
+    fprintf(meta,
+            "dsv=%#llx\nprimitive_topology=%u\nviewport_count=%u\nscissor_count=%u\n"
+            "blend_factor=%.9g,%.9g,%.9g,%.9g\nstencil_ref=%u\n"
+            "depth_bounds=%.9g,%.9g\ndepth_bias=%.9g,%.9g,%.9g\n",
+            (unsigned long long)list->graphics.depth_target,
+            list->primitive_topology,
+            list->graphics.viewport_count,
+            list->graphics.scissor_count,
+            list->graphics.blend_factor[0],
+            list->graphics.blend_factor[1],
+            list->graphics.blend_factor[2],
+            list->graphics.blend_factor[3],
+            list->graphics.stencil_ref,
+            list->graphics.min_depth_bounds,
+            list->graphics.max_depth_bounds,
+            list->graphics.depth_bias,
+            list->graphics.depth_bias_clamp,
+            list->graphics.slope_scaled_depth_bias);
+
+    if (depth_handle && page_mapping_read(depth_descriptor, depth_handle, sizeof(depth_descriptor)))
+        shader_dump_mesh_blob(meta, dir, "dsv_descriptor", depth_descriptor, sizeof(depth_descriptor), &remaining);
+    else
+        fputs("dsv_descriptor skipped=unreadable\n", meta);
+
+    for (unsigned i = 0; i < list->graphics.viewport_count && i < DISCOVERY_VIEWPORTS; ++i) {
+        const struct discovery_viewport *viewport = &list->graphics.viewports[i];
+
+        fprintf(meta,
+                "viewport[%u]=%.9g,%.9g,%.9g,%.9g,%.9g,%.9g\n",
+                i,
+                viewport->x,
+                viewport->y,
+                viewport->width,
+                viewport->height,
+                viewport->min_depth,
+                viewport->max_depth);
+    }
+
+    for (unsigned i = 0; i < list->graphics.scissor_count && i < DISCOVERY_VIEWPORTS; ++i) {
+        const struct d3d12_rect *scissor = &list->graphics.scissors[i];
+
+        fprintf(meta,
+                "scissor[%u]=%d,%d,%d,%d\n",
+                i,
+                scissor->left,
+                scissor->top,
+                scissor->right,
+                scissor->bottom);
+    }
+
+    if (signature && signature->size <= SHADER_DUMP_MESH_ROOT_SIGNATURE_LIMIT) {
+        fprintf(meta, "root_signature=%p size=%zu\n", (const void *)signature, signature->size);
+        shader_dump_mesh_blob(meta, dir, "root_signature", signature->bytes, signature->size, &remaining);
+    } else {
+        fprintf(meta,
+                "root_signature=%p size=%zu skipped=%s\n",
+                (const void *)signature,
+                signature ? signature->size : 0,
+                signature ? "size-limit" : "unset");
+    }
+
+    unsigned table_count = 0;
+
+    for (unsigned i = 0; i < DISCOVERY_ROOT_SLOTS; ++i) {
+        const struct discovery_root_binding *binding = &list->graphics.graphics[i];
+
+        if (binding->kind == DISCOVERY_ROOT_NONE)
+            continue;
+
+        fprintf(meta,
+                "root[%u] kind=%u address=%#llx constant_mask=%#llx\n",
+                i,
+                (unsigned)binding->kind,
+                (unsigned long long)binding->address,
+                (unsigned long long)binding->constant_mask);
+
+        if (binding->kind == DISCOVERY_ROOT_CONSTANTS) {
+            uint8_t constants[sizeof(binding->constant_mask) + sizeof(binding->constants)];
+            char name[48];
+
+            memcpy(constants, &binding->constant_mask, sizeof(binding->constant_mask));
+            memcpy(constants + sizeof(binding->constant_mask),
+                   binding->constants,
+                   sizeof(binding->constants));
+            snprintf(name, sizeof(name), "root_%02u_constants", i);
+            shader_dump_mesh_blob(meta, dir, name, constants, sizeof(constants), &remaining);
+        } else if (binding->kind == DISCOVERY_ROOT_TABLE) {
+            if (table_count >= SHADER_DUMP_MESH_TABLE_COUNT_LIMIT) {
+                fprintf(meta, "root_table[%u] skipped=table-count-limit\n", i);
+
+                continue;
+            }
+
+            ++table_count;
+            shader_dump_mesh_root_table(list, i, binding->address, meta, dir, &remaining, &scan);
+        } else if (binding->kind == DISCOVERY_ROOT_CBV ||
+                   binding->kind == DISCOVERY_ROOT_SRV ||
+                   binding->kind == DISCOVERY_ROOT_UAV) {
+            size_t preview_size = SHADER_DUMP_MESH_ROOT_PREVIEW_LIMIT;
+            uint8_t *preview;
+            char name[48];
+
+            if (preview_size > remaining)
+                preview_size = remaining;
+
+            if (!preview_size) {
+                fprintf(meta, "root[%u] skipped=dispatch-budget\n", i);
+
+                continue;
+            }
+
+            preview = malloc(preview_size);
+
+            if (!preview) {
+                fprintf(meta, "root[%u] skipped=out-of-memory\n", i);
+
+                continue;
+            }
+
+            if (!device || !native_guest_read(device, binding->address, preview, preview_size)) {
+                fprintf(meta, "root[%u] preview_size=%zu skipped=unreadable\n", i, preview_size);
+                free(preview);
+
+                continue;
+            }
+
+            snprintf(name, sizeof(name), "root_%02u_address", i);
+            shader_dump_mesh_blob(meta, dir, name, preview, preview_size, &remaining);
+            free(preview);
+        }
+    }
+
+    fclose(meta);
 }
 
 /* The captured DXBC/XDAT payloads decompress to native PS_Clear and
