@@ -10191,6 +10191,45 @@ static void shader_dump_mesh_dispatch(const struct xbox_command_list *list,
                 signature ? "size-limit" : "unset");
     }
 
+    /* A mesh shader can index the shader-visible heap independently of the
+     * bound root-table start. Preserve only its first eight descriptors; this
+     * is enough to resolve index-zero lookups without copying a large heap. */
+    for (unsigned i = 0; i < list->descriptor_heap_count && i < 2; ++i) {
+        const struct xbox_descriptor_heap *heap = list->descriptor_heaps[i];
+
+        if (heap == NULL || heap->memory == NULL || heap->increment_size == 0)
+            continue;
+
+        size_t preview_size = (size_t)heap->increment_size * 8;
+
+        if (preview_size > heap->memory_size)
+            preview_size = heap->memory_size;
+
+        uint8_t preview[8 * 32];
+        char name[48];
+
+        if (preview_size > sizeof(preview) ||
+            !page_mapping_read(preview, (uintptr_t)heap->memory, preview_size)) {
+            fprintf(meta,
+                    "descriptor_heap[%u]_head skipped=unreadable size=%zu\n",
+                    i,
+                    preview_size);
+
+            continue;
+        }
+
+        fprintf(meta,
+                "descriptor_heap[%u]_head type=%u base=%p count=%u increment=%u bytes=%zu\n",
+                i,
+                heap->desc.type,
+                heap->memory,
+                heap->desc.num_descriptors,
+                heap->increment_size,
+                preview_size);
+        snprintf(name, sizeof(name), "descriptor_heap_%u_head", i);
+        shader_dump_mesh_blob(meta, dir, name, preview, preview_size, &remaining);
+    }
+
     unsigned table_count = 0;
 
     for (unsigned i = 0; i < DISCOVERY_ROOT_SLOTS; ++i) {
