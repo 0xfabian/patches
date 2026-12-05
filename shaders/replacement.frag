@@ -63,6 +63,24 @@ vec4 shade()
     vec2 uv = uvCoverage.xy;
     float coverage = uvCoverage.z;
 
+    if (mode >= 20u && mode <= 23u) {
+        if (mode == 21u)
+            return vec4(0.35, 0.9, 0.8, 1.0);
+        if (mode == 22u) {
+            // Approximate view distance from the recovered perspective clip w.
+            float distance = 1.0 / max(gl_FragCoord.w, 1e-8);
+            float intensity = 1.0 - clamp(log2(1.0 + distance) / log2(10001.0), 0.0, 1.0);
+            return vec4(vec3(intensity), 1.0);
+        }
+        vec3 n = cross(dFdx(uvCoverage.xyz), dFdy(uvCoverage.xyz));
+        float len = length(n);
+        n = len > 1e-12 ? n / len : vec3(0, 0, 1);
+        if (mode == 23u)
+            return vec4(n * 0.5 + 0.5, 1.0);
+        float light = 0.28 + 0.72 * abs(dot(n, normalize(vec3(0.3, -0.5, 0.8))));
+        return vec4(vec3(0.55, 0.64, 0.72) * light, 1.0);
+    }
+
     if (mode == 1 || mode == 10)
         return sat(vertexColor);
 

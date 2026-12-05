@@ -19,6 +19,8 @@
 #include <limits.h>
 #include <dlfcn.h>
 #include "replacement_shaders.h"
+#include "rage_mesh_debug.h"
+#include "debug_hud.h"
 
 /* All interfaces here are host ABI. Guest VAs are NEVER native GPU VAs. */
 struct xbox_command_queue;
@@ -356,6 +358,10 @@ struct xbox_device {
     struct vulkan_device_context *vulkan;
     pthread_mutex_t resource_lock;
     struct xbox_resource *resources;
+    pthread_mutex_t frame_lock;
+    uint64_t frame_interval_ns;
+    uint64_t next_frame_origin_ns;
+    uint64_t frame_wait_count;
 };
 
 _Static_assert(offsetof(struct com_object, methods) == 0, "COM vtable offset");
@@ -1004,6 +1010,16 @@ static bool vulkan_check_result(VkResult r, const char *op)
 extern bool guest_window_vulkan_extensions(const char *const **, uint32_t *) __attribute__((weak));
 extern bool guest_window_vulkan_surface(VkInstance, VkSurfaceKHR *, uint32_t *, uint32_t *)
     __attribute__((weak));
+extern unsigned guest_window_geometry_debug_mode(void) __attribute__((weak));
+extern bool guest_window_debug_hud_enabled(void) __attribute__((weak));
+static bool (*window_debug_hud)(void);
+static bool debug_hud_initial = true;
+static unsigned (*window_debug_mode)(void);
+static unsigned geometry_debug_initial_mode;
+static unsigned geometry_debug_mode(void)
+{
+    return window_debug_mode ? window_debug_mode() : geometry_debug_initial_mode;
+}
 static bool (*window_extensions)(const char *const **, uint32_t *);
 static bool (*window_surface)(VkInstance, VkSurfaceKHR *, uint32_t *, uint32_t *);
 /* One physical Vulkan device per loader process. Guest device wrappers share
@@ -1034,7 +1050,7 @@ static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER,
 struct pso_entry {
     VkFormat rt, ds;
     unsigned blend, top, samples;
-    bool alpha_target;
+    bool alpha_target, reverse_z;
     VkPipeline pso;
     struct pso_entry *next;
 };
@@ -1110,6 +1126,8 @@ struct vulkan_command_segment {
     atomic_uint refs;
     unsigned type;
     bool closed, work, submitted, complete;
+    unsigned debug_mesh_draws;
+    uint64_t debug_mesh_triangles;
     VkCommandPool pool;
     VkCommandBuffer command_buffer;
     struct vulkan_image_backing *active_target, *active_depth;
@@ -1129,6 +1147,81 @@ static struct descriptor_page *descriptor_pool;
 static size_t pooled_bytes;
 static unsigned pooled_descriptors;
 static struct vulkan_image_backing *dummy_texture;
+/* All guest queues use the same native graphics queue. Separate debug images
+ * never alias a guest RTV/DSV. Keep them alive for the process lifetime. */
+static pthread_mutex_t geometry_target_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t geometry_submit_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct vulkan_image_backing *geometry_color, *geometry_depth;
+static uint64_t geometry_submitted_draws, geometry_submitted_triangles;
+/* Recording statistics are sampled across host presents, not guest frame IDs. */
+static atomic_uint_fast64_t hud_mesh_calls, hud_indirect_calls, hud_candidates, hud_rejected;
+static _Atomic(const char *) hud_last_reject;
+struct hud_sample { uint64_t mesh, indirect, candidates, rejected; };
+static struct hud_sample hud_previous;
+/* All following presentation statistics are protected by present_lock. */
+static uint64_t hud_rate_start, hud_rate_frames, hud_previous_present;
+static double hud_fps, hud_ms;
+static uint64_t hud_now_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+static void hud_present_completed(uint64_t now)
+{
+    if (!now) return;
+    if (hud_previous_present && now > hud_previous_present)
+        hud_ms = (double)(now - hud_previous_present) / 1e6;
+    hud_previous_present = now;
+    if (!hud_rate_start) { hud_rate_start = now; return; }
+    ++hud_rate_frames;
+    uint64_t elapsed = now - hud_rate_start;
+    if (elapsed >= UINT64_C(500000000)) {
+        hud_fps = (double)hud_rate_frames * 1e9 / (double)elapsed;
+        hud_rate_frames = 0;
+        hud_rate_start = now;
+    }
+}
+static struct hud_sample hud_read_sample(void)
+{
+    return (struct hud_sample){
+        atomic_load_explicit(&hud_mesh_calls, memory_order_relaxed),
+        atomic_load_explicit(&hud_indirect_calls, memory_order_relaxed),
+        atomic_load_explicit(&hud_candidates, memory_order_relaxed),
+        atomic_load_explicit(&hud_rejected, memory_order_relaxed)};
+}
+#define GEOMETRY_WIDTH 2560u
+#define GEOMETRY_HEIGHT 1440u
+
+static bool geometry_debug_targets(struct vulkan_image_backing **color,
+                                   struct vulkan_image_backing **depth)
+{
+    static bool failed;
+    pthread_mutex_lock(&geometry_target_lock);
+    if (!geometry_color && !failed) {
+        struct vulkan_image_desc desc = {.address = UINT64_MAX,
+            .width = GEOMETRY_WIDTH, .height = GEOMETRY_HEIGHT,
+            .format = 28, .flags = 1, .levels = 1, .layers = 1, .samples = 1};
+        struct vulkan_image_backing *c = image_backing_create(&desc);
+        desc.format = 40;
+        desc.flags = 2;
+        struct vulkan_image_backing *d = c ? image_backing_create(&desc) : NULL;
+        if (c && d) {
+            geometry_color = c;
+            geometry_depth = d;
+            fprintf(stderr, "[geometry] debug RGBA8 + D32 targets ready\n");
+        } else {
+            image_backing_release(c);
+            image_backing_release(d);
+            failed = true;
+            fprintf(stderr, "[geometry] debug target allocation failed; leaving guest rendering intact\n");
+        }
+    }
+    *color = geometry_color;
+    *depth = geometry_depth;
+    pthread_mutex_unlock(&geometry_target_lock);
+    return *color && *depth;
+}
 static void command_segment_end_rendering(struct vulkan_command_segment *segment)
 {
     if (segment->active_target) {
@@ -1701,9 +1794,14 @@ static bool image_initialize(struct vulkan_image_backing *i, bool clear)
         return false;
     vulkan_image_barrier(cmd, i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     if (clear) {
-        VkClearColorValue c = {{0, 0, 0, 0}};
         VkImageSubresourceRange rr = image_backing_subresource_range(i);
-        vkCmdClearColorImage(cmd, i->image, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &rr);
+        if (i->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) {
+            VkClearDepthStencilValue d = {0.0f, 0}; /* reverse-Z debug depth */
+            vkCmdClearDepthStencilImage(cmd, i->image, VK_IMAGE_LAYOUT_GENERAL, &d, 1, &rr);
+        } else {
+            VkClearColorValue c = {{0, 0, 0, 0}};
+            vkCmdClearColorImage(cmd, i->image, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &rr);
+        }
     }
     if (!VK(vkEndCommandBuffer(cmd)))
         return false;
@@ -1984,6 +2082,21 @@ static bool vulkan_initialize(void)
         pthread_mutex_unlock(&init_lock);
         return ok;
     }
+    window_debug_mode = guest_window_geometry_debug_mode;
+    if (!window_debug_mode) {
+        void *p = dlsym(RTLD_DEFAULT, "guest_window_geometry_debug_mode");
+        memcpy(&window_debug_mode, &p, sizeof(p));
+    }
+    const char *debug_env = getenv("LOADER_D3D12_GEOMETRY_DEBUG");
+    if (debug_env && debug_env[0] >= '1' && debug_env[0] <= '4' && !debug_env[1])
+        geometry_debug_initial_mode = (unsigned)(debug_env[0] - '0');
+    window_debug_hud = guest_window_debug_hud_enabled;
+    if (!window_debug_hud) {
+        void *p = dlsym(RTLD_DEFAULT, "guest_window_debug_hud_enabled");
+        memcpy(&window_debug_hud, &p, sizeof(p));
+    }
+    const char *hud_env = getenv("LOADER_D3D12_HUD");
+    debug_hud_initial = !(hud_env && strcmp(hud_env, "0") == 0);
     window_extensions = guest_window_vulkan_extensions;
     window_surface = guest_window_vulkan_surface;
     if (!window_extensions) {
@@ -2549,12 +2662,12 @@ command_segment_dynamic_texture(struct vulkan_command_segment *segment,
 }
 static VkPipeline vulkan_get_replacement_pipeline(
     VkFormat rt, VkFormat ds, unsigned blend, unsigned topology, unsigned samples,
-    bool alpha_target)
+    bool alpha_target, bool reverse_z)
 {
     pthread_mutex_lock(&pso_lock);
     for (struct pso_entry *e = psos; e; e = e->next)
         if (e->rt == rt && e->ds == ds && e->blend == blend && e->top == topology &&
-            e->samples == samples && e->alpha_target == alpha_target) {
+            e->samples == samples && e->alpha_target == alpha_target && e->reverse_z == reverse_z) {
             pthread_mutex_unlock(&pso_lock);
             return e->pso;
         }
@@ -2600,7 +2713,7 @@ static VkPipeline vulkan_get_replacement_pipeline(
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
         .depthTestEnable = ds != VK_FORMAT_UNDEFINED,
         .depthWriteEnable = ds != VK_FORMAT_UNDEFINED,
-        .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL};
+        .depthCompareOp = reverse_z ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL};
     VkPipelineColorBlendAttachmentState ba = {
         .blendEnable = blend != 2,
         .srcColorBlendFactor = blend == 1 ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA,
@@ -2659,6 +2772,7 @@ static VkPipeline vulkan_get_replacement_pipeline(
     e->top = topology;
     e->samples = samples;
     e->alpha_target = alpha_target;
+    e->reverse_z = reverse_z;
     e->next = psos;
     psos = e;
     pthread_mutex_unlock(&pso_lock);
@@ -2802,7 +2916,7 @@ static bool vulkan_record_draw(struct vulkan_command_segment *segment,
         draw->blend,
         draw->topology,
         draw->target->desc.samples ? draw->target->desc.samples : 1,
-        alpha_target);
+        alpha_target, draw->mode >= 20 && draw->mode <= 23);
     if (!p)
         return false;
     VkDescriptorSet set = command_segment_bind_descriptors(segment, draw);
@@ -3118,8 +3232,20 @@ static bool queue_submit_segment_with_signal(struct xbox_command_queue *command_
         free(p);
         return false;
     }
-    if (!vulkan_submit_command_buffer(
-            command_queue->vulkan_queue, segment->command_buffer, p->fence, signal)) {
+    /* Serialize debug-producing submissions against the present/clear pair.
+     * Normal UI/video submissions do not touch these images. */
+    if (segment->debug_mesh_draws)
+        pthread_mutex_lock(&geometry_submit_lock);
+    bool submitted = vulkan_submit_command_buffer(
+        command_queue->vulkan_queue, segment->command_buffer, p->fence, signal);
+    if (segment->debug_mesh_draws) {
+        if (submitted) {
+            geometry_submitted_draws += segment->debug_mesh_draws;
+            geometry_submitted_triangles += segment->debug_mesh_triangles;
+        }
+        pthread_mutex_unlock(&geometry_submit_lock);
+    }
+    if (!submitted) {
         vkDestroyFence(vulkan.device, p->fence, NULL);
         free(p);
         return false;
@@ -3333,13 +3459,64 @@ fail:
     queue_destroy_swapchain(command_queue);
     return false;
 }
+/* Draw in the existing swapchain rendering scope after the fullscreen blit.
+ * Mode 1 reads float3/rgba8/float2 vertices and multiplies color by cb(0).
+ * It already exists in the shipped replacement shaders. */
+static void debug_hud_record(struct vulkan_command_segment *segment,
+                             struct vulkan_image_backing *target, unsigned mode,
+                             bool debug_shown, uint64_t draws, uint64_t triangles,
+                             struct hud_sample sample)
+{
+    if (!(window_debug_hud ? window_debug_hud() : debug_hud_initial)) return;
+    static const char *const names[] = {"ORIGINAL", "SOLID", "WIREFRAME", "DEPTH", "NORMALS"};
+    char title[80], rate[80], calls[80], matched[80], submitted[80], status[80], reject[80];
+    snprintf(title, sizeof(title), "MODE %u: %s  %s / %s", mode,
+             mode < 5 ? names[mode] : "UNKNOWN",
+             window_debug_mode ? "F6: NEXT" : "F6: UNAVAILABLE",
+             window_debug_hud ? "F7: HUD" : "F7: UNAVAILABLE");
+    if (hud_fps > 0.0)
+        snprintf(rate, sizeof(rate), "PRESENT FPS: %.1f  FRAME: %.1f MS", hud_fps, hud_ms);
+    else
+        snprintf(rate, sizeof(rate), "PRESENT FPS: --  FRAME: -- MS");
+    snprintf(calls, sizeof(calls), "MESH CALLS: %llu  INDIRECT: %llu",
+             (unsigned long long)(sample.mesh - hud_previous.mesh),
+             (unsigned long long)(sample.indirect - hud_previous.indirect));
+    snprintf(matched, sizeof(matched), "CANDIDATES: %llu  REJECTED: %llu",
+             (unsigned long long)(sample.candidates - hud_previous.candidates),
+             (unsigned long long)(sample.rejected - hud_previous.rejected));
+    snprintf(submitted, sizeof(submitted), "SUBMITTED: %llu  TRIANGLES: %llu",
+             (unsigned long long)draws, (unsigned long long)triangles);
+    snprintf(status, sizeof(status), "%s", !mode ? "SHOWING: ORIGINAL (DEBUG OFF)" :
+             debug_shown ? "SHOWING: DEBUG GEOMETRY" : "SHOWING: ORIGINAL (NO SUBMITTED GEOMETRY)");
+    const char *reason = atomic_load_explicit(&hud_last_reject, memory_order_relaxed);
+    snprintf(reject, sizeof(reject), "LAST REJECT: %s", reason ? reason : "NONE");
+    const char *lines[] = {title, rate, calls, matched, submitted, status, reject};
+    uint32_t w = target->desc.width, h = target->desc.height;
+    size_t n = debug_hud_build(NULL, 0, w, h, lines, sizeof(lines)/sizeof(lines[0]));
+    if (!n || n > UINT32_MAX || n > SIZE_MAX / sizeof(struct debug_hud_vertex)) return;
+    struct vulkan_upload_slice vb = command_segment_upload(segment, n * sizeof(struct debug_hud_vertex));
+    struct vulkan_upload_slice cb = command_segment_upload(segment, 16);
+    if (!vb.va || !cb.va) return;
+    if (debug_hud_build(vb.cpu, n, w, h, lines, sizeof(lines)/sizeof(lines[0])) != n) return;
+    const float white[4] = {1,1,1,1};
+    memcpy(cb.cpu, white, sizeof(white));
+    struct vulkan_draw_parameters draw = {
+        .target = target, .vb = vb, .constants = cb, .mode = 1,
+        .blend = 0, .topology = 4, .stride = sizeof(struct debug_hud_vertex),
+        .cb_bytes = 16, .count = (unsigned)n, .instances = 1,
+        .viewport = {0,0,(float)w,(float)h,0,1},
+        .scissor = {0,0,(int32_t)w,(int32_t)h}};
+    /* Best effort only: an unavailable HUD never suppresses presentation. */
+    (void)vulkan_record_draw(segment, &draw);
+}
 static bool queue_present_vulkan(struct xbox_command_queue *command_queue,
                                  struct vulkan_image_backing *image)
 {
     if (!command_queue || command_queue->desc.base.type != 0 || !image || image->desc.samples > 1)
         return false;
     pthread_mutex_lock(&present_lock);
-    bool ok = false;
+    bool ok = false, geometry_locked = false;
+    struct hud_sample sample = {0};
     if (!queue_create_swapchain(command_queue))
         goto out;
     uint32_t index;
@@ -3357,10 +3534,24 @@ static bool queue_present_vulkan(struct xbox_command_queue *command_queue,
     struct vulkan_command_segment *r = command_segment_create(0);
     if (!r)
         goto reset;
+    pthread_mutex_lock(&geometry_submit_lock);
+    geometry_locked = true;
+    struct vulkan_image_backing *debug_color = NULL, *debug_depth = NULL;
+    uint64_t debug_draws = geometry_submitted_draws;
+    if (debug_draws) {
+        pthread_mutex_lock(&geometry_target_lock);
+        debug_color = geometry_color;
+        debug_depth = geometry_depth;
+        pthread_mutex_unlock(&geometry_target_lock);
+    }
+    unsigned mode = geometry_debug_mode();
+    bool debug_shown = mode && debug_color;
+    struct vulkan_image_backing *source = debug_shown ? debug_color : image;
+    sample = hud_read_sample();
     struct vulkan_upload_slice b = command_segment_upload(r, 256);
     struct vulkan_draw_parameters d = {
         .target = wsi.images[index],
-        .textures = {{image, 0}},
+        .textures = {{source, 0}},
         .vb = b,
         .constants = b,
         .mode = 12,
@@ -3374,12 +3565,43 @@ static bool queue_present_vulkan(struct xbox_command_queue *command_queue,
         r->command_buffer, d.target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     ok = vulkan_record_draw(r, &d);
     if (ok) {
+        debug_hud_record(r, d.target, mode, debug_shown, debug_draws,
+                         geometry_submitted_triangles, sample);
         command_segment_end_rendering(r);
         vulkan_image_barrier(
             r->command_buffer, d.target, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        /* Present first, then clear the debug images in the SAME command
+         * buffer. No debug submission can slip between sampling and clearing. */
+        if (debug_color && debug_depth &&
+            command_segment_retain_image(r, debug_color) &&
+            command_segment_retain_image(r, debug_depth)) {
+            VkClearColorValue black = {{0, 0, 0, 0}};
+            VkClearDepthStencilValue far_depth = {0.0f, 0};
+            VkImageSubresourceRange cr = image_backing_subresource_range(debug_color);
+            VkImageSubresourceRange dr = image_backing_subresource_range(debug_depth);
+            vulkan_memory_barrier(r->command_buffer);
+            vkCmdClearColorImage(r->command_buffer, debug_color->image,
+                                 VK_IMAGE_LAYOUT_GENERAL, &black, 1, &cr);
+            vkCmdClearDepthStencilImage(r->command_buffer, debug_depth->image,
+                                        VK_IMAGE_LAYOUT_GENERAL, &far_depth, 1, &dr);
+        } else if (debug_draws) {
+            /* Keep this frame's debug count if we cannot safely clear. */
+            debug_draws = 0;
+        }
         ok = command_segment_close(r) &&
              queue_submit_segment_with_signal(command_queue, r, wsi.ready[index]);
+        if (ok && debug_draws) {
+            geometry_submitted_draws = 0;
+            geometry_submitted_triangles = 0;
+            static unsigned debug_frames;
+            unsigned frame = ++debug_frames;
+            if (frame <= 8 || !(frame & (frame - 1)))
+                fprintf(stderr, "[geometry] present frame=%u draws=%llu mode=%u\n",
+                        frame, (unsigned long long)debug_draws, geometry_debug_mode());
+        }
     }
+    pthread_mutex_unlock(&geometry_submit_lock);
+    geometry_locked = false;
     command_segment_release(r);
     if (!ok)
         goto reset;
@@ -3402,6 +3624,12 @@ reset:
     queue_destroy_swapchain(command_queue);
     ok = false;
 out:
+    if (geometry_locked)
+        pthread_mutex_unlock(&geometry_submit_lock);
+    if (ok) {
+        hud_previous = sample;
+        hud_present_completed(hud_now_ns());
+    }
     pthread_mutex_unlock(&present_lock);
     return ok;
 }
@@ -3644,6 +3872,7 @@ static void device_destroy(struct com_object *object)
 {
     struct xbox_device *device = (struct xbox_device *)object;
     free(device->mappings);
+    pthread_mutex_destroy(&device->frame_lock);
     pthread_mutex_destroy(&device->resource_lock);
 }
 
@@ -4501,6 +4730,7 @@ struct xbox_command_list {
 
 static void command_list_record_guest_draw(
     struct xbox_command_list *, bool, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
+static void command_list_record_debug_mesh(struct xbox_command_list *, uint32_t, uint32_t, uint32_t);
 static void command_list_record_guest_clear_color(
     struct xbox_command_list *, uintptr_t, const float *, uint32_t, const struct d3d12_rect *);
 static void command_list_record_guest_clear_depth(struct xbox_command_list *,
@@ -5881,6 +6111,7 @@ static void PE_MS_ABI command_list_execute_indirect(struct xbox_command_list *li
                                                     uint64_t count_offset)
 {
     ++list->graphics.indirect_count;
+    atomic_fetch_add_explicit(&hud_indirect_calls, 1, memory_order_relaxed);
     log_info(
         "D3D12CommandList::ExecuteIndirect: caller=%p list=%p signature=%p max_count=%u "
         "arguments=%p argument_offset=0x%llx count_buffer=%p count_offset=0x%llx (discovery only)",
@@ -5939,8 +6170,11 @@ static void PE_MS_ABI command_list_dispatch_mesh(struct xbox_command_list *list,
                                                  uint32_t z)
 {
     ++list->graphics.mesh_dispatch_count;
+    atomic_fetch_add_explicit(&hud_mesh_calls, 1, memory_order_relaxed);
     shader_dump_draw(list, __builtin_return_address(0), "mesh", x, y, z, 0, 0);
     shader_dump_mesh_dispatch(list, __builtin_return_address(0), x, y, z);
+    if (geometry_debug_mode())
+        command_list_record_debug_mesh(list, x, y, z);
     log_info("DispatchMesh: list=%p groups=[%u,%u,%u] (discovery only)", (void *)list, x, y, z);
 }
 
@@ -6318,6 +6552,12 @@ static int32_t PE_MS_ABI device_create_command_list_x(struct xbox_device *device
 static int32_t PE_MS_ABI device_set_frame_interval_x(
     struct xbox_device *device, void *output, uint32_t interval_us, uint32_t period, uint32_t flags)
 {
+    if (interval_us != 0) {
+        pthread_mutex_lock(&device->frame_lock);
+        device->frame_interval_ns = (uint64_t)interval_us * 1000;
+        pthread_mutex_unlock(&device->frame_lock);
+    }
+
     log_info("D3D12Device::SetFrameIntervalX: "
              "caller=%p device=%p output=%p "
              "interval_us=%u period=%u flags=0x%x",
@@ -6352,6 +6592,57 @@ static int32_t PE_MS_ABI device_schedule_frame_event_x(struct xbox_device *devic
 
 static _Atomic uint64_t next_frame_token = 1;
 
+static uint64_t monotonic_time_ns(void)
+{
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return 0;
+
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+}
+
+static void wait_until_monotonic_ns(uint64_t deadline_ns)
+{
+    struct timespec deadline = {
+        .tv_sec = (time_t)(deadline_ns / UINT64_C(1000000000)),
+        .tv_nsec = (long)(deadline_ns % UINT64_C(1000000000)),
+    };
+
+    int result;
+
+    do {
+        result = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL);
+    } while (result == EINTR);
+}
+
+/* Xbox frame-origin waits pace the game loop; returning immediately here
+ * makes the guest spin through frames and grow its transient GPU workload. */
+static uint64_t device_next_frame_origin(struct xbox_device *device)
+{
+    const uint64_t default_interval_ns = UINT64_C(16666667);
+    uint64_t now = monotonic_time_ns();
+    uint64_t interval_ns;
+    uint64_t deadline_ns;
+
+    pthread_mutex_lock(&device->frame_lock);
+
+    interval_ns = device->frame_interval_ns != 0 ? device->frame_interval_ns : default_interval_ns;
+    deadline_ns = device->next_frame_origin_ns;
+
+    if (deadline_ns == 0 || deadline_ns <= now) {
+        deadline_ns = now;
+        device->next_frame_origin_ns = now + interval_ns;
+    } else
+        device->next_frame_origin_ns = deadline_ns + interval_ns;
+
+    ++device->frame_wait_count;
+
+    pthread_mutex_unlock(&device->frame_lock);
+
+    return deadline_ns;
+}
+
 static int32_t PE_MS_ABI device_wait_frame_event_x(struct xbox_device *device,
                                                    uint32_t event_type,
                                                    uint32_t timeout_ms,
@@ -6359,21 +6650,37 @@ static int32_t PE_MS_ABI device_wait_frame_event_x(struct xbox_device *device,
                                                    uint32_t flags,
                                                    uint64_t *token)
 {
-    (void)device;
-
     if (!token)
         PATCH_RETURN_ERROR(E_POINTER);
 
+    uint64_t deadline_ns = 0;
+
+    if (event_type == 2) {
+        deadline_ns = device_next_frame_origin(device);
+
+        uint64_t now_ns = monotonic_time_ns();
+        if (timeout_ms != UINT32_MAX && deadline_ns > now_ns &&
+            deadline_ns - now_ns > (uint64_t)timeout_ms * UINT64_C(1000000)) {
+            wait_until_monotonic_ns(now_ns + (uint64_t)timeout_ms * UINT64_C(1000000));
+            *token = 0;
+            return 1;
+        }
+
+        wait_until_monotonic_ns(deadline_ns);
+    }
+
     *token = atomic_fetch_add_explicit(&next_frame_token, 1, memory_order_relaxed);
 
-    log_info("D3D12Device::WaitFrameEventX: "
-             "type=%u timeout=%u ancillary=%p "
-             "flags=0x%x token=%llu (synthetic)",
-             event_type,
-             timeout_ms,
-             ancillary,
-             flags,
-             (unsigned long long)*token);
+    if (*token <= 8 || ((*token & (*token - 1)) == 0))
+        log_info("D3D12Device::WaitFrameEventX: "
+                 "type=%u timeout=%u ancillary=%p "
+                 "flags=0x%x token=%llu%s",
+                 event_type,
+                 timeout_ms,
+                 ancillary,
+                 flags,
+                 (unsigned long long)*token,
+                 event_type == 2 ? " (paced)" : "");
 
     return S_OK;
 }
@@ -8197,7 +8504,7 @@ static void PE_MS_ABI device_create_unordered_access_view(struct xbox_device *de
                                                    : "unsupported buffer profile");
 }
 
-/* Observed CreateRawSRVX Texture2D ABI: the ordinary 40-byte SRV
+/* Observed CreateRawSRVX Buffer and Texture2D ABI: the ordinary 40-byte SRV
  * description is followed by the GPU virtual address of the allocation.
  * Unlike CreateShaderResourceView, this call has no COM resource argument.
  */
@@ -8217,11 +8524,6 @@ static const char *gfx10_build_raw_srv_x(const struct d3d12_resource_desc *descr
 {
     const struct d3d12_srv_desc *view = &raw_view->view;
 
-    /* The address extension is verified for Texture2D. Other raw view
-     * dimensions have not yet been verified against the guest ABI. */
-    if (description->dimension != 3 || view->dimension != 4)
-        return "unverified raw SRV dimension";
-
     /* The encoder only needs resource metadata, not a COM object. Do not
      * register this temporary snapshot as an owned resource or allocate a
      * Vulkan image here: streaming may populate the guest VA later. */
@@ -8229,6 +8531,28 @@ static const char *gfx10_build_raw_srv_x(const struct d3d12_resource_desc *descr
         .gpu_address = raw_view->gpu_address,
         .desc = *description,
     };
+
+    /* Buffer ABI verified at CreateRawSRVX for the 174 MiB raw arena:
+     * FirstElement at +0x10, NumElements at +0x18, stride at +0x1c,
+     * flags at +0x20, GPU VA at +0x28. Ignore union padding at +0x24.
+     * Use the same validation and V# encoding as ordinary buffer SRVs. */
+    if (description->dimension == 1 && view->dimension == 1) {
+        if (!gfx10_buffer_views_enabled())
+            return "buffer encoder disabled";
+        if (!gfx10_build_buffer_view(&resource,
+                                     view->format,
+                                     view->component_mapping,
+                                     view->data[0],
+                                     (uint32_t)view->data[1],
+                                     (uint32_t)(view->data[1] >> 32),
+                                     gfx10_view_dword(view->data, 4),
+                                     words))
+            return "unsupported raw buffer profile";
+        return NULL;
+    }
+
+    if (description->dimension != 3 || view->dimension != 4)
+        return "unverified raw SRV dimension";
 
     /* Preserve the real T# address fields, not a private reference tag.
      * The guest can copy or update those fields after creation. Reads at
@@ -8259,7 +8583,8 @@ static void PE_MS_ABI device_create_raw_srv_x(struct xbox_device *device,
         !page_mapping_read(&raw_view.view, (uintptr_t)view_desc, sizeof(raw_view.view)))
         goto rejected;
 
-    if (description.dimension != 3 || raw_view.view.dimension != 4) {
+    if (!((description.dimension == 1 && raw_view.view.dimension == 1) ||
+          (description.dimension == 3 && raw_view.view.dimension == 4))) {
         reason = "unverified raw SRV dimension";
         goto rejected;
     }
@@ -8274,6 +8599,14 @@ static void PE_MS_ABI device_create_raw_srv_x(struct xbox_device *device,
 
     reason = gfx10_build_raw_srv_x(&description, &raw_view, words);
     if (!reason) {
+        if (description.dimension == 1) {
+            memcpy((void *)(uintptr_t)destination, words, sizeof(words));
+            log_dbg("GFX10 buffer RawSRVX: dst=%#llx words=%08x %08x %08x %08x "
+                    "(experimental)",
+                    (unsigned long long)destination,
+                    words[0], words[1], words[2], words[3]);
+            return;
+        }
         gfx10_store_image_view("RawSRVX", destination, words);
         log_dbg("RawSRVX image: device=%p va=%#llx dst=%#llx size=%llux%u "
                 "format=%u layout=%#x mips=%u",
@@ -13040,6 +13373,209 @@ out:
         image_backing_release(draw.textures[i].image);
 }
 
+/* Experimental live geometry preview. Known direct meshlet layout only. The
+ * original G-buffer is untouched; use the existing native upload and draw path. */
+struct geometry_debug_binding {
+    uint64_t va;
+    size_t bytes;
+    uint32_t encoding;
+};
+
+static bool geometry_debug_read_binding(struct xbox_device *dev, uint64_t table,
+                                        unsigned slot, struct geometry_debug_binding *out)
+{
+    uint32_t words[8];
+    uint64_t offset = (uint64_t)slot * 32u;
+    if (!table || table > UINT64_MAX - offset ||
+        (!page_mapping_read(words, table + offset, sizeof(words)) &&
+         !native_guest_read(dev, table + offset, words, sizeof(words))))
+        return false;
+    out->va = words[0] | ((uint64_t)(words[1] & 0xffffu) << 32);
+    unsigned stride = (words[1] >> 16) & 0x3fffu;
+    out->bytes = (size_t)words[2] * (stride ? stride : 1u);
+    out->encoding = words[3];
+    return true;
+}
+
+static bool geometry_debug_matrices_valid(const float m[16], const float camera[120])
+{
+    for (unsigned i = 0; i < 16; ++i)
+        if (!isfinite(m[i]))
+            return false;
+    for (unsigned i = 0; i < 16; ++i)
+        if (!isfinite(camera[i]) || !isfinite(camera[16+i]) || !isfinite(camera[88+i]))
+            return false;
+    if (fabsf(m[3]) > 0.0001f || fabsf(m[7]) > 0.0001f ||
+        fabsf(m[11]) > 0.0001f || fabsf(m[15] - 1.0f) > 0.0001f)
+        return false;
+    /* Verify the observed reverse-Z perspective layout and V*P rather than
+     * treating an arbitrary 480-byte CBV as a camera. */
+    const float *v = camera, *p = camera + 16, *vp = camera + 88;
+    if (!(p[0] > 0 && p[5] > 0 && p[14] > 0) ||
+        fabsf(p[11] + 1.0f) > 0.001f || fabsf(p[15]) > 0.001f)
+        return false;
+    for (unsigned i = 0; i < 4; ++i) {
+        for (unsigned j = 0; j < 4; ++j) {
+            float value = 0;
+            for (unsigned k = 0; k < 4; ++k)
+                value += v[i*4+k] * p[k*4+j];
+            if (fabsf(value - vp[i*4+j]) > 0.002f * (1.0f + fabsf(value)))
+                return false;
+        }
+    }
+    return true;
+}
+
+static void geometry_debug_skip(const char *reason)
+{
+    atomic_store_explicit(&hud_last_reject, reason, memory_order_relaxed);
+    uint64_t n = atomic_fetch_add_explicit(&hud_rejected, 1, memory_order_relaxed) + 1;
+    if (n <= 12 || !(n & (n - 1)))
+        fprintf(stderr, "[geometry] skipped mesh: %s (%llu)\n", reason, (unsigned long long)n);
+}
+
+static void command_list_record_debug_mesh(struct xbox_command_list *list,
+                                            uint32_t x, uint32_t y, uint32_t z)
+{
+    unsigned mode = geometry_debug_mode();
+    const struct discovery_graphics_state *g = &list->graphics;
+    if (!mode || mode > 4 || !x || x > RAGE_DEBUG_MAX_MESHLETS || y != 1 || z != 1 ||
+        list->closed || list->desc.type != 0 || g->render_target_count != 6 ||
+        !g->depth_target || !g->viewport_count ||
+        g->graphics[1].kind != DISCOVERY_ROOT_TABLE ||
+        g->graphics[3].kind != DISCOVERY_ROOT_SRV || !g->graphics[3].address)
+        return;
+    const struct discovery_viewport *viewport = &g->viewports[0];
+    if (viewport->width != (float)GEOMETRY_WIDTH || viewport->height != (float)GEOMETRY_HEIGHT ||
+        viewport->x != 0 || viewport->y != 0)
+        return;
+    atomic_fetch_add_explicit(&hud_candidates, 1, memory_order_relaxed);
+    struct xbox_device *dev = (void *)list->base.parent;
+    struct rage_debug_mesh mesh = {0};
+    float model[16], camera[120];
+    unsigned char *topology = NULL, *raw = NULL;
+    const char *reason = "unrecognized compact descriptor layout";
+    bool bindings = false;
+    uint64_t table = g->graphics[1].address, vertex = g->graphics[3].address;
+
+    /* Observed compact layouts differ by one slot. Validate the consecutive
+     * topology / 288B params / 128B model / 480B camera pattern before reading.
+     * Never assume Root[1]+0x80 or +0xa0 always has the same semantic. */
+    for (unsigned j = 1; j <= 2; ++j) {
+        struct geometry_debug_binding t, params, model_desc, camera_desc;
+        if (!geometry_debug_read_binding(dev, table, j, &t) ||
+            !geometry_debug_read_binding(dev, table, j+1, &params) ||
+            !geometry_debug_read_binding(dev, table, j+2, &model_desc) ||
+            !geometry_debug_read_binding(dev, table, j+3, &camera_desc) ||
+            !t.va || t.bytes < 12 || t.bytes > RAGE_DEBUG_MAX_TOPOLOGY ||
+            t.encoding != 0x31016facu || params.encoding != 0x31016facu ||
+            params.bytes != 288 || !params.va || model_desc.encoding != 0x31016facu ||
+            model_desc.bytes != 128 || !model_desc.va ||
+            camera_desc.encoding != 0x0002403cu || camera_desc.bytes != 480 || !camera_desc.va)
+            continue;
+        uint32_t header[3];
+        if (!native_guest_read(dev, t.va, header, sizeof(header)) ||
+            !(header[0] & 0x80000000u) || (header[0] & 0x7fffu) != x)
+            continue;
+        if (!native_guest_read(dev, model_desc.va, model, sizeof(model)) ||
+            !native_guest_read(dev, camera_desc.va, camera, sizeof(camera)) ||
+            !geometry_debug_matrices_valid(model, camera))
+            continue;
+        float dimensions[2];
+        if (params.va > UINT64_MAX - 0x44 ||
+            !native_guest_read(dev, params.va + 0x44, dimensions, sizeof(dimensions)) ||
+            dimensions[0] != viewport->width || dimensions[1] != viewport->height)
+            continue;
+        topology = malloc(t.bytes);
+        if (!topology) { reason = "topology allocation"; goto out; }
+        if (!native_guest_read(dev, t.va, topology, t.bytes) ||
+            !rage_debug_topology(topology, t.bytes, x, &mesh)) {
+            free(topology);
+            topology = NULL;
+            continue;
+        }
+        bindings = true;
+        break;
+    }
+    if (!bindings)
+        goto out;
+
+    unsigned char vertex_header[128] = {0};
+    struct rage_debug_position_layout pos = {0};
+    reason = "unreadable or unsupported position header";
+    if (!native_guest_read(dev, vertex, vertex_header, 96))
+        goto out;
+    size_t header_size = 96;
+    if ((rage_debug_u32(vertex_header) & 0x3ffu) == 0x42u) {
+        if (!native_guest_read(dev, vertex, vertex_header, sizeof(vertex_header)))
+            goto out;
+        header_size = sizeof(vertex_header);
+    }
+    if (!rage_debug_position_layout(vertex_header, header_size, mesh.vertex_count, &pos) ||
+        vertex > UINT64_MAX - pos.offset)
+        goto out;
+    size_t raw_bytes = (size_t)mesh.vertex_count * pos.stride;
+    raw = malloc(raw_bytes);
+    reason = "position stream read/decode";
+    if (!raw || !native_guest_read(dev, vertex + pos.offset, raw, raw_bytes) ||
+        !rage_debug_positions(raw, raw_bytes, &pos, &mesh))
+        goto out;
+    rage_debug_remove_degenerate(&mesh);
+    reason = "no nondegenerate triangles (possibly shader-expanded geometry)";
+    if (!mesh.index_count)
+        goto out;
+
+    struct vulkan_draw_parameters draw = {
+        .mode = 19 + mode, .blend = 2, .topology = mode == 2 ? 2 : 4,
+        .stride = 12, .indexed = true, .index_format = 42, .instances = 1,
+        .count = mode == 2 ? mesh.index_count * 2u : mesh.index_count,
+        .cb_bytes = 128,
+        .viewport = {0, 0, (float)GEOMETRY_WIDTH, (float)GEOMETRY_HEIGHT, 0, 1},
+        .scissor = {0, 0, GEOMETRY_WIDTH, GEOMETRY_HEIGHT}};
+    reason = "debug target allocation";
+    if (!geometry_debug_targets(&draw.target, &draw.depth))
+        goto out;
+    reason = "command segment/upload allocation";
+    struct vulkan_command_segment *segment = command_list_get_vulkan_segment(list);
+    if (!segment)
+        goto out;
+    draw.vb = command_segment_upload(segment, (size_t)mesh.vertex_count * 12u);
+    draw.ib = command_segment_upload(segment, (size_t)draw.count * sizeof(uint32_t));
+    draw.constants = command_segment_upload(segment, 128);
+    if (!draw.vb.va || !draw.ib.va || !draw.constants.va)
+        goto out;
+    memcpy(draw.vb.cpu, mesh.positions, (size_t)mesh.vertex_count * 12u);
+    memcpy(draw.constants.cpu, model, 64);
+    memcpy((unsigned char *)draw.constants.cpu + 64, camera + 88, 64);
+    if (mode == 2) {
+        /* Explicit line indices work without fillModeNonSolid / mesh shaders. */
+        uint32_t *dst = draw.ib.cpu;
+        for (uint32_t i = 0; i < mesh.index_count; i += 3) {
+            uint32_t a = mesh.indices[i], b = mesh.indices[i+1], c = mesh.indices[i+2];
+            *dst++=a; *dst++=b; *dst++=b; *dst++=c; *dst++=c; *dst++=a;
+        }
+    } else {
+        memcpy(draw.ib.cpu, mesh.indices, (size_t)mesh.index_count * sizeof(uint32_t));
+    }
+    reason = "native debug draw";
+    if (!vulkan_record_draw(segment, &draw))
+        goto out;
+    ++segment->debug_mesh_draws;
+    segment->debug_mesh_triangles += mesh.index_count / 3u;
+    reason = NULL;
+    static atomic_uint recorded;
+    unsigned n = atomic_fetch_add_explicit(&recorded, 1, memory_order_relaxed) + 1;
+    if (n <= 12 || !(n & (n - 1)))
+        fprintf(stderr, "[geometry] draw=%u meshlets=%u vertices=%u triangles=%u format=%#x axis=%u mode=%u\n",
+                n, x, mesh.vertex_count, mesh.index_count/3, pos.format, pos.axis, mode);
+out:
+    if (reason)
+        geometry_debug_skip(reason);
+    free(topology);
+    free(raw);
+    rage_debug_mesh_free(&mesh);
+}
+
 static struct xbox_device *host_create_device(void)
 {
     if (!vulkan_initialize())
@@ -13050,6 +13586,12 @@ static struct xbox_device *host_create_device(void)
         return NULL;
 
     if (pthread_mutex_init(&device->resource_lock, NULL) != 0) {
+        com_release(&device->base);
+        return NULL;
+    }
+
+    if (pthread_mutex_init(&device->frame_lock, NULL) != 0) {
+        pthread_mutex_destroy(&device->resource_lock);
         com_release(&device->base);
         return NULL;
     }

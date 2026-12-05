@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -32,8 +33,10 @@
  * cache attributes and GPU-specific allocation flags are not implemented.
  * Untouched placeholders can be split, replaced in place and released.
  * Reserve-only replacements remain inaccessible until mapped or committed.
- * Freed PFNs are invalidated but backing offsets are not reused
- * or reclaimed yet. Unmap before freeing.
+ * Freed PFNs are invalidated and their sparse backing is punched out after
+ * the final virtual alias is unmapped. PFN offsets remain monotonic and are
+ * never reused. Freeing a mapped PFN is allowed; its bytes remain backed until
+ * all aliases are removed.
  */
 struct xmem_region {
     uintptr_t base;
@@ -41,6 +44,7 @@ struct xmem_region {
     int protection;
     uint32_t flags;
     bool untouched_placeholder;
+    uintptr_t *mapped_pfns;
     struct xmem_region *next;
 };
 
@@ -48,7 +52,44 @@ static pthread_mutex_t xmem_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct xmem_region *xmem_regions;
 static int physical_fd = -1;
 static unsigned char *physical_live;
+static uint32_t *physical_alias_count;
 static size_t physical_count;
+static size_t physical_live_count;
+static size_t physical_peak_live_count;
+static size_t physical_reclaimed_pages;
+static bool physical_reclaim_failed;
+static size_t physical_next_log_bytes = 256u * 1024u * 1024u;
+static size_t default_live_bytes;
+static size_t default_peak_live_bytes;
+static size_t default_next_log_bytes = 256u * 1024u * 1024u;
+
+static void xmem_log_physical_checkpoint_locked(void)
+{
+    size_t backing_bytes = physical_count * XMEM_PAGE_SIZE;
+
+    if (backing_bytes < physical_next_log_bytes)
+        return;
+
+    log_info("XMem physical accounting: backing=%zu MiB live=%zu MiB peak_live=%zu MiB reclaimed=%zu MiB",
+             backing_bytes / (1024u * 1024u),
+             physical_live_count * XMEM_PAGE_SIZE / (1024u * 1024u),
+             physical_peak_live_count * XMEM_PAGE_SIZE / (1024u * 1024u),
+             physical_reclaimed_pages * XMEM_PAGE_SIZE / (1024u * 1024u));
+    physical_next_log_bytes = (backing_bytes / (256u * 1024u * 1024u) + 1u) *
+                              (256u * 1024u * 1024u);
+}
+
+static void xmem_log_default_checkpoint_locked(void)
+{
+    if (default_live_bytes < default_next_log_bytes)
+        return;
+
+    log_info("XMem default accounting: live=%zu MiB peak_live=%zu MiB",
+             default_live_bytes / (1024u * 1024u),
+             default_peak_live_bytes / (1024u * 1024u));
+    default_next_log_bytes = (default_live_bytes / (256u * 1024u * 1024u) + 1u) *
+                             (256u * 1024u * 1024u);
+}
 
 static int xmem_protection(uint32_t flags)
 {
@@ -194,6 +235,7 @@ static __attribute__((sysv_abi, noipa)) void *host_virtual_alloc(
     r->flags = flags;
     r->untouched_placeholder = reserve_only &&
         (flags & XMEM_MEM_RESERVE_PLACEHOLDER) != 0;
+    r->mapped_pfns = NULL;
     r->next = xmem_regions;
     xmem_regions = r;
     result = p;
@@ -280,14 +322,24 @@ static __attribute__((sysv_abi, noipa)) int32_t host_allocate_physical(
         goto done;
     physical_live = live;
 
+    uint32_t *aliases = realloc(physical_alias_count, end * sizeof(*physical_alias_count));
+    if (!aliases)
+        goto done;
+    physical_alias_count = aliases;
+
     if (ftruncate(physical_fd, (off_t)(end * XMEM_PAGE_SIZE)) != 0)
         goto done;
 
     memset(physical_live + physical_count, 1, count);
+    memset(physical_alias_count + physical_count, 0, count * sizeof(*physical_alias_count));
     for (size_t i = 0; i < count; ++i)
         pages[i] = (physical_count + i + 1) * XMEM_PFN_STRIDE;
 
     physical_count = end;
+    physical_live_count += count;
+    if (physical_live_count > physical_peak_live_count)
+        physical_peak_live_count = physical_live_count;
+    xmem_log_physical_checkpoint_locked();
     result = 1;
 
 done:
@@ -315,6 +367,80 @@ static int valid_pfn(uintptr_t pfn)
     return pfn && !(pfn % XMEM_PFN_STRIDE) &&
            pfn / XMEM_PFN_STRIDE <= physical_count &&
            physical_live[pfn / XMEM_PFN_STRIDE - 1];
+}
+
+/* Caller holds xmem_lock. Keep backing alive while any mapped alias exists. */
+static void reclaim_physical_page_locked(size_t page_index)
+{
+    if (physical_live[page_index] || physical_alias_count[page_index] != 0 ||
+        physical_fd == -1 || physical_reclaim_failed)
+        return;
+
+    off_t offset = (off_t)(page_index * XMEM_PAGE_SIZE);
+
+    if (fallocate(physical_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                  offset, XMEM_PAGE_SIZE) != 0) {
+        if (!physical_reclaim_failed) {
+            log_warn("XMem physical backing reclamation disabled: fallocate failed errno=%d", errno);
+            physical_reclaim_failed = true;
+        }
+
+        return;
+    }
+
+    ++physical_reclaimed_pages;
+}
+
+/* Caller holds xmem_lock. Allocate per-reservation alias tracking on demand. */
+static int ensure_region_mapping_tracking_locked(struct xmem_region *region)
+{
+    if (region->mapped_pfns)
+        return 1;
+
+    size_t page_count = region->size / XMEM_PAGE_SIZE;
+    region->mapped_pfns = calloc(page_count, sizeof(*region->mapped_pfns));
+
+    return region->mapped_pfns != NULL;
+}
+
+/* Caller holds xmem_lock. Update alias counts after a successful mmap. */
+static void set_region_page_pfn_locked(struct xmem_region *region,
+                                       uintptr_t address,
+                                       uintptr_t pfn)
+{
+    size_t region_page = (address - region->base) / XMEM_PAGE_SIZE;
+    uintptr_t previous = region->mapped_pfns[region_page];
+
+    if (previous == pfn)
+        return;
+
+    region->mapped_pfns[region_page] = pfn;
+
+    if (previous) {
+        size_t previous_index = previous / XMEM_PFN_STRIDE - 1;
+
+        if (physical_alias_count[previous_index] != 0)
+            --physical_alias_count[previous_index];
+        else
+            log_err("XMem alias accounting underflow for PFN 0x%lx", (unsigned long)previous);
+
+        reclaim_physical_page_locked(previous_index);
+    }
+
+    if (pfn)
+        ++physical_alias_count[pfn / XMEM_PFN_STRIDE - 1];
+}
+
+/* Caller holds xmem_lock and the virtual range has already been unmapped. */
+static void clear_region_mapping_locked(struct xmem_region *region,
+                                        uintptr_t address,
+                                        size_t page_count)
+{
+    if (!region->mapped_pfns)
+        return;
+
+    for (size_t i = 0; i < page_count; ++i)
+        set_region_page_pfn_locked(region, address + i * XMEM_PAGE_SIZE, 0);
 }
 
 /* Host-side writer for DirectStorage. PFNs refer to the same backing file
@@ -398,14 +524,20 @@ static __attribute__((sysv_abi, noipa)) void *host_map_physical(
         void *p = mmap(address, size, PROT_NONE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE,
                        -1, 0);
-        if (p != MAP_FAILED)
+        if (p != MAP_FAILED) {
+            clear_region_mapping_locked(r, (uintptr_t)address, page_count);
+            r->untouched_placeholder = false;
             result = p;
+        }
         goto done;
     }
 
     for (size_t i = 0; i < page_count; ++i)
         if (!valid_pfn(pages[i]))
             goto done;
+
+    if (!ensure_region_mapping_tracking_locked(r))
+        goto done;
 
     /* A physical mapping may change this region, even on partial failure. */
     r->untouched_placeholder = false;
@@ -426,6 +558,12 @@ static __attribute__((sysv_abi, noipa)) void *host_map_physical(
             log_err("XMemMapPhysicalPages: failed after %zu pages, errno=%d", i, errno);
             goto done;
         }
+
+        for (size_t j = 0; j < run; ++j)
+            set_region_page_pfn_locked(r,
+                                       (uintptr_t)address + (i + j) * XMEM_PAGE_SIZE,
+                                       pages[i + j]);
+
         i += run;
     }
     result = address;
@@ -490,6 +628,9 @@ int32_t host_map_physical_scatter(
             );
             goto done;
         }
+
+        if (!ensure_region_mapping_tracking_locked(find_region(address, XMEM_PAGE_SIZE)))
+            goto done;
     }
 
     for (size_t i = 0; i < count; ++i) {
@@ -535,6 +676,9 @@ int32_t host_map_physical_scatter(
             );
             goto done;
         }
+
+        set_region_page_pfn_locked(r, (uintptr_t)address, pfn);
+        r->untouched_placeholder = false;
     }
 
     result = 1;
@@ -584,6 +728,9 @@ static __attribute__((sysv_abi, noipa)) int32_t host_free_physical(
         physical_live[pages[i] / XMEM_PFN_STRIDE - 1] = 0;
     }
     if (i == page_count) {
+        physical_live_count -= page_count;
+        for (size_t j = 0; j < page_count; ++j)
+            reclaim_physical_page_locked(pages[j] / XMEM_PFN_STRIDE - 1);
         result = 1;
     } else {
         while (i) {
@@ -677,9 +824,13 @@ static __attribute__((sysv_abi, noipa)) int32_t host_virtual_free(
         if (*link) {
             struct xmem_region *region = *link;
             if (munmap(address, region->size) == 0) {
+                clear_region_mapping_locked(region,
+                                            region->base,
+                                            region->size / XMEM_PAGE_SIZE);
                 *link = region->next;
                 log_info("XMem region released: address=%p size=0x%zx",
                          address, region->size);
+                free(region->mapped_pfns);
                 free(region);
                 result = 1;
             }
@@ -726,6 +877,7 @@ static int32_t PE_MS_ABI VirtualFree(void *address, size_t size, uint32_t flags)
 struct default_allocation {
     void *address;
     size_t mapped_size; /* 0 for posix_memalign blocks */
+    size_t accounted_size;
     struct default_allocation *next;
 };
 
@@ -796,6 +948,7 @@ static __attribute__((sysv_abi, noipa)) void *default_display_alloc(size_t size,
     if (!allocation)
         return NULL;
     allocation->mapped_size = 0;
+    allocation->accounted_size = bytes;
     allocation->address = NULL;
 
     if (!display_pool && (bytes >= XMEM_PAGE_SIZE || alignment >= XMEM_PAGE_SIZE)) {
@@ -818,6 +971,10 @@ static __attribute__((sysv_abi, noipa)) void *default_display_alloc(size_t size,
     pthread_mutex_lock(&xmem_lock);
     allocation->next = default_allocations;
     default_allocations = allocation;
+    default_live_bytes += allocation->accounted_size;
+    if (default_live_bytes > default_peak_live_bytes)
+        default_peak_live_bytes = default_live_bytes;
+    xmem_log_default_checkpoint_locked();
     pthread_mutex_unlock(&xmem_lock);
     if (display_pool)
         log_info("XMemAllocDefault: allocated display pool %p, %#zx bytes", address, size);
@@ -847,6 +1004,9 @@ static __attribute__((sysv_abi, noipa)) void default_display_free(void *address,
 
     if (allocation != NULL)
         *link = allocation->next;
+
+    if (allocation != NULL)
+        default_live_bytes -= allocation->accounted_size;
 
     pthread_mutex_unlock(&xmem_lock);
 

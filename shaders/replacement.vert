@@ -24,6 +24,16 @@ Vary rawVertex(uint id)
     uint address = id * params.stride;
     uint mode = params.mode;
 
+    // Geometry debug: CPU-decoded local float3 positions, original row-vector
+    // model and camera-relative view-projection matrices. No extra Y flip:
+    // the existing Vulkan backend already sets a negative viewport height.
+    if (mode >= 20u && mode <= 23u) {
+        vec4 world = transform(vec4(vl3(id * 12u), 1.0), 0u);
+        outputVertex.pos = transform(world, 64u);
+        outputVertex.uvCoverage = world;
+        return outputVertex;
+    }
+
     if (mode == 12) {
         vec2 uv = vec2((id << 1) & 2u, id & 2u);
         outputVertex.pos = vec4(uv * vec2(2, -2) + vec2(-1, 1), 0, 1);

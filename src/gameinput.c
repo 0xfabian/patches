@@ -40,6 +40,8 @@ enum gi_ui_navigation_button {
     GI_UI_NAV_DOWN = 1u << 5,
     GI_UI_NAV_LEFT = 1u << 6,
     GI_UI_NAV_RIGHT = 1u << 7,
+    GI_UI_NAV_SCROLL_UP = 1u << 16,
+    GI_UI_NAV_SCROLL_DOWN = 1u << 17,
 };
 
 typedef void (PE_MS_ABI *raw_method)(void);
@@ -524,6 +526,12 @@ static bool PE_MS_ABI reading_ui_navigation(struct gi_reading *r,
 
     if (pad & GI_RIGHT)
         buttons |= GI_UI_NAV_RIGHT;
+
+    if (r->value.pad.ry > 0.5f)
+        buttons |= GI_UI_NAV_SCROLL_UP;
+
+    if (r->value.pad.ry < -0.5f)
+        buttons |= GI_UI_NAV_SCROLL_DOWN;
 
     out->buttons = buttons;
     acknowledge_guest_reading(r);
