@@ -94,9 +94,13 @@ build/replacement_ps.spv: shaders/replacement.frag shaders/replacement_common.gl
 	mkdir -p build
 	$(GLSLANG) -V --target-env vulkan1.3 -Ishaders -o $@ $<
 
-build/replacement_shaders.h: build/replacement_vs.spv build/replacement_ps.spv
-	$(PYTHON) -c 'from pathlib import Path; import struct; print("\n".join("static const uint32_t replacement_"+s+"[]={"+",".join(hex(x[0]) for x in struct.iter_unpack("<I",Path("build/replacement_"+s+".spv").read_bytes()))+"};" for s in ("vs","ps")))' > $@.tmp
+build/replacement_cs.spv: shaders/skinning.comp
+	mkdir -p build
+	$(GLSLANG) -V --target-env vulkan1.1 -o $@ $<
+
+build/replacement_shaders.h: build/replacement_vs.spv build/replacement_ps.spv build/replacement_cs.spv
+	$(PYTHON) -c 'from pathlib import Path; import struct; print("\n".join("static const uint32_t replacement_"+s+"[]={"+",".join(hex(x[0]) for x in struct.iter_unpack("<I",Path("build/replacement_"+s+".spv").read_bytes()))+"};" for s in ("vs","ps","cs")))' > $@.tmp
 	mv $@.tmp $@
 
-d3d12_xs.so: src/d3d12_xs.c src/rage_mesh_debug.h src/debug_hud.h build/replacement_shaders.h ../loader/include/iat_patch.h ../loader/include/pe_abi.h ../loader/include/host.h
+d3d12_xs.so: src/d3d12_xs.c build/replacement_shaders.h ../loader/include/iat_patch.h ../loader/include/pe_abi.h ../loader/include/host.h
 	$(CC) $(CPPFLAGS) -Ibuild $(CFLAGS) $(LDFLAGS) -o $@ src/d3d12_xs.c $(LDLIBS)
