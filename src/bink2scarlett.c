@@ -34,7 +34,10 @@
  * hoshino-114514/gta6-video-reader/skill/assets/src/binkdec.c (framebuffers).
  * Memory-backed KB2 only. Host playback of one selected audio track. Guest
  * sound callbacks, full options ABI and exact Scarlett scheduling are not implemented. */
-#define BINK_FRAME_SLOTS 3u
+#define BINK_FRAME_SLOTS 3u /* Fixed guest ABI capacity. */
+#define BINK_DEFAULT_FRAME_SLOTS 2u
+/* Public Bink2 flag; exact Scarlett flag semantics remain to be verified. */
+#define BINKUSETRIPLEBUFFERING UINT32_C(0x00000008)
 #define BINK_PLANE_SLOTS 5u
 #define BINK_MAX_FILE_SIZE (UINT64_C(512) * 1024 * 1024)
 
@@ -144,6 +147,7 @@ struct bink_movie {
     bool busy;
     int result;
     bool validate_each_frame;
+    uint32_t open_flags; /* Original BinkOpenWithOptions flags. */
     uint64_t profile_decode_ns, profile_publish_ns, profile_pace_ns;
     unsigned profile_frames, profile_decodes;
 };
@@ -841,9 +845,11 @@ static void bink_make_color_space(float color[4][4], enum AVColorSpace space,
 static void bink_make_buffer_info(struct bink_movie *movie, struct bink_frame_buffers *info)
 {
     memset(info, 0, sizeof(*info));
-    /* Librempeg Bink2 uses 32-aligned coded dimensions. Exact Scarlett
-     * padding and number of buffers are experimental for this adapter. */
-    info->total_frames = BINK_FRAME_SLOTS;
+    /* ABI capacity is three, but only advertise the active buffer count.
+     * Public Bink2 uses two by default and three with triple buffering.
+     * Scarlett flag semantics and coded padding are still experimental. */
+    info->total_frames = (movie->open_flags & BINKUSETRIPLEBUFFERING)
+        ? BINK_FRAME_SLOTS : BINK_DEFAULT_FRAME_SLOTS;
     info->ya_width = (movie->guest.width + 31u) & ~31u;
     info->ya_height = (movie->guest.height + 31u) & ~31u;
     info->chroma_width = info->ya_width / 2;
@@ -1150,6 +1156,7 @@ static void *PE_MS_ABI bink_open_with_options(const void *source, const void *op
     movie->audio_force_volume = true; /* TODO: Fix this */
     const char *validate = getenv("LOADER_BINK_VALIDATE_PLANES");
     movie->validate_each_frame = validate && !strcmp(validate, "1");
+    movie->open_flags = flags;
     movie->guest.width = width;
     movie->guest.height = height;
     movie->guest.frames = frames;
@@ -1234,8 +1241,8 @@ static void PE_MS_ABI bink_get_frame_buffers_info(void *handle, void *out)
                  __builtin_return_address(0), out);
         return;
     }
-    log_info("BinkGetFrameBuffersInfo: caller=%p handle=%p out=%p size=%zu buffers=%u YA=%ux%u UV=%ux%u alpha=%u (experimental ABI)",
-             __builtin_return_address(0), handle, out, sizeof(info), info.total_frames, info.ya_width, info.ya_height,
+    log_info("BinkGetFrameBuffersInfo: caller=%p handle=%p out=%p size=%zu flags=%#x buffers=%u YA=%ux%u UV=%ux%u alpha=%u (experimental ABI)",
+             __builtin_return_address(0), handle, out, sizeof(info), movie->open_flags, info.total_frames, info.ya_width, info.ya_height,
              info.chroma_width, info.chroma_height, (unsigned)movie->alpha);
 }
 

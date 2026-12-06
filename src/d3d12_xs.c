@@ -13839,7 +13839,8 @@ static bool geometry_debug_relaxed_layout(const struct geometry_debug_binding *d
 }
 
 /* Native position-only skinning. The five Family A programs share the captured
- * root table layout. Other compute programs remain discovery-only. A compact
+ * root table layout. Experimental direct-layout recognition is opt-out;
+ * batched Family B remains discovery-only. A compact
  * palette is staged per job instead of uploading the 41 MiB global buffer.
  * Results are owned by the command segment: no cross-list Vulkan lifetime or
  * scheduling assumptions. A matching consumer on another segment replays the
@@ -13860,12 +13861,19 @@ static VkDescriptorSetLayout skin_set_layout;
 static VkPipelineLayout skin_pipeline_layout;
 static VkPipeline skin_pipeline;
 static bool skin_pipeline_failed;
-static atomic_uint skin_recorded, skin_matched, skin_rejected;
+static atomic_uint skin_recorded, skin_matched, skin_rejected, skin_inferred;
 
 static bool skin_enabled(void)
 {
     const char *s = getenv("LOADER_NATIVE_SKINNING");
     return geometry_debug_mode() && (!s || strcmp(s, "0"));
+}
+/* The permissive experiment preserves all byte-range checks. Setting this to
+ * zero restores the original Family A layout/hash restrictions. */
+static bool skin_permissive(void)
+{
+    const char *s = getenv("LOADER_NATIVE_SKINNING_PERMISSIVE");
+    return !s || strcmp(s, "0");
 }
 static void skin_notice(atomic_uint *counter, const char *what, uint64_t hash, unsigned nvert)
 {
@@ -13922,10 +13930,43 @@ static bool skin_bindless(struct xbox_command_list *list, uint32_t index,
     }
     return false;
 }
-static bool skin_stream_valid(uint32_t p, uint32_t stride, uint32_t count, uint32_t bytes)
+static bool skin_stream_valid(uint32_t p, uint32_t stride, uint32_t count, uint32_t bytes,
+                              uint32_t min_offset)
 {
-    return (p&255u)==stride && !((p>>8)&3u) && (p>>8)>=128u &&
+    return stride && (p&255u)==stride && !((p>>8)&3u) && (p>>8)>=min_offset &&
            (uint64_t)(p>>8)+(uint64_t)stride*count<=bytes;
+}
+/* Header format 0x42 is the captured packed 8-byte position; 0x63 is
+ * the float3 position format already used by the geometry preview. */
+static bool skin_position_valid(const uint32_t h[32], uint32_t p, uint32_t count,
+                                uint32_t bytes, bool permissive)
+{
+    uint32_t fmt=h[0]&1023u, stride=p&255u;
+    uint32_t min_offset=permissive && fmt==0x63u?96u:128u;
+    if ((h[0]>>10)*8u != p>>8 || !skin_stream_valid(p,stride,count,bytes,min_offset)) return false;
+    return (fmt==0x42u && stride==8 && h[27]<=2u) ||
+           (permissive && fmt==0x63u && stride==12);
+}
+/* The 8-byte index layout is an experimental 4xuint16 interpretation. Only
+ * admit it when the vertex header encodes an 8-byte stride and the offsets
+ * agree with the dispatch; never infer an index stream from stride alone. */
+static bool skin_pair_valid(const uint32_t h[32], const uint32_t v[7], unsigned set,
+                            uint32_t count, uint32_t bytes, bool permissive)
+{
+    uint32_t wp=v[4+2*set],ip=v[3+2*set],is=ip&255u;
+    uint32_t wh=h[6+set],ih=h[8+set],fmt=ih&1023u;
+    uint32_t min_offset=permissive && (h[0]&1023u)==0x63u?96u:128u;
+    if ((wh&1023u)!=0x26u || (wh>>10)*8u!=(wp>>8) || (ih>>10)*8u!=(ip>>8) ||
+        !skin_stream_valid(wp,4,count,bytes,min_offset) ||
+        !skin_stream_valid(ip,is,count,bytes,min_offset)) return false;
+    return (is==4 && fmt==0x25u) || (is==16 && fmt==0x8cu) ||
+           (permissive && is==8 && ((fmt>>3)&60u)==8u);
+}
+static uint32_t skin_bone_index(const unsigned char *src, unsigned stride, unsigned lane)
+{
+    if (stride==4) return src[lane];
+    if (stride==8) { uint16_t b; memcpy(&b,src+lane*2u,2); return b&4095u; }
+    uint32_t b; memcpy(&b,src+lane*4u,4); return b&4095u;
 }
 static unsigned skin_job_slot(const struct skin_job *j)
 {
@@ -13977,20 +14018,25 @@ static bool skin_decode_job(struct xbox_command_list *list,uint32_t x,uint32_t y
     if (!obj->name || strcmp(obj->name,"ComputePipelineStateX")) return false;
     const struct xbox_compute_pipeline_state *p=(const void *)obj;
     if (!p->parts[2].data || !p->parts[2].size) return false;
-    /* Size gate avoids hashing hundreds of unrelated shaders on every dispatch. */
-    switch(p->parts[2].size) {case 6272:case 8768:case 9600:case 12608:case 15040:break;default:return false;}
-    uint64_t hash=shader_blob_hash(p->parts[2].data,p->parts[2].size);
-    unsigned influences;
+    const bool permissive=skin_permissive();
+    const size_t shader_size=p->parts[2].size;
+    bool known_size=false;
+    switch(shader_size) {case 6272:case 8768:case 9600:case 12608:case 15040:known_size=true;break;default:break;}
+    /* Try unknown direct-layout programs only in the experimental mode. The
+     * actual descriptor and vertex stream signature must still match. */
+    if(!known_size && (!permissive || shader_size>65536u)) return false;
+    uint64_t hash=known_size?shader_blob_hash(p->parts[2].data,shader_size):0;
+    unsigned influences=0;
+    bool known=true;
     switch(hash) {
     case UINT64_C(0x4690a632f47c5160): influences=4;break;
     case UINT64_C(0x8e2a7a0fbf1bae99): influences=8;break;
-    /* These variants additionally transform auxiliary attributes. Only the
-     * ordinary 4/8-influence base position path is translated here. */
     case UINT64_C(0x4826f3608437e78e):
     case UINT64_C(0x6cc9e302914ef4c0):
-    case UINT64_C(0xaa20b54d7712cd51): influences=0;break;
-    default:return false;
+    case UINT64_C(0xaa20b54d7712cd51): break;
+    default:known=false;break;
     }
+    if(!known && !permissive) return false;
     const struct discovery_root_binding *r=list->graphics.compute;
     if(r[0].kind!=DISCOVERY_ROOT_TABLE || r[1].kind!=DISCOVERY_ROOT_TABLE) return false;
     struct xbox_device *dev=(void *)list->base.parent;
@@ -13998,7 +14044,7 @@ static bool skin_decode_job(struct xbox_command_list *list,uint32_t x,uint32_t y
     uint32_t v[24];
     if(!geometry_debug_read_binding(dev,r[1].address,8,&cb) || cb.encoding!=0x0002403cu || cb.bytes<96 ||
        !native_guest_read(dev,cb.va,v,sizeof(v)) || !v[14] || v[14]>SKIN_MAX_VERTICES ||
-       (uint64_t)x*32u<v[14] || !v[13] ||
+       (uint64_t)x*32u<v[14] || (!known && x!=(v[14]+31u)/32u) || !v[13] ||
        !geometry_debug_read_binding(dev,r[0].address,1,&mat) || mat.stride!=48 || !mat.count ||
        !skin_bindless(list,v[16],&src) || !src.va || src.encoding!=0x31016facu || src.bytes>16u*1024u*1024u ||
        src.va>UINT64_MAX-src.bytes ||
@@ -14006,30 +14052,37 @@ static bool skin_decode_job(struct xbox_command_list *list,uint32_t x,uint32_t y
        !mat.va || mat.va>UINT64_MAX-mat.bytes || remap.va>UINT64_MAX-remap.bytes ||
        v[12]>=remap.count || v[10]>=mat.count || v[11]>=mat.count) goto reject;
     uint32_t h[32];
-    if(src.bytes<sizeof(h) || !native_guest_read(dev,src.va,h,sizeof(h)) || (h[0]&1023u)!=0x42u ||
-       h[27]>2u || (h[0]>>10)*8u!=v[0]>>8 || !skin_stream_valid(v[0],8,v[14],src.bytes)) goto reject;
+    if(src.bytes<sizeof(h) || !native_guest_read(dev,src.va,h,sizeof(h)) ||
+       !skin_position_valid(h,v[0],v[14],(uint32_t)src.bytes,permissive)) goto reject;
+    if(!hash) hash=shader_blob_hash(p->parts[2].data,shader_size);
+    /* Family B uses a separate batched job ABI, not this direct CBV. */
+    if(hash==UINT64_C(0x40e0db31b37693c8)) return false;
     if(hash==UINT64_C(0xaa20b54d7712cd51)) {
-        /* The observed four-weight branch is selected by bit zero being clear. */
+        /* The observed four-weight branch is selected by bit zero being clear.
+         * The other branch has unverified auxiliary/deformation semantics. */
         if(v[23]&1u) goto reject;
         influences=4;
     }
-    if(!influences) influences=(v[5]&&v[6])?8u:4u;
-    /* Verify the stream pairs against the actual vertex header. Some Family A
-     * variants use auxiliary streams at these offsets; do not treat them as bones. */
-    for(unsigned set=0;set<influences/4;set++) {
-        uint32_t wp=v[4+2*set],ip=v[3+2*set];
-        uint32_t wh=h[6+set],ih=h[8+set],is=ip&255u;
-        if((wh&1023u)!=0x26u || (wh>>10)*8u!=(wp>>8) || (ih>>10)*8u!=(ip>>8) ||
-           !((is==4&&(ih&1023u)==0x25u)||(is==16&&(ih&1023u)==0x8cu)) ||
-           !skin_stream_valid(wp,4,v[14],src.bytes) || !skin_stream_valid(ip,is,v[14],src.bytes)) goto reject;
+    if(!influences) {
+        bool second=v[5]&&v[6];
+        if(second && !skin_pair_valid(h,v,1,v[14],(uint32_t)src.bytes,permissive)) {
+            /* Auxiliary stream data is not a second influence set. This is
+             * a position-only approximation; unknown programs must match both. */
+            if(!permissive || !known) goto reject;
+            second=false;
+        }
+        influences=second?8u:4u;
     }
+    for(unsigned set=0;set<influences/4;set++)
+        if(!skin_pair_valid(h,v,set,v[14],(uint32_t)src.bytes,permissive)) goto reject;
+    if(!known) skin_notice(&skin_inferred,"inferred direct layout",hash,v[14]);
     *j=(struct skin_job){.dev=dev,.hash=hash,.vertex=src.va,.remap=remap.va,.matrices=mat.va,
         .allocation=v[13],.palette={v[10],v[11]},.remap_base=v[12],.count=v[14],.input_bytes=(uint32_t)src.bytes,
         .matrix_count=mat.count,.remap_count=remap.count,.influences=influences,.time=hud_now_ns()};
     memcpy(j->stream,v,sizeof(j->stream));
     return true;
 reject:
-    skin_notice(&skin_rejected,"unsupported bindings",hash,0);
+    if(known) skin_notice(&skin_rejected,"unsupported bindings",hash,0);
     return false;
 }
 /* Stage only the active local bone entries. The compute shader looks up the
@@ -14045,36 +14098,42 @@ static struct vulkan_upload_slice skin_record_job(struct vulkan_command_segment 
     float *palette=NULL;
     uint32_t n=j->count, max_bone=0;
     bool used[4096]={false};
-    if(!native_guest_read(j->dev,j->vertex,header,sizeof(header)) ||
-       header[27]>2u || (header[0]&1023u)!=0x42u ||
-       (header[0]>>10)*8u!=j->stream[0]>>8) goto out;
-    for(unsigned k=0;k<3;k++) {
+    const bool permissive=skin_permissive();
+    if(!n || n>SKIN_MAX_VERTICES || (j->influences!=4 && j->influences!=8) ||
+       j->remap_base>=j->remap_count || j->palette[0]>=j->matrix_count || j->palette[1]>=j->matrix_count ||
+       j->input_bytes<sizeof(header) || j->vertex>UINT64_MAX-j->input_bytes ||
+       !native_guest_read(j->dev,j->vertex,header,sizeof(header)) ||
+       !skin_position_valid(header,j->stream[0],n,j->input_bytes,permissive)) goto out;
+    uint32_t position_stride=j->stream[0]&255u;
+    for(unsigned k=0;position_stride==8 && k<3;k++) {
         float b,scale;
         memcpy(&b,header+24+k,4);memcpy(&scale,header+28+k,4);
         if(!isfinite(b)||!isfinite(scale)||scale<0.0f) goto out;
     }
     /* Stage only the streams actually read by the position shader. */
     uint32_t off[7]={0};
-    size_t raw_bytes=(size_t)n*8u;
+    size_t raw_bytes=(size_t)n*position_stride;
     for(unsigned set=0;set<j->influences/4;set++) {
-        uint32_t wp=j->stream[4+2*set],ip=j->stream[3+2*set],is=ip&255u;
-        uint32_t wh=header[6+set],ih=header[8+set];
-        if((wh&1023u)!=0x26u || (wh>>10)*8u!=(wp>>8) || (ih>>10)*8u!=(ip>>8) ||
-           !((is==4&&(ih&1023u)==0x25u)||(is==16&&(ih&1023u)==0x8cu))) goto out;
+        uint32_t is=j->stream[3+2*set]&255u;
+        if(!skin_pair_valid(header,j->stream,set,n,j->input_bytes,permissive)) goto out;
         off[4+2*set]=(uint32_t)raw_bytes;raw_bytes+=(size_t)n*4u;
         off[3+2*set]=(uint32_t)raw_bytes;raw_bytes+=(size_t)n*is;
     }
     src=malloc(raw_bytes);
-    if(!src || !native_guest_read(j->dev,j->vertex+(j->stream[0]>>8),src,(size_t)n*8u)) goto out;
+    if(!src || !native_guest_read(j->dev,j->vertex+(j->stream[0]>>8),src,(size_t)n*position_stride)) goto out;
+    if(position_stride==12) {
+        for(size_t k=0;k<(size_t)n*3u;k++) {
+            float f; memcpy(&f,src+k*4u,4);
+            if(!isfinite(f)||fabsf(f)>1.0e6f) goto out;
+        }
+    }
     for(unsigned set=0;set<j->influences/4;set++) {
         uint32_t w=off[4+2*set],ix=off[3+2*set],is=j->stream[3+2*set]&255u;
         if(!native_guest_read(j->dev,j->vertex+(j->stream[4+2*set]>>8),src+w,(size_t)n*4u)||
            !native_guest_read(j->dev,j->vertex+(j->stream[3+2*set]>>8),src+ix,(size_t)n*is)) goto out;
         for(uint32_t i=0;i<n;i++) for(unsigned k=0;k<4;k++) {
             if(!src[w+i*4u+k]) continue;
-            uint32_t b;
-            if(is==4) b=src[ix+i*4u+k];
-            else {memcpy(&b,src+ix+i*16u+k*4u,4);b&=4095u;}
+            uint32_t b=skin_bone_index(src+ix+(size_t)i*is,is,k);
             if(b>=j->remap_count-j->remap_base) goto out;
             used[b]=true;if(b>max_bone) max_bone=b;
         }
@@ -14100,14 +14159,17 @@ static struct vulkan_upload_slice skin_record_job(struct vulkan_command_segment 
     struct vulkan_upload_slice output=command_segment_upload(segment,(size_t)n*24u);
     if(!input.va || !output.va) goto out;
     uint32_t *h=input.cpu;
-    h[0]=n;h[1]=j->influences;h[2]=prefix;h[3]=2;
+    h[0]=n;h[1]=j->influences;h[2]=prefix;h[3]=position_stride/4u;
+    h[9]=0;h[11]=0;
     for(unsigned s=0;s<j->influences/4;s++) {
         h[4+2*s]=prefix+off[4+2*s]/4u;
         h[5+2*s]=prefix+off[3+2*s]/4u;
         h[9]|=((j->stream[3+2*s]&255u)/4u)<<(8u*s);
     }
-    h[8]=(uint32_t)(prefix+raw_words);h[10]=header[27];
-    memcpy(h+12,header+24,12);memcpy(h+15,header+28,12);
+    h[8]=(uint32_t)(prefix+raw_words);h[10]=position_stride==8?header[27]:2u;
+    if(position_stride==8) {
+        memcpy(h+12,header+24,12);memcpy(h+15,header+28,12);
+    }
     memcpy(h+prefix,src,raw_bytes);memcpy(h+h[8],palette,matrix_words*4u);
     VkDescriptorBufferInfo bi[2];
     if(!buffer_info(segment,input,bi)||!buffer_info(segment,output,bi+1)) goto out;
@@ -14184,8 +14246,19 @@ static struct vulkan_upload_slice skin_mesh_output(struct xbox_command_list *lis
         if(!geometry_debug_read_binding(dev,table,i,&d)||d.encoding!=0x31016facu||d.bytes!=128||
            !native_guest_read(dev,d.va,p,sizeof(p))||!p[21]) continue;
         struct skin_job j={.dev=dev,.vertex=vertex,.allocation=p[21],.palette={p[12],p[13]},.remap_base=p[29]};
-        /* Captured mesh record has two copies of the remap base at +0x74/+0x78. */
-        if(p[29]!=p[30]||!skin_lookup(&j)||j.count<count) continue;
+        /* When the two remap fields differ, accept an exact cached job for
+         * either field, but do not guess if both match distinct jobs. */
+        if(p[29]==p[30]) {
+            if(!skin_lookup(&j)||j.count<count) continue;
+        } else {
+            if(!skin_permissive()) continue;
+            struct skin_job other=j;
+            other.remap_base=p[30];
+            bool a=skin_lookup(&j)&&j.count>=count;
+            bool b=skin_lookup(&other)&&other.count>=count;
+            if(a==b) continue;
+            if(b) j=other;
+        }
         struct vulkan_upload_slice result=skin_segment_result(segment,&j);
         if(result.va) {skin_notice(&skin_matched,"mesh consumer",j.hash,count);return result;}
     }
@@ -14478,7 +14551,8 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
      * constants; the float3 path retains its original layout. */
     size_t packed_header_bytes = packed ? 32u : 0u;
     struct vulkan_upload_slice skinned = {0};
-    if (pos.format == 0x42u && instance_count == 1)
+    if (instance_count == 1 && (pos.format == 0x42u ||
+        (skin_permissive() && pos.format == 0x63u)))
         skinned = skin_mesh_output(list,segment,vertex,slots,mesh.vertex_count);
     if (skinned.va) {
         draw.vb = skinned;
