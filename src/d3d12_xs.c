@@ -27,12 +27,13 @@ struct xbox_command_queue;
 struct vulkan_command_segment;
 struct vulkan_image_backing;
 struct skin_action;
-struct skin_page_ref;
 struct upload_page;
+struct skin_page_ref { struct skin_page_ref *next;struct upload_page *page; };
 struct xbox_device;
 static bool skin_prepare_segment(struct vulkan_command_segment *);
 static void skin_release_segment(struct vulkan_command_segment *);
 static void skin_forget_device(struct xbox_device *);
+static void geo_clear_cache(void);
 /* va is an opaque nonzero token for a mapped upload slice, not a GPU VA. */
 struct vulkan_upload_slice {
     uint64_t va;
@@ -1098,6 +1099,8 @@ struct vulkan_image_backing {
 struct upload_page {
     atomic_uint refs;
     unsigned skin_cache_refs; /* protected by skin_jobs_lock */
+    unsigned geometry_cache_refs; /* protected by geo_gpu_lock */
+    bool geometry_dedicated;
     VkBuffer buffer;
     VkDeviceMemory memory;
     unsigned char *cpu;
@@ -1375,13 +1378,14 @@ static void upload_destroy(struct upload_page *p)
         vkFreeMemory(vulkan.device, p->memory, NULL);
     free(p);
 }
-static struct upload_page *upload_new(size_t n)
+static struct upload_page *upload_new_kind(size_t n,bool geometry)
 {
     struct upload_page *p = calloc(1, sizeof(*p));
     if (!p)
         return NULL;
     atomic_init(&p->refs, 1);
     p->size = n;
+    p->geometry_dedicated=geometry;
     VkBufferCreateInfo b = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = n,
@@ -1393,13 +1397,23 @@ static struct upload_page *upload_new(size_t n)
     if (!VK(vkCreateBuffer(vulkan.device, &b, NULL, &p->buffer)))
         goto fail;
     vkGetBufferMemoryRequirements(vulkan.device, p->buffer, &req);
-    if (!vulkan_allocate_memory(req,
-                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                &p->memory) ||
-        !VK(vkBindBufferMemory(vulkan.device, p->buffer, p->memory, 0)) ||
-        !VK(vkMapMemory(vulkan.device, p->memory, 0, n, 0, (void **)&p->cpu)))
-        goto fail;
+    VkMemoryPropertyFlags visible=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    bool allocated=false;
+    if(geometry) {
+        /* Prefer local memory only when the device exposes a coherent CPU
+         * mapping. No extra copy or queue ownership transition is needed. */
+        for(uint32_t i=0;i<vulkan.memory_properties.memoryTypeCount;i++) {
+            VkMemoryPropertyFlags flags=vulkan.memory_properties.memoryTypes[i].propertyFlags;
+            if((req.memoryTypeBits&(1u<<i)) && (flags&(visible|VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))==(visible|VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+                VkMemoryAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.allocationSize=req.size,.memoryTypeIndex=i};
+                if(vkAllocateMemory(vulkan.device,&ai,NULL,&p->memory)==VK_SUCCESS) {allocated=true;break;}
+                p->memory=VK_NULL_HANDLE;
+            }
+        }
+    }
+    if ((!allocated && !vulkan_allocate_memory(req,visible,&p->memory)) ||
+        !VK(vkBindBufferMemory(vulkan.device,p->buffer,p->memory,0)) ||
+        !VK(vkMapMemory(vulkan.device,p->memory,0,n,0,(void **)&p->cpu))) goto fail;
     return p;
 fail:
     upload_destroy(p);
@@ -1414,7 +1428,7 @@ static void upload_put(struct upload_page *p)
     if (!p || atomic_fetch_sub_explicit(&p->refs, 1, memory_order_acq_rel) != 1)
         return;
     pthread_mutex_lock(&pool_lock);
-    if (p->size <= UPLOAD_CHUNK && pooled_bytes + p->size <= 64u * 1024u * 1024u) {
+    if (!p->geometry_dedicated && p->size <= UPLOAD_CHUNK && pooled_bytes + p->size <= 64u * 1024u * 1024u) {
         p->used = 0;
         p->next = upload_pool;
         upload_pool = p;
@@ -1437,7 +1451,7 @@ static struct upload_page *upload_get(size_t n)
         atomic_store_explicit(&p->refs, 1, memory_order_relaxed);
     }
     pthread_mutex_unlock(&pool_lock);
-    return p ? p : upload_new(n > UPLOAD_CHUNK ? n : UPLOAD_CHUNK);
+    return p ? p : upload_new_kind(n > UPLOAD_CHUNK ? n : UPLOAD_CHUNK,false);
 }
 static void descriptor_put(struct descriptor_page *p)
 {
@@ -2592,6 +2606,10 @@ upload_owner(struct vulkan_command_segment *segment, const void *ptr, size_t *of
                 return p;
             }
         }
+    for(struct skin_page_ref *r=segment->skin_page_refs;r;r=r->next) {
+        uintptr_t b=(uintptr_t)r->page->cpu;
+        if(a>=b && a-b<r->page->size) {*off=a-b;return r->page;}
+    }
     return NULL;
 }
 static bool command_segment_upload_image_region(struct vulkan_command_segment *segment,
@@ -4081,7 +4099,66 @@ struct xbox_page_mapping {
     uint64_t source;
 };
 
-static pthread_mutex_t page_mapping_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t page_mapping_lock = PTHREAD_RWLOCK_INITIALIZER;
+/* Only D3D12-owned mmap ranges participate. Guest supplied memory and XMem
+ * allocations still use fault-checked I/O: a GPU mapping is not a lifetime pin. */
+struct owned_host_range { uintptr_t base; size_t size; };
+static pthread_rwlock_t owned_host_lock = PTHREAD_RWLOCK_INITIALIZER;
+static struct owned_host_range *owned_host_ranges;
+static size_t owned_host_count, owned_host_capacity;
+static size_t owned_host_lower(uintptr_t base)
+{
+    size_t lo=0, hi=owned_host_count;
+    while(lo<hi) { size_t m=lo+(hi-lo)/2; if(owned_host_ranges[m].base<base) lo=m+1; else hi=m; }
+    return lo;
+}
+static void owned_host_register(void *ptr,size_t size)
+{
+    uintptr_t base=(uintptr_t)ptr;
+    if(!base || !size || size>UINTPTR_MAX-base) return;
+    pthread_rwlock_wrlock(&owned_host_lock);
+    size_t i=owned_host_lower(base);
+    if(owned_host_count==owned_host_capacity) {
+        size_t cap=owned_host_capacity?owned_host_capacity*2:64;
+        if(cap<owned_host_capacity || cap>SIZE_MAX/sizeof(*owned_host_ranges)) goto done;
+        void *p=realloc(owned_host_ranges,cap*sizeof(*owned_host_ranges));
+        if(!p) goto done;
+        owned_host_ranges=p;owned_host_capacity=cap;
+    }
+    if((i && owned_host_ranges[i-1].size>base-owned_host_ranges[i-1].base) ||
+       (i<owned_host_count && size>owned_host_ranges[i].base-base)) goto done;
+    memmove(owned_host_ranges+i+1,owned_host_ranges+i,(owned_host_count-i)*sizeof(*owned_host_ranges));
+    owned_host_ranges[i]=(struct owned_host_range){base,size};++owned_host_count;
+done:
+    pthread_rwlock_unlock(&owned_host_lock);
+}
+static void owned_host_unmap(void *ptr,size_t size)
+{
+    pthread_rwlock_wrlock(&owned_host_lock);
+    size_t i=owned_host_lower((uintptr_t)ptr);
+    if(i<owned_host_count && owned_host_ranges[i].base==(uintptr_t)ptr) {
+        --owned_host_count;
+        memmove(owned_host_ranges+i,owned_host_ranges+i+1,(owned_host_count-i)*sizeof(*owned_host_ranges));
+    }
+    munmap(ptr,size);
+    pthread_rwlock_unlock(&owned_host_lock);
+}
+static bool owned_host_read(uint64_t address,void *buffer,size_t size)
+{
+    if(!address || size>UINTPTR_MAX-address) return false;
+    pthread_rwlock_rdlock(&owned_host_lock);
+    size_t i=owned_host_lower((uintptr_t)address);
+    if(i==owned_host_count || owned_host_ranges[i].base!=address) { if(!i) goto miss; --i; }
+    const struct owned_host_range *r=&owned_host_ranges[i];
+    size_t off=(size_t)(address-r->base);
+    if(off>r->size || size>r->size-off) goto miss;
+    memcpy(buffer,(const void *)(uintptr_t)address,size);
+    pthread_rwlock_unlock(&owned_host_lock);
+    return true;
+miss:
+    pthread_rwlock_unlock(&owned_host_lock);
+    return false;
+}
 
 static size_t
 page_mapping_slot(struct xbox_page_mapping *table, size_t capacity, uint64_t destination)
@@ -4137,6 +4214,7 @@ static bool page_mapping_read(void *out, uint64_t address, size_t size)
     if (!address || size > UINT64_MAX - address)
         return false;
 
+    if (owned_host_read(address,out,size)) return true;
     struct iovec local = {out, size};
     struct iovec remote = {(void *)(uintptr_t)address, size};
     return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)size;
@@ -4146,6 +4224,7 @@ static void device_destroy(struct com_object *object)
 {
     struct xbox_device *device = (struct xbox_device *)object;
     skin_forget_device(device);
+    geo_clear_cache();
     free(device->mappings);
     pthread_mutex_destroy(&device->frame_lock);
     pthread_mutex_destroy(&device->resource_lock);
@@ -4265,10 +4344,10 @@ queue_copy_page_mappings_batch_x(struct xbox_command_queue *queue,
         }
     }
 
-    pthread_mutex_lock(&page_mapping_lock);
+    pthread_rwlock_wrlock(&page_mapping_lock);
 
     if (used && !page_mapping_reserve(device, used)) {
-        pthread_mutex_unlock(&page_mapping_lock);
+        pthread_rwlock_unlock(&page_mapping_lock);
         failure = "out of memory growing device map";
         goto fail;
     }
@@ -4289,7 +4368,7 @@ queue_copy_page_mappings_batch_x(struct xbox_command_queue *queue,
     }
 
     size_t total = device->mapping_count;
-    pthread_mutex_unlock(&page_mapping_lock);
+    pthread_rwlock_unlock(&page_mapping_lock);
     fc_mapping(queue, updates, used);
     free(updates);
 
@@ -5401,8 +5480,9 @@ static bool gpu_memory_transfer_locked(
 
         struct iovec local = {bytes, chunk};
         struct iovec remote = {(void *)(uintptr_t)host, chunk};
-        ssize_t result = write ? process_vm_writev(getpid(), &local, 1, &remote, 1, 0)
-                               : process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+        ssize_t result = (!write && owned_host_read(host,bytes,chunk)) ? (ssize_t)chunk :
+            (write ? process_vm_writev(getpid(), &local, 1, &remote, 1, 0)
+                   : process_vm_readv(getpid(), &local, 1, &remote, 1, 0));
         if (result != (ssize_t)chunk) {
             log_err("GPU VA %s failed: guest=0x%llx host=0x%llx size=%zu result=%zd",
                     write ? "write" : "read",
@@ -5441,9 +5521,9 @@ static bool execute_gpu_wait(struct xbox_device *device, const struct deferred_g
 
     for (;;) {
         uint64_t value = 0;
-        pthread_mutex_lock(&page_mapping_lock);
+        pthread_rwlock_rdlock(&page_mapping_lock);
         bool readable = gpu_memory_transfer_locked(device, op->address, &value, op->width, false);
-        pthread_mutex_unlock(&page_mapping_lock);
+        pthread_rwlock_unlock(&page_mapping_lock);
 
         if (!readable) {
             log_warn("GPU wait: inaccessible address=0x%llx", (unsigned long long)op->address);
@@ -5573,9 +5653,9 @@ static bool execute_gpu_write(struct xbox_device *device, const struct deferred_
     if (!write->bulk_kind && write->is_wait)
         return execute_gpu_wait(device, write);
 
-    pthread_mutex_lock(&page_mapping_lock);
+    pthread_rwlock_wrlock(&page_mapping_lock);
     bool result = execute_gpu_write_locked(device, write);
-    pthread_mutex_unlock(&page_mapping_lock);
+    pthread_rwlock_unlock(&page_mapping_lock);
     return result;
 }
 
@@ -7551,7 +7631,7 @@ static void descriptor_heap_destroy(struct com_object *object)
     struct xbox_descriptor_heap *heap = (struct xbox_descriptor_heap *)object;
 
     if (heap->owns_memory && heap->memory != NULL)
-        munmap(heap->memory, heap->memory_size);
+        owned_host_unmap(heap->memory, heap->memory_size);
 }
 
 static uint64_t PE_MS_ABI descriptor_heap_get_cpu_start(struct xbox_descriptor_heap *heap)
@@ -7656,6 +7736,7 @@ device_create_descriptor_heap(struct xbox_device *device,
         }
 
         heap->owns_memory = true;
+        owned_host_register(heap->memory,heap->memory_size);
     }
 
     heap->base.destroy = descriptor_heap_destroy;
@@ -8939,21 +9020,17 @@ static void PE_MS_ABI device_create_raw_srv_x(struct xbox_device *device,
     uint32_t words[8] = {0};
     const char *reason = "missing raw resource or view description";
 
-    if (!page_mapping_read(&description, (uintptr_t)resource_desc, sizeof(description)) ||
-        !page_mapping_read(&raw_view.view, (uintptr_t)view_desc, sizeof(raw_view.view)))
+    struct iovec local[2]={{&description,sizeof(description)},{&raw_view,sizeof(raw_view)}};
+    struct iovec remote[2]={{(void *)resource_desc,sizeof(description)},{(void *)view_desc,sizeof(raw_view)}};
+    if (!resource_desc || !view_desc ||
+        (uintptr_t)resource_desc>UINTPTR_MAX-sizeof(description) ||
+        (uintptr_t)view_desc>UINTPTR_MAX-sizeof(raw_view) ||
+        process_vm_readv(getpid(),local,2,remote,2,0)!=(ssize_t)(sizeof(description)+sizeof(raw_view)))
         goto rejected;
 
     if (!((description.dimension == 1 && raw_view.view.dimension == 1) ||
           (description.dimension == 3 && raw_view.view.dimension == 4))) {
         reason = "unverified raw SRV dimension";
-        goto rejected;
-    }
-
-    if ((uintptr_t)view_desc > UINTPTR_MAX - offsetof(struct d3d12_raw_srv_desc_x, gpu_address) ||
-        !page_mapping_read(&raw_view.gpu_address,
-                           (uintptr_t)view_desc + offsetof(struct d3d12_raw_srv_desc_x, gpu_address),
-                           sizeof(raw_view.gpu_address))) {
-        reason = "missing raw SRV GPU address";
         goto rejected;
     }
 
@@ -9640,7 +9717,7 @@ static void committed_resource_destroy(struct com_object *object)
     if (resource->release_display_memory != NULL)
         resource->release_display_memory(resource->owned_mapping, DISPLAY_XMEM_ATTRIBUTES);
     else
-        munmap(resource->owned_mapping, resource->owned_length);
+        owned_host_unmap(resource->owned_mapping, resource->owned_length);
 }
 
 static int32_t create_committed_storage(struct xbox_device *device,
@@ -9704,6 +9781,7 @@ static int32_t create_committed_storage(struct xbox_device *device,
     resource->owned_size = info.size;
     resource->release_display_memory = hooks != NULL ? hooks->release : NULL;
     resource->base.destroy = committed_resource_destroy;
+    if (!hooks) owned_host_register(mapping,length);
     log_info("D3D12 committed resource %p, format %u, %llu estimated bytes, backing %p (%s)",
              *out,
              desc->format,
@@ -12300,9 +12378,9 @@ static bool find_texture_resource(struct xbox_device *device, uint64_t address,
 
 static bool native_guest_read(void *ctx, uint64_t va, void *dst, size_t n)
 {
-    pthread_mutex_lock(&page_mapping_lock);
+    pthread_rwlock_rdlock(&page_mapping_lock);
     bool ok = gpu_memory_transfer_locked(ctx, va, dst, n, false);
-    pthread_mutex_unlock(&page_mapping_lock);
+    pthread_rwlock_unlock(&page_mapping_lock);
     return ok;
 }
 static void native_skip(unsigned shader, const char *why)
@@ -13750,6 +13828,54 @@ struct geometry_debug_binding {
     uint32_t encoding, stride, count;
 };
 
+struct native_read_range { uint64_t va; void *dst; size_t bytes; };
+/* Read only requested ranges. One shared map lock and a bounded gather syscall
+ * per group, including noncontiguous palettes. No reads into Vulkan mappings. */
+static bool native_guest_gather(struct xbox_device *dev,const struct native_read_range *ranges,size_t count)
+{
+    enum { BATCH=256 };
+    struct iovec local[BATCH], remote[BATCH];
+    unsigned n=0;size_t total=0;bool ok=false;
+    if(!dev) return false;
+    pthread_rwlock_rdlock(&page_mapping_lock);
+    for(size_t i=0;i<count;i++) {
+        uint64_t va=ranges[i].va;unsigned char *dst=ranges[i].dst;size_t left=ranges[i].bytes;
+        if(!va || left>UINT64_MAX-va) goto done;
+        while(left) {
+            uint64_t page=va&~(XBOX_GPU_PAGE_SIZE-1),off=va-page,host=va;
+            size_t chunk=(size_t)(XBOX_GPU_PAGE_SIZE-off);if(chunk>left) chunk=left;
+            if(dev->mapping_capacity) {
+                size_t slot=page_mapping_slot(dev->mappings,dev->mapping_capacity,page);
+                const struct xbox_page_mapping *e=&dev->mappings[slot];
+                if(e->destination==page) { if(!e->source || e->source>UINT64_MAX-off) goto done; host=e->source+off; }
+            }
+            if(chunk>UINT64_MAX-host) goto done;
+            if(!owned_host_read(host,dst,chunk)) {
+                if(n && (uintptr_t)local[n-1].iov_base+local[n-1].iov_len==(uintptr_t)dst &&
+                   (uintptr_t)remote[n-1].iov_base+remote[n-1].iov_len==host) {
+                    local[n-1].iov_len+=chunk;remote[n-1].iov_len+=chunk;
+                } else {local[n]=(struct iovec){dst,chunk};remote[n]=(struct iovec){(void *)(uintptr_t)host,chunk};++n;}
+                total+=chunk;
+                if(n==BATCH) {
+                    if(process_vm_readv(getpid(),local,n,remote,n,0)!=(ssize_t)total) goto done;
+                    n=0;total=0;
+                }
+            }
+            va+=chunk;dst+=chunk;left-=chunk;
+        }
+    }
+    ok=!n || process_vm_readv(getpid(),local,n,remote,n,0)==(ssize_t)total;
+done:
+    pthread_rwlock_unlock(&page_mapping_lock);
+    return ok;
+}
+static void geometry_debug_decode_binding(const uint32_t words[8],struct geometry_debug_binding *out)
+{
+    out->va=words[0]|((uint64_t)(words[1]&0xffffu)<<32);
+    unsigned stride=(words[1]>>16)&0x3fffu;
+    out->bytes=(size_t)words[2]*(stride?stride:1u);
+    out->encoding=words[3];out->stride=stride;out->count=words[2];
+}
 static bool geometry_debug_read_binding(struct xbox_device *dev, uint64_t table,
                                         unsigned slot, struct geometry_debug_binding *out)
 {
@@ -13759,12 +13885,7 @@ static bool geometry_debug_read_binding(struct xbox_device *dev, uint64_t table,
         (!page_mapping_read(words, table + offset, sizeof(words)) &&
          !native_guest_read(dev, table + offset, words, sizeof(words))))
         return false;
-    out->va = words[0] | ((uint64_t)(words[1] & 0xffffu) << 32);
-    unsigned stride = (words[1] >> 16) & 0x3fffu;
-    out->bytes = (size_t)words[2] * (stride ? stride : 1u);
-    out->encoding = words[3];
-    out->stride = stride;
-    out->count = words[2];
+    geometry_debug_decode_binding(words,out);
     return true;
 }
 
@@ -13890,6 +14011,17 @@ static void geometry_debug_skip(enum hud_reject_kind kind)
  * backing heap and any subsequent bound root table. This is a heuristic,
  * not a general Xbox root-signature parser. */
 #define GEOMETRY_DEBUG_SCAN_SLOTS 16u
+static void geometry_debug_read_table(struct xbox_device *dev,uint64_t table,unsigned slots,
+                                      struct geometry_debug_binding *out,bool *valid)
+{
+    uint32_t words[GEOMETRY_DEBUG_SCAN_SLOTS][8];
+    if(slots>GEOMETRY_DEBUG_SCAN_SLOTS) slots=GEOMETRY_DEBUG_SCAN_SLOTS;
+    if(!slots) return;
+    size_t bytes=slots*sizeof(words[0]);
+    if(table && page_mapping_read(words,table,bytes)) {
+        for(unsigned i=0;i<slots;i++) {geometry_debug_decode_binding(words[i],out+i);valid[i]=true;}
+    } else for(unsigned i=0;i<slots;i++) valid[i]=geometry_debug_read_binding(dev,table,i,out+i);
+}
 static unsigned geometry_debug_table_slots(const struct xbox_command_list *list, uint64_t table)
 {
     for (unsigned i = 0; i < list->descriptor_heap_count && i < 2; ++i) {
@@ -13942,7 +14074,9 @@ static bool geometry_debug_relaxed_layout(const struct geometry_debug_binding *d
  * Family A bindings are captured at recording; producer execution, palette
  * staging and exact consumer resolution happen in guest queue submission order.
  * Each producer runs once and its native position buffer is retained until its
- * consumers retire. This is NOT the original guest UAV format or Family B ABI. */
+ * consumers retire. Family B uses a separate captured batched position ABI.
+ * Neither path reproduces the original guest orientation UAV. */
+#define SKIN_FAMILY_B_HASH UINT64_C(0x40e0db31b37693c8)
 #define SKIN_MAX_VERTICES 65536u
 #define SKIN_CACHE_SIZE 8192u
 struct skin_job {
@@ -13950,6 +14084,7 @@ struct skin_job {
     uint64_t hash, vertex, remap, matrices;
     uint32_t allocation, palette[2], remap_base, count, input_bytes;
     uint32_t matrix_count, remap_count, stream[7], influences;
+    uint32_t bone_bias; /* Family B: float-to-uint job word at 0x74 */
 };
 struct skin_result {
     struct skin_job job;
@@ -13971,10 +14106,6 @@ struct skin_action {
     struct vulkan_upload_slice output, indirect;
     VkDrawIndexedIndirectCommand draw;
     uint64_t triangles;
-};
-struct skin_page_ref {
-    struct skin_page_ref *next;
-    struct upload_page *page;
 };
 #define SKIN_CACHE_BYTES (128u * 1024u * 1024u)
 static struct skin_result skin_jobs[SKIN_CACHE_SIZE];
@@ -14096,6 +14227,46 @@ static uint32_t skin_bone_index(const unsigned char *src, unsigned stride, unsig
     if (stride==4) return src[lane];
     if (stride==8) { uint16_t b; memcpy(&b,src+lane*2u,2); return b&4095u; }
     uint32_t b; memcpy(&b,src+lane*4u,4); return b&4095u;
+}
+/* Family B, original ISA 0x64..0xd0: scan 176-byte records selected
+ * by root constants 0/1. This decoder handles the bit-1-clear position
+ * path (0x150..0x168, 0x18e8..0x1900): no remap/auxiliary deformation.
+ * Matrix base is record+0x38, and a float bone bias at +0x74 is added
+ * before masking to 12 bits. The shader writes only the current position. */
+static bool skin_b_decode_record(struct xbox_device *dev, const uint32_t w[44],
+                                 uint64_t lanes, const struct geometry_debug_binding *src,
+                                 const struct geometry_debug_binding *mat,
+                                 const uint32_t h[32], struct skin_job *j)
+{
+    uint32_t n=w[17];
+    if(!n || n>SKIN_MAX_VERTICES || (uint64_t)w[16]+n>lanes ||
+       !src->va || src->encoding!=0x31016facu || src->bytes<128 ||
+       src->bytes>16u*1024u*1024u || src->va>UINT64_MAX-src->bytes ||
+       !mat->va || mat->stride!=48 || w[14]>=mat->count ||
+       mat->va>UINT64_MAX-mat->bytes) return false;
+    uint32_t stream[7]={0};
+    /* Original record offsets: position +0, index0 +24, weight0 +32,
+     * index1 +40, weight1 +48. Normal at +8 is not read by this preview. */
+    const unsigned field[5]={0,6,8,10,12}, dst[5]={0,3,4,5,6};
+    bool second=w[11]!=0;
+    if(!w[7] || w[9]!=4 || (second && w[13]!=4) ||
+       (!second && w[13]!=0)) return false;
+    for(unsigned k=0;k<(second?5u:3u);k++) {
+        unsigned f=field[k];
+        if(w[f]>0xffffffu || w[f+1]>255u) return false;
+        stream[dst[k]]=(w[f]<<8)|w[f+1];
+    }
+    if(!skin_position_valid(h,stream[0],n,(uint32_t)src->bytes,true)) return false;
+    for(unsigned k=0;k<(second?2u:1u);k++)
+        if(!skin_pair_valid(h,stream,k,n,(uint32_t)src->bytes,true)) return false;
+    float bias;memcpy(&bias,w+29,4);
+    if(!isfinite(bias) || bias<0.0f || (double)bias>=4294967296.0) return false;
+    *j=(struct skin_job){.dev=dev,.hash=SKIN_FAMILY_B_HASH,.vertex=src->va,
+        .matrices=mat->va,.allocation=0,.palette={w[14],0},.remap_base=UINT32_MAX,
+        .count=n,.input_bytes=(uint32_t)src->bytes,.matrix_count=mat->count,
+        .influences=second?8u:4u,.bone_bias=(uint32_t)bias};
+    memcpy(j->stream,stream,sizeof(stream));
+    return true;
 }
 static unsigned skin_job_slot(const struct skin_job *j)
 {
@@ -14290,6 +14461,47 @@ reject:
     if(known) skin_notice(&skin_rejected,"unsupported bindings",hash,0);
     return false;
 }
+/* Gather consecutive active palette indices once, then scatter them back to
+ * the shader's unchanged compact layout. Duplicate remaps read only once;
+ * unused gaps and unmapped pages are never touched. */
+static bool skin_read_palette(const struct skin_job *j,const bool used[4096],unsigned max_bone,
+                              const uint16_t remap[4096],float *palette)
+{
+    const bool family_b=j->hash==SKIN_FAMILY_B_HASH;
+    unsigned palettes=family_b?1u:2u,unique=0;
+    bool wanted[4096]={false};uint16_t indices[4096],compact[4096];
+    if(max_bone>=4096 || j->palette[0]>=j->matrix_count ||
+       (!family_b && j->palette[1]>=j->matrix_count)) return false;
+    for(unsigned b=0;b<=max_bone;b++) if(used[b]) {
+        unsigned r=family_b?(b+j->bone_bias)&4095u:remap[b]&4095u;
+        for(unsigned t=0;t<palettes;t++) if(r>=j->matrix_count-j->palette[t]) return false;
+        indices[b]=(uint16_t)r;
+        if(!wanted[r]) {wanted[r]=true;++unique;}
+    }
+    if(!unique) return true;
+    float *scratch=malloc((size_t)unique*palettes*48u);
+    struct native_read_range *reads=malloc((size_t)unique*palettes*sizeof(*reads));
+    if(!scratch || !reads) {free(scratch);free(reads);return false;}
+    unsigned cursor=0,nreads=0;
+    for(unsigned r=0;r<4096;) {
+        if(!wanted[r]) {++r;continue;}
+        unsigned first=r,off=cursor;
+        do {compact[r++]=(uint16_t)cursor++;} while(r<4096 && wanted[r]);
+        for(unsigned t=0;t<palettes;t++)
+            reads[nreads++]=(struct native_read_range){j->matrices+((uint64_t)j->palette[t]+first)*48u,
+                 scratch+((size_t)t*unique+off)*12u,(size_t)(r-first)*48u};
+    }
+    bool ok=native_guest_gather(j->dev,reads,nreads);
+    if(ok) for(unsigned b=0;b<=max_bone;b++) if(used[b]) {
+        for(unsigned t=0;t<palettes;t++) {
+            float *m=scratch+((size_t)t*unique+compact[indices[b]])*12u;
+            for(unsigned k=0;k<12;k++) if(!isfinite(m[k])||fabsf(m[k])>1.0e5f) {ok=false;goto done;}
+            memcpy(palette+b*24u+t*12u,m,48);
+        }
+    }
+done:
+    free(reads);free(scratch);return ok;
+}
 /* Stage only the active local bone entries. The compute shader looks up the
  * compact table using the original packed vertex bone indices. No CPU vertex
  * transformation; both position streams are written by vkCmdDispatch. */
@@ -14303,9 +14515,11 @@ static struct vulkan_upload_slice skin_record_job(struct vulkan_command_segment 
     float *palette=NULL;
     uint32_t n=j->count, max_bone=0;
     bool used[4096]={false};
-    const bool permissive=skin_permissive();
+    const bool family_b=j->hash==SKIN_FAMILY_B_HASH;
+    const bool permissive=family_b || skin_permissive();
     if(!n || n>SKIN_MAX_VERTICES || (j->influences!=4 && j->influences!=8) ||
-       j->remap_base>=j->remap_count || j->palette[0]>=j->matrix_count || j->palette[1]>=j->matrix_count ||
+       (!family_b && (j->remap_base>=j->remap_count || j->palette[1]>=j->matrix_count)) ||
+       j->palette[0]>=j->matrix_count ||
        j->input_bytes<sizeof(header) || j->vertex>UINT64_MAX-j->input_bytes ||
        !native_guest_read(j->dev,j->vertex,header,sizeof(header)) ||
        !skin_position_valid(header,j->stream[0],n,j->input_bytes,permissive)) goto out;
@@ -14325,7 +14539,14 @@ static struct vulkan_upload_slice skin_record_job(struct vulkan_command_segment 
         off[3+2*set]=(uint32_t)raw_bytes;raw_bytes+=(size_t)n*is;
     }
     src=malloc(raw_bytes);
-    if(!src || !native_guest_read(j->dev,j->vertex+(j->stream[0]>>8),src,(size_t)n*position_stride)) goto out;
+    if(!src) goto out;
+    struct native_read_range streams[5]={{j->vertex+(j->stream[0]>>8),src,(size_t)n*position_stride}};
+    unsigned nstreams=1;
+    for(unsigned set=0;set<j->influences/4;set++) {
+        streams[nstreams++]=(struct native_read_range){j->vertex+(j->stream[4+2*set]>>8),src+off[4+2*set],(size_t)n*4u};
+        streams[nstreams++]=(struct native_read_range){j->vertex+(j->stream[3+2*set]>>8),src+off[3+2*set],(size_t)n*(j->stream[3+2*set]&255u)};
+    }
+    if(!native_guest_gather(j->dev,streams,nstreams)) goto out;
     if(position_stride==12) {
         for(size_t k=0;k<(size_t)n*3u;k++) {
             float f; memcpy(&f,src+k*4u,4);
@@ -14334,38 +14555,37 @@ static struct vulkan_upload_slice skin_record_job(struct vulkan_command_segment 
     }
     for(unsigned set=0;set<j->influences/4;set++) {
         uint32_t w=off[4+2*set],ix=off[3+2*set],is=j->stream[3+2*set]&255u;
-        if(!native_guest_read(j->dev,j->vertex+(j->stream[4+2*set]>>8),src+w,(size_t)n*4u)||
-           !native_guest_read(j->dev,j->vertex+(j->stream[3+2*set]>>8),src+ix,(size_t)n*is)) goto out;
-        for(uint32_t i=0;i<n;i++) for(unsigned k=0;k<4;k++) {
+        if(!family_b) for(uint32_t i=0;i<n;i++) for(unsigned k=0;k<4;k++) {
             if(!src[w+i*4u+k]) continue;
             uint32_t b=skin_bone_index(src+ix+(size_t)i*is,is,k);
             if(b>=j->remap_count-j->remap_base) goto out;
             used[b]=true;if(b>max_bone) max_bone=b;
         }
     }
+    /* Family B loads the first index even for a zero first weight; a zero
+     * later weight terminates the nested ISA branches. Do not fetch matrices
+     * for the unexecuted tail of the influence chain. */
+    if(family_b) for(uint32_t i=0;i<n;i++) for(unsigned k=0;k<j->influences;k++) {
+        unsigned set=k/4u,lane=k%4u,is=j->stream[3+2*set]&255u;
+        if(k && !src[off[4+2*set]+i*4u+lane]) break;
+        uint32_t b=skin_bone_index(src+off[3+2*set]+(size_t)i*is,is,lane);
+        used[b]=true;if(b>max_bone) max_bone=b;
+    }
     size_t matrix_words=(size_t)(max_bone+1u)*24u;
     palette=calloc(matrix_words,sizeof(float));
     if(!palette) goto out;
     uint16_t remap[4096];
-    if(!native_guest_read(j->dev,j->remap+(uint64_t)j->remap_base*2u,remap,(max_bone+1u)*2u)) goto out;
-    for(unsigned b=0;b<=max_bone;b++) if(used[b]) {
-        uint32_t r=remap[b]&4095u;
-        for(unsigned t=0;t<2;t++) {
-            if(r>=j->matrix_count-j->palette[t]) goto out;
-            float *m=palette+b*24u+t*12u;
-            if(!native_guest_read(j->dev,j->matrices+(uint64_t)(j->palette[t]+r)*48u,m,48)) goto out;
-            for(unsigned k=0;k<12;k++) if(!isfinite(m[k])||fabsf(m[k])>1.0e5f) goto out;
-        }
-    }
+    if(!family_b && !native_guest_read(j->dev,j->remap+(uint64_t)j->remap_base*2u,remap,(max_bone+1u)*2u)) goto out;
+    if(!skin_read_palette(j,used,max_bone,remap,palette)) goto out;
     /* One input SSBO and one output SSBO fit the existing descriptor allocator.
      * Raw source and compact matrices are independent aligned word ranges. */
     size_t raw_words=raw_bytes/4u, prefix=20u;
     struct vulkan_upload_slice input=command_segment_upload(segment,(prefix+raw_words+matrix_words)*4u);
-    struct vulkan_upload_slice output=command_segment_upload_from(segment,&segment->skin_uploads,(size_t)n*24u);
+    struct vulkan_upload_slice output=command_segment_upload_from(segment,&segment->skin_uploads,(size_t)n*(family_b?12u:24u));
     if(!input.va || !output.va) goto out;
     uint32_t *h=input.cpu;
     h[0]=n;h[1]=j->influences;h[2]=prefix;h[3]=position_stride/4u;
-    h[9]=0;h[11]=0;
+    h[9]=0;h[11]=family_b?1u:0u;
     for(unsigned s=0;s<j->influences/4;s++) {
         h[4+2*s]=prefix+off[4+2*s]/4u;
         h[5+2*s]=prefix+off[3+2*s]/4u;
@@ -14413,10 +14633,8 @@ out:
 }
 /* Capture validated producer metadata in command-list order, not globally in
  * CPU recording order. No native compute is recorded until queue submission. */
-static bool command_list_record_skin_compute(struct xbox_command_list *list,uint32_t x,uint32_t y,uint32_t z)
+static bool skin_record_producer(struct xbox_command_list *list,const struct skin_job *j)
 {
-    struct skin_job j;
-    if(!skin_decode_job(list,x,y,z,&j)) return false;
     /* Keep producer-only runs separate from normal native commands. This
      * preserves their position relative to draws/copies and deferred writes. */
     struct vulkan_command_segment *segment=NULL;
@@ -14434,10 +14652,59 @@ static bool command_list_record_skin_compute(struct xbox_command_list *list,uint
     struct skin_action *a=calloc(1,sizeof(*a));
     if (!a) return false;
     a->producer=true;
-    a->job=j;
+    a->job=*j;
     segment->skin_producer_only=true;
     skin_append_action(segment,a);
     return true;
+}
+/* Root 0 slot 14 = structured job table (ISA 0x1c0), slot 1 =
+ * 48-byte matrix table (ISA 0x20). Root 2 supplies start/count/flags.
+ * Only the verified flags==1 path is enabled. Other flags may select the
+ * remap/extra deformation branch and must not run this position shader. */
+static bool skin_record_family_b(struct xbox_command_list *list,uint32_t x,uint32_t y,uint32_t z)
+{
+    const struct discovery_root_binding *r=list->graphics.compute;
+    struct xbox_device *dev=(void *)list->base.parent;
+    struct geometry_debug_binding table,mat;
+    uint32_t start=r[2].constants[0], count=r[2].constants[1];
+    if(!x || y!=1 || z!=1 || r[0].kind!=DISCOVERY_ROOT_TABLE ||
+       r[2].kind!=DISCOVERY_ROOT_CONSTANTS || (r[2].constant_mask&7u)!=7u ||
+       r[2].constants[2]!=1u || !count || count>SKIN_MAX_VERTICES ||
+       !geometry_debug_read_binding(dev,r[0].address,14,&table) || table.stride!=176 ||
+       !table.va || table.va>UINT64_MAX-table.bytes || start>=table.count || count>table.count-start ||
+       !geometry_debug_read_binding(dev,r[0].address,1,&mat) || mat.stride!=48) {
+        skin_notice(&skin_rejected,"Family B unsupported dispatch",SKIN_FAMILY_B_HASH,0);return false;
+    }
+    uint64_t lanes=(uint64_t)x*32u, end=0;
+    bool recorded=false;
+    /* A record corresponds to one complete mesh. The original dispatch may
+     * end in spare lanes; those lanes are ignored (ISA 0xcc). */
+    for(uint32_t i=0;i<count;i++) {
+        uint32_t w[44],h[32];struct geometry_debug_binding src;struct skin_job j;
+        if(!native_guest_read(dev,table.va+(uint64_t)(start+i)*176u,w,sizeof(w))) break;
+        if(w[16]<end || (uint64_t)w[16]+w[17]>lanes) break;
+        end=(uint64_t)w[16]+w[17];
+        if(!skin_bindless(list,w[18],&src) || !src.va || src.bytes<sizeof(h) ||
+           !native_guest_read(dev,src.va,h,sizeof(h)) ||
+           !skin_b_decode_record(dev,w,lanes,&src,&mat,h,&j)) {
+            skin_notice(&skin_rejected,"Family B unsupported job",SKIN_FAMILY_B_HASH,w[17]);continue;
+        }
+        if(skin_record_producer(list,&j)) recorded=true;
+    }
+    return recorded;
+}
+static bool command_list_record_skin_compute(struct xbox_command_list *list,uint32_t x,uint32_t y,uint32_t z)
+{
+    const struct com_object *obj=list->pipeline_state;
+    if(skin_enabled() && !list->closed && (list->desc.type==0 || list->desc.type==2) &&
+       obj && obj->name && !strcmp(obj->name,"ComputePipelineStateX")) {
+        const struct xbox_compute_pipeline_state *p=(const void *)list->pipeline_state;
+        if(p->parts[2].data && p->parts[2].size==7488 &&
+           shader_blob_hash(p->parts[2].data,7488)==SKIN_FAMILY_B_HASH)
+            return skin_record_family_b(list,x,y,z);
+    }
+    struct skin_job j;
+    return skin_decode_job(list,x,y,z,&j) && skin_record_producer(list,&j);
 }
 /* The vertex header is the source of the weight/index stream declaration.
  * Do not turn a rejected skinned draw into a static rest-pose draw. */
@@ -14464,10 +14731,15 @@ static void skin_missing_notice(const struct skin_action *a, const char *why)
  * In particular, words 12 and 13 are translation in a model matrix, but
  * palette indices in a skin record. Keep the bounded root-table candidates
  * captured for this draw, and resolve them uniquely in submission order. */
+static bool skin_b_draw_metadata(const uint32_t p[32])
+{
+    return !p[21] && p[29]==UINT32_MAX && p[30]==UINT32_MAX &&
+           p[22]==1u && p[23]==5u && p[26]==4u;
+}
 static struct skin_action *skin_mesh_consumer(struct xbox_command_list *list,
                                                struct vulkan_command_segment *segment,
                                                uint64_t vertex,uint64_t model_va,
-                                               uint64_t table,unsigned slots,
+                                               const struct geometry_debug_binding *bindings,const bool *valid,unsigned slots,
                                                uint32_t count,
                                                struct vulkan_draw_parameters *draw)
 {
@@ -14480,12 +14752,20 @@ static struct skin_action *skin_mesh_consumer(struct xbox_command_list *list,
     }
     if(slots>GEOMETRY_DEBUG_SCAN_SLOTS) slots=GEOMETRY_DEBUG_SCAN_SLOTS;
     for(unsigned i=0;i<slots;i++) {
-        struct geometry_debug_binding d;
+        struct geometry_debug_binding d=bindings[i];
         uint32_t p[32];
-        if(!geometry_debug_read_binding(a->job.dev,table,i,&d) ||
+        if(!valid[i] ||
             d.encoding!=0x31016facu || d.bytes!=sizeof(p) || !d.va ||
-            !native_guest_read(a->job.dev,d.va,p,sizeof(p)) || !p[21]) continue;
-        a->keys[a->key_count++]=(struct skin_draw_key){.descriptor=d.va,
+            !native_guest_read(a->job.dev,d.va,p,sizeof(p))) continue;
+        /* All six captured Family B consumers use the current palette at
+         * word 12, allocation zero, and both remap sentinels. B writes only
+         * current positions, so the prior palette is not part of its key.
+         * A producers require a nonzero allocation: these keys cannot alias. */
+        if(!p[21]) {
+            if(!skin_b_draw_metadata(p)) continue;
+            a->keys[a->key_count++]=(struct skin_draw_key){.descriptor=d.va,
+                .allocation=0,.palette={p[12],0},.remap={UINT32_MAX,UINT32_MAX}};
+        } else a->keys[a->key_count++]=(struct skin_draw_key){.descriptor=d.va,
             .allocation=p[21],.palette={p[12],p[13]},.remap={p[29],p[30]}};
     }
     if(!a->key_count) {
@@ -14598,6 +14878,171 @@ static bool skin_prepare_segment(struct vulkan_command_segment *segment)
     return true;
 }
 
+/* The preview has no immutable-resource contract. Always read original bytes;
+ * cached topology is reused only after an exact content comparison. */
+#define GEO_TOPO_SLOTS 1024u
+#define GEO_TOPO_BUDGET (32u*1024u*1024u)
+struct geo_topo_entry {
+    uint64_t va,stamp;size_t bytes;
+    uint32_t groups,vertex_count,index_count;
+    unsigned char *raw;uint32_t *indices;
+};
+static struct geo_topo_entry geo_topo[GEO_TOPO_SLOTS];
+static size_t geo_topo_bytes;
+static uint64_t geo_topo_clock;
+static pthread_mutex_t geo_topo_lock=PTHREAD_MUTEX_INITIALIZER;
+static unsigned geo_cache_slot(uint64_t va,size_t bytes,unsigned kind,unsigned mask)
+{
+    uint64_t h=va^((uint64_t)bytes<<17)^((uint64_t)kind<<39);
+    h^=h>>33;h*=UINT64_C(0xff51afd7ed558ccd);h^=h>>33;
+    return (unsigned)h&mask;
+}
+static void geo_topo_drop(struct geo_topo_entry *e)
+{
+    if(!e->raw) return;
+    geo_topo_bytes-=e->bytes+(size_t)e->index_count*4u;
+    free(e->raw);free(e->indices);memset(e,0,sizeof(*e));
+}
+static bool geo_topology(uint64_t va,const unsigned char *raw,size_t bytes,uint32_t groups,struct rage_debug_mesh *mesh)
+{
+    unsigned slot=geo_cache_slot(va,bytes,groups,GEO_TOPO_SLOTS-1u),victim=slot;
+    pthread_mutex_lock(&geo_topo_lock);
+    for(unsigned i=0;i<4;i++) {
+        unsigned k=(slot+i)&(GEO_TOPO_SLOTS-1u);struct geo_topo_entry *e=&geo_topo[k];
+        if(e->raw && e->va==va && e->bytes==bytes && e->groups==groups && !memcmp(e->raw,raw,bytes)) {
+            uint32_t *indices=malloc((size_t)e->index_count*4u);
+            if(indices) {
+                memcpy(indices,e->indices,(size_t)e->index_count*4u);
+                mesh->indices=indices;mesh->index_count=e->index_count;mesh->vertex_count=e->vertex_count;
+                e->stamp=++geo_topo_clock;
+                pthread_mutex_unlock(&geo_topo_lock);return true;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&geo_topo_lock);
+    if(!rage_debug_topology(raw,bytes,groups,mesh)) return false;
+    size_t ib=(size_t)mesh->index_count*4u,cost=bytes+ib;
+    if(cost>GEO_TOPO_BUDGET) return true;
+    unsigned char *copy=malloc(bytes);uint32_t *indices=malloc(ib);
+    if(!copy||!indices) {free(copy);free(indices);return true;}
+    memcpy(copy,raw,bytes);memcpy(indices,mesh->indices,ib);
+    pthread_mutex_lock(&geo_topo_lock);
+    for(unsigned i=0;i<4;i++) {
+        unsigned k=(slot+i)&(GEO_TOPO_SLOTS-1u);
+        if(!geo_topo[k].raw || geo_topo[k].stamp<geo_topo[victim].stamp) victim=k;
+        if(!geo_topo[k].raw) break;
+    }
+    geo_topo_drop(&geo_topo[victim]);
+    while(cost>GEO_TOPO_BUDGET-geo_topo_bytes) {
+        unsigned oldest=GEO_TOPO_SLOTS;
+        for(unsigned i=0;i<GEO_TOPO_SLOTS;i++) if(geo_topo[i].raw &&
+            (oldest==GEO_TOPO_SLOTS || geo_topo[i].stamp<geo_topo[oldest].stamp)) oldest=i;
+        if(oldest==GEO_TOPO_SLOTS) break;
+        geo_topo_drop(&geo_topo[oldest]);
+    }
+    geo_topo[victim]=(struct geo_topo_entry){va,++geo_topo_clock,bytes,groups,mesh->vertex_count,mesh->index_count,copy,indices};
+    geo_topo_bytes+=cost;
+    pthread_mutex_unlock(&geo_topo_lock);
+    return true;
+}
+/* Content-validated reusable Vulkan buffers. Cache references and segment
+ * references are separate; eviction never overwrites an in-flight slice. */
+#define GEO_GPU_SLOTS 4096u
+#define GEO_GPU_BUDGET (64u*1024u*1024u)
+#define GEO_GPU_HOST_BUDGET (32u*1024u*1024u)
+struct geo_gpu_entry {
+    uint64_t key,stamp;unsigned kind;size_t bytes;
+    unsigned char *copy;struct upload_page *page;size_t offset;
+};
+static struct geo_gpu_entry geo_gpu[GEO_GPU_SLOTS];
+static pthread_mutex_t geo_gpu_lock=PTHREAD_MUTEX_INITIALIZER;
+static struct upload_page *geo_gpu_arena;
+static size_t geo_gpu_bytes,geo_gpu_host_bytes;
+static uint64_t geo_gpu_clock;
+static void geo_gpu_ref(struct upload_page *p)
+{
+    if(!p->geometry_cache_refs++) geo_gpu_bytes+=p->size;
+    upload_retain(p);
+}
+static void geo_gpu_unref(struct upload_page *p)
+{
+    if(!--p->geometry_cache_refs) geo_gpu_bytes-=p->size;
+    upload_put(p);
+}
+static void geo_gpu_drop(struct geo_gpu_entry *e)
+{
+    if(!e->page) return;
+    geo_gpu_host_bytes-=e->bytes;free(e->copy);geo_gpu_unref(e->page);memset(e,0,sizeof(*e));
+}
+static bool geo_gpu_evict(void)
+{
+    unsigned oldest=GEO_GPU_SLOTS;
+    for(unsigned i=0;i<GEO_GPU_SLOTS;i++) if(geo_gpu[i].page &&
+        (oldest==GEO_GPU_SLOTS || geo_gpu[i].stamp<geo_gpu[oldest].stamp)) oldest=i;
+    if(oldest==GEO_GPU_SLOTS) return false;
+    geo_gpu_drop(&geo_gpu[oldest]);return true;
+}
+static struct vulkan_upload_slice geo_cached_upload(struct vulkan_command_segment *segment,
+    uint64_t key,unsigned kind,const void *data,size_t bytes)
+{
+    struct vulkan_upload_slice result={0};
+    if(!segment || segment->closed || !bytes || bytes>MAX_IMAGE_BYTES ||
+       bytes>vulkan.physical_properties.limits.maxStorageBufferRange) return result;
+    size_t a=vulkan.physical_properties.limits.minStorageBufferOffsetAlignment;if(a<512) a=512;
+    size_t aligned=(bytes+a-1)&~(a-1);
+    unsigned slot=geo_cache_slot(key,bytes,kind,GEO_GPU_SLOTS-1u),victim=slot;
+    pthread_mutex_lock(&geo_gpu_lock);
+    for(unsigned i=0;i<8;i++) {
+        unsigned k=(slot+i)&(GEO_GPU_SLOTS-1u);struct geo_gpu_entry *e=&geo_gpu[k];
+        if(e->page && e->key==key && e->kind==kind && e->bytes==bytes && !memcmp(e->copy,data,bytes)) {
+            upload_retain(e->page);
+            if(skin_hold_page(segment,e->page)) {
+                result=(struct vulkan_upload_slice){(uintptr_t)(e->page->cpu+e->offset),(uint32_t)bytes,e->page->cpu+e->offset};
+                e->stamp=++geo_gpu_clock;
+            }
+            goto done;
+        }
+        if(!e->page || (geo_gpu[victim].page && e->stamp<geo_gpu[victim].stamp)) victim=k;
+    }
+    if(bytes>GEO_GPU_HOST_BUDGET || aligned>GEO_GPU_BUDGET) goto done;
+    geo_gpu_drop(&geo_gpu[victim]);
+    while(bytes>GEO_GPU_HOST_BUDGET-geo_gpu_host_bytes) if(!geo_gpu_evict()) goto done;
+    if(!geo_gpu_arena || aligned>geo_gpu_arena->size-geo_gpu_arena->used) {
+        if(geo_gpu_arena) {geo_gpu_unref(geo_gpu_arena);geo_gpu_arena=NULL;}
+        size_t page_bytes=aligned>UPLOAD_CHUNK?aligned:UPLOAD_CHUNK;
+        while(page_bytes>GEO_GPU_BUDGET-geo_gpu_bytes) if(!geo_gpu_evict()) goto done;
+        struct upload_page *p=upload_new_kind(page_bytes,true);if(!p) goto done;
+        geo_gpu_ref(p);upload_put(p);geo_gpu_arena=p;
+    }
+    unsigned char *copy=malloc(bytes);if(!copy) goto done;
+    memcpy(copy,data,bytes);
+    struct upload_page *p=geo_gpu_arena;size_t off=p->used;
+    memcpy(p->cpu+off,data,bytes);memset(p->cpu+off+bytes,0,aligned-bytes);p->used+=aligned;
+    geo_gpu_ref(p);geo_gpu[victim]=(struct geo_gpu_entry){key,++geo_gpu_clock,kind,bytes,copy,p,off};
+    geo_gpu_host_bytes+=bytes;
+    upload_retain(p);
+    if(skin_hold_page(segment,p)) result=(struct vulkan_upload_slice){(uintptr_t)(p->cpu+off),(uint32_t)bytes,p->cpu+off};
+done:
+    pthread_mutex_unlock(&geo_gpu_lock);
+    /* A cache allocation failure is not a new rendering path: use the same
+     * transient allocation the preview used before this optimization. */
+    if(!result.va) {result=command_segment_upload(segment,bytes);if(result.va) memcpy(result.cpu,data,bytes);}
+    return result;
+}
+/* Entries are content-keyed rather than tied to a device address-space.
+ * Drop the shared cache on guest-device teardown; in-flight segment refs
+ * still own their native pages. */
+static void geo_clear_cache(void)
+{
+    pthread_mutex_lock(&geo_topo_lock);
+    for(unsigned i=0;i<GEO_TOPO_SLOTS;i++) geo_topo_drop(&geo_topo[i]);
+    pthread_mutex_unlock(&geo_topo_lock);
+    pthread_mutex_lock(&geo_gpu_lock);
+    for(unsigned i=0;i<GEO_GPU_SLOTS;i++) geo_gpu_drop(&geo_gpu[i]);
+    if(geo_gpu_arena) {geo_gpu_unref(geo_gpu_arena);geo_gpu_arena=NULL;}
+    pthread_mutex_unlock(&geo_gpu_lock);
+}
 static void command_list_record_debug_mesh(struct xbox_command_list *list,
                                             uint32_t x, uint32_t y, uint32_t z, bool indirect)
 {
@@ -14624,23 +15069,30 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
     struct xbox_device *dev = (void *)list->base.parent;
     struct rage_debug_mesh mesh = {0};
     float model[16], camera[120];
-    uint64_t model_va=0;
+    uint64_t model_va=0, topology_va=0;
     struct skin_action *skin_consumer=NULL;
     float *instance_models = NULL;
     unsigned instance_count = 1;
-    unsigned char *topology = NULL, *raw = NULL;
+    unsigned char *topology = NULL, *raw = NULL, *raw_storage=NULL;
+    uint32_t *line_indices=NULL;
     enum hud_reject_kind reason = HUD_R_LAYOUT;
     bool bindings = false;
     uint64_t table = g->graphics[1].address, vertex = g->graphics[3].address;
 
     unsigned slots = geometry_debug_table_slots(list, table);
+    struct geometry_debug_binding d[GEOMETRY_DEBUG_SCAN_SLOTS]={0};
+    bool valid[GEOMETRY_DEBUG_SCAN_SLOTS]={0};
+    geometry_debug_read_table(dev,table,slots,d,valid);
     /* Preserve the already working compact direct layout as a fast path. */
     for (unsigned j = 1; !indirect && j <= 2; ++j) {
         struct geometry_debug_binding t, params, model_desc, camera_desc;
-        if (!geometry_debug_read_binding(dev, table, j, &t) ||
-            !geometry_debug_read_binding(dev, table, j+1, &params) ||
-            !geometry_debug_read_binding(dev, table, j+2, &model_desc) ||
-            !geometry_debug_read_binding(dev, table, j+3, &camera_desc) ||
+        /* The compact direct path historically reads these four slots even
+         * when the relaxed scan bound is smaller. Preserve that behavior. */
+        bool direct_ok=true;
+        for(unsigned k=j;k<=j+3;k++) if(!valid[k]) valid[k]=geometry_debug_read_binding(dev,table,k,d+k);
+        for(unsigned k=j;k<=j+3;k++) if(!valid[k]) direct_ok=false;
+        t=d[j];params=d[j+1];model_desc=d[j+2];camera_desc=d[j+3];
+        if (!direct_ok ||
             !t.va || t.bytes < 12 || t.bytes > RAGE_DEBUG_MAX_TOPOLOGY ||
             t.encoding != 0x31016facu || params.encoding != 0x31016facu ||
             params.bytes != 288 || !params.va || model_desc.encoding != 0x31016facu ||
@@ -14651,8 +15103,8 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
         if (!native_guest_read(dev, t.va, header, sizeof(header)) ||
             !(header[0] & 0x80000000u) || (header[0] & 0x7fffu) != x)
             continue;
-        if (!native_guest_read(dev, model_desc.va, model, sizeof(model)) ||
-            !native_guest_read(dev, camera_desc.va, camera, sizeof(camera)) ||
+        const struct native_read_range matrices[]={{model_desc.va,model,sizeof(model)},{camera_desc.va,camera,sizeof(camera)}};
+        if (!native_guest_gather(dev,matrices,2) ||
             !geometry_debug_matrices_valid(model, camera))
             continue;
         float dimensions[2];
@@ -14663,21 +15115,18 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
         topology = malloc(t.bytes);
         if (!topology) { reason = HUD_R_TOPOLOGY_ALLOC; goto out; }
         if (!native_guest_read(dev, t.va, topology, t.bytes) ||
-            !rage_debug_topology(topology, t.bytes, x, &mesh)) {
+            !geo_topology(t.va,topology,t.bytes,x,&mesh)) {
             free(topology);
             topology = NULL;
             continue;
         }
-        model_va=model_desc.va;
+        model_va=model_desc.va;topology_va=t.va;
         bindings = true;
         break;
     }
     /* Prefer the existing strict scanner to preserve working matches. Only
      * retry rejected submissions with the bounded relaxed layout rules. */
     if (!bindings) {
-        struct geometry_debug_binding d[GEOMETRY_DEBUG_SCAN_SLOTS] = {0};
-        for (unsigned i = 0; i < slots; ++i)
-            (void)geometry_debug_read_binding(dev, table, i, &d[i]);
         for (unsigned relaxed = 0; relaxed < 2 && !bindings; ++relaxed) {
             for (unsigned j = 0; j + 1 < slots && !bindings; ++j) {
                 const struct geometry_debug_binding *t = &d[j];
@@ -14781,7 +15230,7 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
                 topology = malloc(t->bytes);
                 if (!topology) { free(candidate_models); reason = HUD_R_TOPOLOGY_ALLOC; goto out; }
                 if (!native_guest_read(dev, t->va, topology, t->bytes) ||
-                    !rage_debug_topology(topology, t->bytes, groups, &mesh)) {
+                    !geo_topology(t->va,topology,t->bytes,groups,&mesh)) {
                     free(topology);
                     free(candidate_models);
                     topology = NULL;
@@ -14790,7 +15239,7 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
                 instance_models = candidate_models;
                 if (candidate_models) instance_count = instances->count;
                 if (matrices && !candidate_models) model_va=candidate_va;
-                x = groups;
+                x = groups;topology_va=t->va;
                 bindings = true;
             }
         }
@@ -14825,8 +15274,9 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
     }
     size_t raw_bytes = (size_t)mesh.vertex_count * pos.stride;
     reason = HUD_R_POSITION_DECODE;
-    raw = malloc(raw_bytes);
-    if (!raw) goto out;
+    raw_storage = malloc(raw_bytes+32u);
+    if (!raw_storage) goto out;
+    raw=raw_storage+32u;
     reason = HUD_R_POSITION_READ;
     if (!native_guest_read(dev, vertex + pos.offset, raw, raw_bytes)) goto out;
 
@@ -14892,34 +15342,32 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
     size_t packed_header_bytes = packed ? 32u : 0u;
     bool weighted=skin_enabled() && skin_weighted_mesh(vertex_header);
     if (weighted) {
-        skin_consumer=skin_mesh_consumer(list,segment,vertex,model_va,table,slots,
+        skin_consumer=skin_mesh_consumer(list,segment,vertex,model_va,d,valid,slots,
                                          mesh.vertex_count,&draw);
         if (!skin_consumer) goto out;
-    } else
-        draw.vb = command_segment_upload(segment, packed_header_bytes + vertex_bytes);
-    draw.ib = command_segment_upload(segment, (size_t)draw.count * sizeof(uint32_t));
-    draw.constants = command_segment_upload(segment, draw.cb_bytes);
-    if (!draw.vb.va || !draw.ib.va || !draw.constants.va) goto out;
-    unsigned char *vertex_upload = draw.vb.cpu;
-    if (!weighted && packed) {
-        const uint32_t magic = 0x52414745u;
-        memcpy(vertex_upload + 0, pos.bias, sizeof(pos.bias));
-        memcpy(vertex_upload + 12, &permutation, sizeof(uint32_t));
-        memcpy(vertex_upload + 16, pos.scale, sizeof(pos.scale));
-        memcpy(vertex_upload + 28, &magic, sizeof(magic));
-    }
-    if (!weighted)
-        memcpy(vertex_upload + packed_header_bytes, vertex_data, vertex_bytes);
-    if (mode == 2) {
-        /* Explicit line indices work without fillModeNonSolid / mesh shaders. */
-        uint32_t *dst = draw.ib.cpu;
-        for (uint32_t i = 0; i < mesh.index_count; i += 3) {
-            uint32_t a = mesh.indices[i], b = mesh.indices[i+1], c = mesh.indices[i+2];
-            *dst++=a; *dst++=b; *dst++=b; *dst++=c; *dst++=c; *dst++=a;
-        }
     } else {
-        memcpy(draw.ib.cpu, mesh.indices, (size_t)mesh.index_count * sizeof(uint32_t));
+        const void *payload=vertex_data;
+        if(packed) {
+            const uint32_t magic=0x52414745u;
+            memcpy(raw_storage,pos.bias,12);memcpy(raw_storage+12,&permutation,4);
+            memcpy(raw_storage+16,pos.scale,12);memcpy(raw_storage+28,&magic,4);
+            payload=raw_storage;
+        }
+        draw.vb=geo_cached_upload(segment,vertex,packed?1u:2u,payload,packed_header_bytes+vertex_bytes);
     }
+    const uint32_t *index_payload=mesh.indices;
+    if(mode==2) {
+        line_indices=malloc((size_t)draw.count*4u);if(!line_indices) goto out;
+        uint32_t *dst=line_indices;
+        for(uint32_t i=0;i<mesh.index_count;i+=3) {
+            uint32_t a=mesh.indices[i],b=mesh.indices[i+1],c=mesh.indices[i+2];
+            *dst++=a;*dst++=b;*dst++=b;*dst++=c;*dst++=c;*dst++=a;
+        }
+        index_payload=line_indices;
+    }
+    draw.ib=geo_cached_upload(segment,topology_va,mode==2?4u:3u,index_payload,(size_t)draw.count*4u);
+    draw.constants=command_segment_upload(segment,draw.cb_bytes);
+    if(!draw.vb.va || !draw.ib.va || !draw.constants.va) goto out;
     unsigned char *constants = draw.constants.cpu;
     const float *models = instance_models ? instance_models : model;
     memcpy(constants, models, 64);
@@ -14953,7 +15401,8 @@ out:
         geometry_debug_skip(reason);
     free(skin_consumer);
     free(topology);
-    free(raw);
+    free(raw_storage);
+    free(line_indices);
     free(instance_models);
     rage_debug_mesh_free(&mesh);
 }
@@ -15254,10 +15703,10 @@ static void fc_resource_manifest(uint64_t event, struct xbox_device *dev)
     struct fc_cache_entry *e=fc_cache_find(fc_object_cache,key,0,version);
     if (e && e->id) return;
     fc_cache_set(e,key,0,version,1);
-    pthread_mutex_lock(&page_mapping_lock);
+    pthread_rwlock_rdlock(&page_mapping_lock);
     if (dev->mapping_capacity) fc_host_blob(event,"mapping-table-baseline",dev->mappings,
                                             dev->mapping_capacity*sizeof(*dev->mappings));
-    pthread_mutex_unlock(&page_mapping_lock);
+    pthread_rwlock_unlock(&page_mapping_lock);
     pthread_mutex_lock(&dev->resource_lock);
     for (struct xbox_resource *r=dev->resources;r;r=r->resource_next)
         fprintf(fc_events,"%llu\tresource\t%p\t%p\t%#llx\t%llu\t%u\t%llu\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\n",

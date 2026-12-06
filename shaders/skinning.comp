@@ -29,6 +29,38 @@ void main() {
         if(axis==0u) v=v.zyx;
         else if(axis==1u) v=v.yzx;
     }
+    // Family B, flags==1: blend the 3x4 matrix rows with UNORM8
+    // weights (ISA 0xd70, 0xf3c..0x1598), then apply them once to
+    // the decoded position. No weight renormalization or previous output.
+    if(src.d[11]==1u) {
+        vec4 m0=vec4(0),m1=vec4(0),m2=vec4(0);
+        for(uint i=0u;i<src.d[1];++i) {
+            uint setId=i>>2u,lane=i&3u;
+            uint w=(src.d[src.d[4u+setId*2u]+id]>>(lane*8u))&255u;
+            // ISA loads the first matrix unconditionally; later zero
+            // weights terminate the nested influence chain.
+            if(i!=0u && w==0u) break;
+            uint stride=(src.d[9]>>(setId*8u))&255u;
+            uint ix=src.d[5u+setId*2u]+id*stride;
+            uint bone;
+            if(stride==1u) bone=(src.d[ix]>>(lane*8u))&255u;
+            else if(stride==2u) bone=(src.d[ix+(lane>>1u)]>>((lane&1u)*16u))&4095u;
+            else bone=src.d[ix+lane]&4095u;
+            uint m=src.d[8]+bone*24u;
+            float weight=float(w)*uintBitsToFloat(0x3b808081u);
+            if(i==0u) {m0=row(m)*weight;m1=row(m+4u)*weight;m2=row(m+8u)*weight;}
+            else {m0=fma(row(m),vec4(weight),m0);m1=fma(row(m+4u),vec4(weight),m1);m2=fma(row(m+8u),vec4(weight),m2);}
+        }
+        vec3 p=vec3(m0.w,m1.w,m2.w);
+        p=fma(vec3(m0.x,m1.x,m2.x),vec3(v.x),p);
+        p=fma(vec3(m0.y,m1.y,m2.y),vec3(v.y),p);
+        p=fma(vec3(m0.z,m1.z,m2.z),vec3(v.z),p);
+        // Original 0x15a0 computes min(abs(diagonal)); 0x1830 and
+        // 0x185c explicitly zero the output when that value is zero.
+        if(min(min(abs(m0.x),abs(m1.y)),abs(m2.z))==0.0) p=vec3(0.0);
+        uint o=id*3u;dst.p[o]=p.x;dst.p[o+1u]=p.y;dst.p[o+2u]=p.z;
+        return;
+    }
     vec4 pos=vec4(v,1.0);
     vec3 current=vec3(0), previous=vec3(0);
     float total=0.0;
