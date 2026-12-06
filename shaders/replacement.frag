@@ -16,6 +16,8 @@ const uint VIDEO_LINEARIZE = 1u;
 const uint TARGET_SRGB = 2u;
 const uint SOURCE_SRGB = 4u;
 const uint TARGET_A8 = 8u;
+const uint DEBUG_GAME_UI = 16u;
+const uint UI_SOURCE_SRGB = 32u;
 
 vec3 srgbDecode(vec3 encoded)
 {
@@ -63,7 +65,7 @@ vec4 shade()
     vec2 uv = uvCoverage.xy;
     float coverage = uvCoverage.z;
 
-    if (mode >= 20u && mode <= 23u) {
+    if (mode >= 20u && mode <= 27u) {
         if (mode == 21u)
             return vec4(0.35, 0.9, 0.8, 1.0);
         if (mode == 22u) {
@@ -78,6 +80,13 @@ vec4 shade()
         if (mode == 23u)
             return vec4(n * 0.5 + 0.5, 1.0);
         float light = 0.28 + 0.72 * abs(dot(n, normalize(vec3(0.3, -0.5, 0.8))));
+        // Mode 5: color by packed position axis; use the same depth and lighting.
+        if (mode >= 24u) {
+            vec3 tint = mode == 24u ? vec3(1.0, 0.18, 0.16) :
+                        mode == 25u ? vec3(0.2, 1.0, 0.22) :
+                        mode == 26u ? vec3(0.22, 0.45, 1.0) : vec3(0.65);
+            return vec4(tint * light, 1.0);
+        }
         return vec4(vec3(0.55, 0.64, 0.72) * light, 1.0);
     }
 
@@ -153,6 +162,22 @@ vec4 shade()
         // the Vulkan image view's automatic sRGB decode/encode operations.
         bool targetSrgb = (params.colorFlags & TARGET_SRGB) != 0u;
         bool sourceSrgb = (params.colorFlags & SOURCE_SRGB) != 0u;
+        if ((params.colorFlags & DEBUG_GAME_UI) != 0u) {
+            // Both inputs represent display-referred colors. Undo automatic
+            // sRGB sampling before keying out the native framebuffer's black
+            // background. Alpha is not reliable after guest compositing.
+            vec3 scene = sourceSrgb ? srgbEncode(sampled.rgb) : sampled.rgb;
+            vec3 ui = texture(tex1, uv).rgb;
+            if ((params.colorFlags & UI_SOURCE_SRGB) != 0u)
+                ui = srgbEncode(ui);
+            ui = clamp(ui, 0.0, 1.0);
+            float peak = max(ui.r, max(ui.g, ui.b));
+            // Soft black key: preserve bright subtitles, icons and messages.
+            // Dark UI and black outlines cannot be recovered exactly here.
+            float coverage = smoothstep(2.0 / 255.0, 0.15, peak);
+            vec3 composited = mix(scene, ui, coverage);
+            return vec4(targetSrgb ? srgbDecode(composited) : composited, 1.0);
+        }
         if (targetSrgb && !sourceSrgb)
             sampled.rgb = srgbDecode(sampled.rgb);
         else if (!targetSrgb && sourceSrgb)

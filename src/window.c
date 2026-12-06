@@ -74,6 +74,7 @@ static bool have_keyboard_pad;
 /* F6 is not assigned to a guest pad button or axis. This atomic value is
  * queried by the Vulkan module's recording and presentation workers. */
 static atomic_uint geometry_debug_mode_value;
+static atomic_uint geometry_axis_config_value;
 static atomic_bool debug_hud_enabled = true;
 static pthread_once_t geometry_debug_once = PTHREAD_ONCE_INIT;
 static void geometry_debug_initialize(void)
@@ -81,13 +82,17 @@ static void geometry_debug_initialize(void)
     const char *hud = getenv("LOADER_D3D12_HUD");
     if (hud && strcmp(hud, "0") == 0) atomic_store(&debug_hud_enabled, false);
     const char *value = getenv("LOADER_D3D12_GEOMETRY_DEBUG");
-    if (value && value[0] >= '1' && value[0] <= '4' && !value[1])
+    if (value && value[0] >= '1' && value[0] <= '5' && !value[1])
         atomic_store(&geometry_debug_mode_value, (unsigned)(value[0] - '0'));
 }
 unsigned guest_window_geometry_debug_mode(void)
 {
     pthread_once(&geometry_debug_once, geometry_debug_initialize);
     return atomic_load_explicit(&geometry_debug_mode_value, memory_order_relaxed);
+}
+unsigned guest_window_geometry_axis_config(void)
+{
+    return atomic_load_explicit(&geometry_axis_config_value, memory_order_relaxed);
 }
 bool guest_window_debug_hud_enabled(void)
 {
@@ -97,8 +102,8 @@ bool guest_window_debug_hud_enabled(void)
 static void geometry_debug_cycle(void)
 {
     static const char *const names[] = {"guest present", "solid geometry", "wireframe",
-                                       "log depth", "geometric normals"};
-    unsigned mode = (guest_window_geometry_debug_mode() + 1) % 5;
+                                       "log depth", "geometric normals", "position axis colors"};
+    unsigned mode = (guest_window_geometry_debug_mode() + 1) % 6;
     atomic_store_explicit(&geometry_debug_mode_value, mode, memory_order_relaxed);
     fprintf(stderr, "[geometry] F6: %s (%u)\n", names[mode], mode);
 }
@@ -186,6 +191,20 @@ static void window_pump(void *userdata)
                                           memory_order_relaxed);
                 continue;
             }
+            if (e->scancode >= SDL_SCANCODE_F8 && e->scancode <= SDL_SCANCODE_F11) {
+                if (events[i].type == SDL_EVENT_KEY_DOWN) {
+                    if (e->scancode == SDL_SCANCODE_F11) {
+                        unsigned config = guest_window_geometry_axis_config();
+                        atomic_store_explicit(&geometry_axis_config_value, (config + 1u) & 7u,
+                                              memory_order_relaxed);
+                    } else {
+                        unsigned axis = (unsigned)(e->scancode - SDL_SCANCODE_F8);
+                        atomic_fetch_xor_explicit(&geometry_axis_config_value, 1u << axis,
+                                                  memory_order_relaxed);
+                    }
+                }
+                continue;
+            }
             pad_keys[e->scancode] = events[i].type == SDL_EVENT_KEY_DOWN;
             publish_keyboard_pad();
         }
@@ -197,7 +216,7 @@ static void window_pump(void *userdata)
         if (keys && count > 0) {
             size_t limit = (size_t)count < SDL_SCANCODE_COUNT ? (size_t)count : SDL_SCANCODE_COUNT;
             for (size_t i = 0; i < limit; ++i)
-                pad_keys[i] = (i == SDL_SCANCODE_F6 || i == SDL_SCANCODE_F7) ? false : keys[i];
+                pad_keys[i] = (i >= SDL_SCANCODE_F6 && i <= SDL_SCANCODE_F11) ? false : keys[i];
             publish_keyboard_pad();
         }
     }

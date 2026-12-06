@@ -17,6 +17,24 @@ struct Vary {
     vec2 mask;
 };
 
+// Packed vertex SSBO ABI: bias.xyz + permutation, scale.xyz + magic,
+// followed by the original 8-byte Xbox 0x42 records.
+vec3 decode_packed_position(uint id)
+{
+    uint address = 32u + id * 8u;
+    uint lo = vl(address);
+    uint hi = vl(address + 4u);
+    // Exactly the same bit ranges as the working uint64_t CPU decoder.
+    uint qx = bitfieldExtract(lo, 8, 24);
+    uint qy = bitfieldExtract(lo, 0, 8) | (bitfieldExtract(hi, 0, 16) << 8u);
+    uint qz = bitfieldExtract(hi, 16, 16);
+    precise vec3 scaled = vl3(16u) * vec3(float(qx), float(qy), float(qz));
+    precise vec3 decoded = vl3(0u) + scaled;
+    uint p = vl(12u);
+    return vec3(decoded[p & 3u], decoded[(p >> 2u) & 3u],
+                decoded[(p >> 4u) & 3u]);
+}
+
 Vary rawVertex(uint id)
 {
     Vary outputVertex = Vary(vec4(0, 0, 0, 1), vec4(1), vec4(0, 0, 1, 1),
@@ -24,11 +42,36 @@ Vary rawVertex(uint id)
     uint address = id * params.stride;
     uint mode = params.mode;
 
-    // Geometry debug: CPU-decoded local float3 positions, original row-vector
-    // model and camera-relative view-projection matrices. No extra Y flip:
-    // the existing Vulkan backend already sets a negative viewport height.
-    if (mode >= 20u && mode <= 23u) {
-        vec4 world = transform(vec4(vl3(id * 12u), 1.0), 0u);
+    // Geometry: preserve the original model0 and VP offsets (0 and 64).
+    // Packed 0x42 positions are decoded on the GPU. Float3 stays unchanged.
+    if (mode >= 20u && mode <= 27u) {
+        vec3 localPosition;
+        if (params.stride == 8u) {
+            if (uint(vertexData.v.length()) < 8u) {
+                outputVertex.pos = vec4(2, 2, 2, 1);
+                return outputVertex;
+            }
+            uint p = vl(12u);
+            if (vl(28u) != 0x52414745u ||
+                (p & 3u) > 2u || ((p >> 2u) & 3u) > 2u ||
+                ((p >> 4u) & 3u) > 2u ||
+                id >= (uint(vertexData.v.length()) - 8u) / 2u) {
+                outputVertex.pos = vec4(2, 2, 2, 1);
+                return outputVertex;
+            }
+            localPosition = decode_packed_position(id);
+        } else {
+            localPosition = vl3(id * 12u);
+        }
+        if (any(isnan(localPosition)) || any(isinf(localPosition)) ||
+            any(greaterThan(abs(localPosition), vec3(1.0e7)))) {
+            outputVertex.pos = vec4(2, 2, 2, 1);
+            return outputVertex;
+        }
+        uint instance = uint(gl_InstanceIndex);
+        // Instance zero follows the same transform path as the working shader.
+        uint modelOffset = instance == 0u ? 0u : 160u + (instance - 1u) * 64u;
+        vec4 world = transform(vec4(localPosition, 1.0), modelOffset);
         outputVertex.pos = transform(world, 64u);
         outputVertex.uvCoverage = world;
         return outputVertex;

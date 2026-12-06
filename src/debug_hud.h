@@ -93,16 +93,16 @@ static size_t debug_hud_build(struct debug_hud_vertex *vertices, size_t capacity
                               unsigned width, unsigned height,
                               const char *const *lines, size_t n)
 {
-    if (width < 64 || height < 32 || !n || n > 8) return 0;
+    if (width < 64 || height < 32 || !n || n > 24) return 0;
     struct debug_hud_builder b = {vertices, 0, capacity, width, height, 0};
-    unsigned scale = height >= 1300 ? 3 : height >= 650 ? 2 : 1;
+    /* One physical framebuffer pixel per bitmap font cell. */
+    const unsigned scale = 1;
     size_t columns = 0;
     for (size_t i = 0; i < n; ++i) {
         size_t len = strlen(lines[i]);
-        if (len > 64) len = 64;
+        if (len > 80) len = 80;
         if (len > columns) columns = len;
     }
-    while (scale > 1 && (columns*6+16)*scale > width) --scale;
     unsigned margin = 4*scale, padding = 4*scale;
     size_t max_cols = (width > 2*(margin+padding)) ?
         (width - 2*(margin+padding))/(6*scale) : 0;

@@ -114,6 +114,7 @@ invalid:
 
 struct rage_debug_position_layout {
     uint32_t offset, stride, format, axis;
+    unsigned permutation_config; /* One snapshot per decoded mesh. */
     float bias[3], scale[3];
 };
 
@@ -142,9 +143,9 @@ static inline bool rage_debug_position_layout(const unsigned char *header, size_
         if (bytes < 128)
             return false;
         layout->axis = rage_debug_u32(header + 0x6c);
-        /* Only these permutations were corroborated by CPU-side bounds.
-         * Axis 2 and optional oriented quantization frames remain unknown. */
-        if (layout->axis > 1u)
+        /* Axis 2 is experimental: preserve the relative order of the two
+         * 24-bit components and put the 16-bit component on Z. */
+        if (layout->axis > 2u)
             return false;
         for (unsigned j = 0; j < 3; ++j) {
             layout->bias[j] = rage_debug_f32(header + 0x60 + j * 4u);
@@ -157,6 +158,17 @@ static inline bool rage_debug_position_layout(const unsigned char *header, size_
     return true;
 }
 
+/* A bit per reduced-precision axis. Config 0 preserves the previous decoder. */
+static inline const unsigned char *rage_debug_axis_permutation(unsigned axis, unsigned config)
+{
+    static const unsigned char permutations[3][2][3] = {
+        {{2, 1, 0}, {2, 0, 1}},
+        {{1, 2, 0}, {0, 2, 1}},
+        {{1, 0, 2}, {0, 1, 2}}
+    };
+    return axis < 3u ? permutations[axis][(config >> axis) & 1u] : NULL;
+}
+
 static inline bool rage_debug_positions(const void *data, size_t bytes,
                                          const struct rage_debug_position_layout *layout,
                                          struct rage_debug_mesh *mesh)
@@ -164,6 +176,11 @@ static inline bool rage_debug_positions(const void *data, size_t bytes,
     if (!data || !mesh->vertex_count ||
         bytes < (size_t)mesh->vertex_count * layout->stride)
         return false;
+    const unsigned char *permutation = NULL;
+    if (layout->format == 0x42u) {
+        permutation = rage_debug_axis_permutation(layout->axis, layout->permutation_config);
+        if (!permutation) return false;
+    }
     float *positions = malloc((size_t)mesh->vertex_count * 3u * sizeof(float));
     if (!positions)
         return false;
@@ -182,9 +199,8 @@ static inline bool rage_debug_positions(const void *data, size_t bytes,
             float d[3];
             for (unsigned j = 0; j < 3; ++j)
                 d[j] = layout->bias[j] + layout->scale[j] * (float)q[j];
-            out[0] = d[layout->axis == 0 ? 2 : 1];
-            out[1] = d[layout->axis == 0 ? 1 : 2];
-            out[2] = d[0];
+            for (unsigned j = 0; j < 3; ++j)
+                out[j] = d[permutation[j]];
         } else {
             free(positions);
             return false;
