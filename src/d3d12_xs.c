@@ -3605,18 +3605,6 @@ static void debug_hud_record(struct vulkan_command_segment *segment,
              mode < 6 ? names[mode] : "UNKNOWN",
              window_debug_mode ? "F6: NEXT" : "F6: UNAVAILABLE",
              window_debug_hud ? "F7: HUD" : "F7: UNAVAILABLE");
-    char axis_line[80], axis_legend[80];
-    unsigned config = geometry_axis_config();
-    const char xyz[] = "XYZ";
-    const unsigned char *p0 = rage_debug_axis_permutation(0, config);
-    const unsigned char *p1 = rage_debug_axis_permutation(1, config);
-    const unsigned char *p2 = rage_debug_axis_permutation(2, config);
-    snprintf(axis_line, sizeof(axis_line), "AXIS 0:%c%c%c 1:%c%c%c 2:%c%c%c  CONFIG:%u/7",
-             xyz[p0[0]], xyz[p0[1]], xyz[p0[2]], xyz[p1[0]], xyz[p1[1]], xyz[p1[2]],
-             xyz[p2[0]], xyz[p2[1]], xyz[p2[2]], config);
-    snprintf(axis_legend, sizeof(axis_legend), "%s",
-             window_axis_config ? "F8/F9/F10: AXIS 0/1/2  F11: ALL  (0 RED 1 GREEN 2 BLUE)" :
-                                  "AXIS KEYS UNAVAILABLE - REBUILD WINDOW.SO");
     if (hud_fps > 0.0)
         snprintf(rate, sizeof(rate), "PRESENT FPS: %.1f  FRAME: %.1f MS", hud_fps, hud_ms);
     else
@@ -3648,8 +3636,8 @@ static void debug_hud_record(struct vulkan_command_segment *segment,
              HUD_N(r[HUD_R_LAYOUT]), HUD_N(r[HUD_R_TOPOLOGY_HEADER]), HUD_N(r[HUD_R_PARAMS]), HUD_N(r[HUD_R_MODEL]));
     snprintf(counts[1], sizeof(counts[1]), "REJ CAMERA:%llu TOPO DATA:%llu ALLOC:%llu",
              HUD_N(r[HUD_R_CAMERA]), HUD_N(r[HUD_R_TOPOLOGY_DATA]), HUD_N(r[HUD_R_TOPOLOGY_ALLOC]));
-    snprintf(counts[2], sizeof(counts[2]), "REJ HDR READ:%llu FORMAT:%llu AXIS:%llu POS LAYOUT:%llu",
-             HUD_N(r[HUD_R_HEADER_READ]), HUD_N(r[HUD_R_FORMAT]), HUD_N(r[HUD_R_AXIS]), HUD_N(r[HUD_R_POSITION_LAYOUT]));
+    snprintf(counts[2], sizeof(counts[2]), "REJ HDR READ:%llu FORMAT/AXIS:%llu POS LAYOUT:%llu",
+             HUD_N(r[HUD_R_HEADER_READ]), HUD_N(r[HUD_R_FORMAT]+r[HUD_R_AXIS]), HUD_N(r[HUD_R_POSITION_LAYOUT]));
     snprintf(counts[3], sizeof(counts[3]), "REJ POS READ:%llu DECODE:%llu DEGENERATE:%llu",
              HUD_N(r[HUD_R_POSITION_READ]), HUD_N(r[HUD_R_POSITION_DECODE]), HUD_N(r[HUD_R_DEGENERATE]));
     snprintf(counts[4], sizeof(counts[4]), "REJ TARGET:%llu UPLOAD:%llu DRAW:%llu",
@@ -3692,7 +3680,7 @@ static void debug_hud_record(struct vulkan_command_segment *segment,
                  HUD_N(sample->passes[1][k]-hud_previous.passes[1][k]));
     }
 #undef HUD_N
-    const char *lines[] = {title, axis_line, axis_legend, rate, calls, matched, submitted, indirect, status, reject,
+    const char *lines[] = {title, rate, calls, matched, submitted, indirect, status, reject,
         counts[0], counts[1], counts[2], counts[3], counts[4], filter, format, bad,
         pass[0], pass[1], pass[2], pass[3]};
     uint32_t w = target->desc.width, h = target->desc.height;
@@ -13810,6 +13798,31 @@ static unsigned geometry_debug_table_slots(const struct xbox_command_list *list,
     return 0;
 }
 
+/* A fallback layout may omit the 288-byte viewport parameters, or contain
+ * unrelated SRVs between topology, model and camera. Stop at the next
+ * per-mesh metadata record or first camera CBV, even if it is null/invalid.
+ * The caller still validates topology, dimensions (when present), and matrices. */
+static bool geometry_debug_relaxed_layout(const struct geometry_debug_binding *d,
+    unsigned slots, unsigned j, unsigned *params, unsigned *camera)
+{
+    *params = slots;
+    *camera = slots;
+    for (unsigned i = j+1; i < slots; ++i) {
+        if (d[i].encoding == 0x0002403cu && d[i].bytes == 480) {
+            *camera = i;
+            return true;
+        }
+        if (d[i].encoding != 0x31016facu) continue;
+        /* The observed 68-byte metadata begins the next mesh's group. */
+        if (d[i].bytes == 68) return false;
+        if (d[i].bytes == 288) {
+            if (*params != slots) return false;
+            *params = i;
+        }
+    }
+    return false;
+}
+
 static void command_list_record_debug_mesh(struct xbox_command_list *list,
                                             uint32_t x, uint32_t y, uint32_t z, bool indirect)
 {
@@ -13881,113 +13894,123 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
         bindings = true;
         break;
     }
-    /* Scan one bounded descriptor table, allowing structured buffers between
-     * topology, camera parameters, model and camera. Never pair a topology
-     * with parameters past another raw descriptor or a camera CBV. */
+    /* Prefer the existing strict scanner to preserve working matches. Only
+     * retry rejected submissions with the bounded relaxed layout rules. */
     if (!bindings) {
         struct geometry_debug_binding d[GEOMETRY_DEBUG_SCAN_SLOTS] = {0};
         for (unsigned i = 0; i < slots; ++i)
             (void)geometry_debug_read_binding(dev, table, i, &d[i]);
-        for (unsigned j = 0; j + 2 < slots && !bindings; ++j) {
-            const struct geometry_debug_binding *t = &d[j];
-            if (t->encoding != 0x31016facu || !t->va || t->bytes < 12 ||
-                t->bytes > RAGE_DEBUG_MAX_TOPOLOGY)
-                continue;
-            unsigned p = j+1;
-            for (; p < slots; ++p) {
-                /* Observed extra entries are structured SRVs. Do not scan
-                 * through another raw buffer, CBV or unknown descriptor. */
-                if (d[p].encoding == 0x01016facu) continue;
-                break;
-            }
-            if (p >= slots || d[p].encoding != 0x31016facu ||
-                d[p].bytes != 288 || !d[p].va || d[p].va > UINT64_MAX - 0x44)
-                continue;
-            const struct geometry_debug_binding *params = &d[p];
-            if (reason < HUD_R_TOPOLOGY_HEADER) reason = HUD_R_TOPOLOGY_HEADER;
-            uint32_t header[3];
-            if (!native_guest_read(dev, t->va, header, sizeof(header)))
-                continue;
-            uint32_t groups = header[0] & 0x7fffu;
-            if (!(header[0] & 0x80000000u) || !groups || groups > RAGE_DEBUG_MAX_MESHLETS ||
-                (!indirect && groups != x) || !header[1] || !header[2] ||
-                header[1] > groups * 128u || header[2] > groups * 128u ||
-                12u + 16u * groups + 4u * header[1] + 2u * header[2] > t->bytes)
-                continue;
-            if (reason < HUD_R_PARAMS) reason = HUD_R_PARAMS;
-            float dimensions[2];
-            if (!native_guest_read(dev, params->va + 0x44, dimensions, sizeof(dimensions)) ||
-                dimensions[0] != viewport->width || dimensions[1] != viewport->height)
-                continue;
-            if (reason < HUD_R_MODEL) reason = HUD_R_MODEL;
-            const struct geometry_debug_binding *instances =
-                geometry_debug_instance_binding(d, j);
-            static const float identity[16] = {
-                1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
-            /* Locate the first camera CBV following parameters. Stop at a
-             * plausible next table's metadata/parameters instead of borrowing
-             * unrelated transforms from later descriptor records. */
-            unsigned c = p+1;
-            bool model_candidate = false;
-            for (; c < slots; ++c) {
-                if (d[c].encoding == 0x0002403cu && d[c].bytes == 480)
-                    break;
-                if (d[c].encoding == 0x31016facu) {
-                    if (d[c].bytes != 128) { c = slots; break; }
-                    if (d[c].va) model_candidate = true;
-                } else if (d[c].encoding != 0x01016facu &&
-                           d[c].encoding != 0x0002403cu) {
-                    c = slots;
-                    break;
+        for (unsigned relaxed = 0; relaxed < 2 && !bindings; ++relaxed) {
+            for (unsigned j = 0; j + 1 < slots && !bindings; ++j) {
+                const struct geometry_debug_binding *t = &d[j];
+                if (t->encoding != 0x31016facu || !t->va || t->bytes < 12 ||
+                    t->bytes > RAGE_DEBUG_MAX_TOPOLOGY)
+                    continue;
+                unsigned p = j+1, c = slots;
+                if (relaxed) {
+                    if (!geometry_debug_relaxed_layout(d, slots, j, &p, &c))
+                        continue;
+                } else {
+                    for (; p < slots && d[p].encoding == 0x01016facu; ++p) {}
+                    if (p >= slots || d[p].encoding != 0x31016facu || d[p].bytes != 288)
+                        continue;
                 }
-            }
-            if ((model_candidate || instances) && reason < HUD_R_CAMERA)
-                reason = HUD_R_CAMERA;
-            if (c >= slots || !d[c].va ||
-                !native_guest_read(dev, d[c].va, camera, sizeof(camera)) ||
-                !geometry_debug_matrices_valid(identity, camera))
-                continue;
-            bool matrices = false;
-            /* Prefer the model nearest the camera within this group. */
-            for (unsigned k = c; k > p+1;) {
-                --k;
-                if (d[k].encoding == 0x31016facu && d[k].bytes == 128 && d[k].va &&
-                    native_guest_read(dev, d[k].va, model, sizeof(model)) &&
-                    geometry_debug_matrices_valid(model, camera)) {
-                    matrices = true;
-                    break;
+                const struct geometry_debug_binding *params = p < slots ? &d[p] : NULL;
+                if (params && (!params->va || params->va > UINT64_MAX - 0x44))
+                    continue;
+                if (reason < HUD_R_TOPOLOGY_HEADER) reason = HUD_R_TOPOLOGY_HEADER;
+                uint32_t header[3];
+                if (!native_guest_read(dev, t->va, header, sizeof(header)))
+                    continue;
+                uint32_t groups = header[0] & 0x7fffu;
+                if (!(header[0] & 0x80000000u) || !groups || groups > RAGE_DEBUG_MAX_MESHLETS ||
+                    (!indirect && groups != x) || !header[1] || !header[2] ||
+                    header[1] > groups * 128u || header[2] > groups * 128u ||
+                    12u + 16u * groups + 4u * header[1] + 2u * header[2] > t->bytes)
+                    continue;
+                if (reason < HUD_R_PARAMS) reason = HUD_R_PARAMS;
+                float dimensions[2];
+                if (params &&
+                    (!native_guest_read(dev, params->va + 0x44, dimensions, sizeof(dimensions)) ||
+                     dimensions[0] != viewport->width || dimensions[1] != viewport->height))
+                    continue;
+                if (reason < HUD_R_MODEL) reason = HUD_R_MODEL;
+                const struct geometry_debug_binding *instances =
+                    geometry_debug_instance_binding(d, j);
+                static const float identity[16] = {
+                    1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+                /* Locate the first camera CBV following parameters. Stop at a
+                 * plausible next table's metadata/parameters instead of borrowing
+                 * unrelated transforms from later descriptor records. */
+                unsigned first_model = params ? p+1 : j+1;
+                bool model_candidate = false;
+                if (!relaxed) {
+                    c = first_model;
+                    for (; c < slots; ++c) {
+                        if (d[c].encoding == 0x0002403cu && d[c].bytes == 480)
+                            break;
+                        if (d[c].encoding == 0x31016facu) {
+                            if (d[c].bytes != 128) { c = slots; break; }
+                            if (d[c].va) model_candidate = true;
+                        } else if (d[c].encoding != 0x01016facu &&
+                                   d[c].encoding != 0x0002403cu) {
+                            c = slots;
+                            break;
+                        }
+                    }
+                } else {
+                    for (unsigned k = first_model; k < c; ++k)
+                        if (d[k].encoding == 0x31016facu && d[k].bytes == 128 && d[k].va)
+                            model_candidate = true;
                 }
-            }
-            float *candidate_models = NULL;
-            if (instances) {
-                bool offset_only = !matrices;
-                if (matrices) {
-                    offset_only = true;
-                    for (unsigned i = 0; i < 12; ++i)
-                        if (fabsf(model[i] - identity[i]) > 0.001f) offset_only = false;
-                    for (unsigned i = 0; i < 3; ++i)
-                        if (!isfinite(camera[48+i]) ||
-                            fabsf(model[12+i] - camera[48+i]) > 0.05f) offset_only = false;
+                if ((model_candidate || instances) && reason < HUD_R_CAMERA)
+                    reason = HUD_R_CAMERA;
+                if (c >= slots || !d[c].va ||
+                    !native_guest_read(dev, d[c].va, camera, sizeof(camera)) ||
+                    !geometry_debug_matrices_valid(identity, camera))
+                    continue;
+                bool matrices = false;
+                /* Prefer the model nearest the camera within this group. */
+                for (unsigned k = c; k > first_model;) {
+                    --k;
+                    if (d[k].encoding == 0x31016facu && d[k].bytes == 128 && d[k].va &&
+                        native_guest_read(dev, d[k].va, model, sizeof(model)) &&
+                        geometry_debug_matrices_valid(model, camera)) {
+                        matrices = true;
+                        break;
+                    }
                 }
-                if (offset_only)
-                    candidate_models = geometry_debug_instance_models(dev, instances, camera);
+                float *candidate_models = NULL;
+                if (instances) {
+                    bool offset_only = !matrices;
+                    if (matrices) {
+                        offset_only = true;
+                        for (unsigned i = 0; i < 12; ++i)
+                            if (fabsf(model[i] - identity[i]) > 0.001f) offset_only = false;
+                        for (unsigned i = 0; i < 3; ++i)
+                            if (!isfinite(camera[48+i]) ||
+                                fabsf(model[12+i] - camera[48+i]) > 0.05f) offset_only = false;
+                    }
+                    if (offset_only)
+                        candidate_models = geometry_debug_instance_models(dev, instances, camera);
+                }
+                if (!matrices && !candidate_models)
+                    continue;
+                if (reason < HUD_R_TOPOLOGY_DATA) reason = HUD_R_TOPOLOGY_DATA;
+                topology = malloc(t->bytes);
+                if (!topology) { free(candidate_models); reason = HUD_R_TOPOLOGY_ALLOC; goto out; }
+                if (!native_guest_read(dev, t->va, topology, t->bytes) ||
+                    !rage_debug_topology(topology, t->bytes, groups, &mesh)) {
+                    free(topology);
+                    free(candidate_models);
+                    topology = NULL;
+                    continue;
+                }
+                instance_models = candidate_models;
+                if (candidate_models) instance_count = instances->count;
+                x = groups;
+                bindings = true;
             }
-            if (!matrices && !candidate_models)
-                continue;
-            if (reason < HUD_R_TOPOLOGY_DATA) reason = HUD_R_TOPOLOGY_DATA;
-            topology = malloc(t->bytes);
-            if (!topology) { free(candidate_models); reason = HUD_R_TOPOLOGY_ALLOC; goto out; }
-            if (!native_guest_read(dev, t->va, topology, t->bytes) ||
-                !rage_debug_topology(topology, t->bytes, groups, &mesh)) {
-                free(topology);
-                free(candidate_models);
-                topology = NULL;
-                continue;
-            }
-            instance_models = candidate_models;
-            if (candidate_models) instance_count = instances->count;
-            x = groups;
-            bindings = true;
         }
     }
     if (!bindings)
