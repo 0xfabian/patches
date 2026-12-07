@@ -21,8 +21,12 @@ $(BUILD_DIR)/replacement_cs.spv: shaders/skinning.comp
 	@printf "  GLSL     %s\n" "$<"
 	@$(GLSLANG) --quiet -V --target-env vulkan1.1 -o $@ $<
 
-$(BUILD_DIR)/replacement_shaders.h: $(addprefix $(BUILD_DIR)/replacement_,$(addsuffix .spv,vs ps cs))
-	@$(PYTHON) -c 'from pathlib import Path; import struct; print("\n".join("static const uint32_t replacement_"+s+"[]={"+",".join(hex(x[0]) for x in struct.iter_unpack("<I",Path("build/replacement_"+s+".spv").read_bytes()))+"};" for s in ("vs","ps","cs")))' > $@.tmp
+# Embed each shader separately so the graphics and compute code do not
+# have to rebuild when an unrelated shader changes.
+$(BUILD_DIR)/replacement_%.h: $(BUILD_DIR)/replacement_%.spv
+	@printf "  SPIRV    %s\n" "$<"
+	@$(PYTHON) -c 'from pathlib import Path; import struct, sys; data = Path(sys.argv[1]).read_bytes(); print("static const uint32_t replacement_"+sys.argv[2]+"[]={"+",".join(hex(x[0]) for x in struct.iter_unpack("<I", data))+"};")' "$<" "$*" > $@.tmp
 	@mv $@.tmp $@
 
-$(BUILD_DIR)/d3d12_xs.o: $(BUILD_DIR)/replacement_shaders.h
+$(BUILD_DIR)/vulkan/device.o: $(BUILD_DIR)/replacement_vs.h $(BUILD_DIR)/replacement_ps.h
+$(BUILD_DIR)/debug/skinning.o: $(BUILD_DIR)/replacement_cs.h

@@ -52,7 +52,11 @@ STOP_FN(unsupported_virtual)
         (void)msg;                    \
         stop(#n);                     \
     }
-    STOP_MSG(invalid_argument) STOP_MSG(length_error) STOP_MSG(out_of_range) STOP_MSG(runtime_error) static void MS throw_c_error(int err)
+STOP_MSG(invalid_argument)
+STOP_MSG(length_error)
+STOP_MSG(out_of_range)
+STOP_MSG(runtime_error)
+static void MS throw_c_error(int err)
 {
     (void)err;
     stop("_Throw_C_error");
