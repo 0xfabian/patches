@@ -164,4 +164,5 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("bcrypt.dll", "BCryptCloseAlgorithmProvider", BCryptCloseAlgorithmProvider, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };
+
 IAT_PATCH_MODULE(exports);

@@ -92,7 +92,7 @@ static uint32_t gs_open_provider(void *user,const char *scid,void **out) {
     char user_dir[32];
     snprintf(user_dir,sizeof(user_dir),"user-%" PRIu64,id);
     const char *parts[]={"guest-files","xgamesave",canonical,user_dir,"containers"};
-    int fd=open(".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    int fd=open("..",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     for(unsigned i=0;i<5 && fd>=0;i++) {int next=gs_mkdir_open(fd,parts[i]);close(fd);fd=next;}
     if(fd<0)return GS_IO_ERROR;
     struct gs_provider *p=calloc(1,sizeof(*p)); if(!p){close(fd);return XGAME_E_OUTOFMEMORY;}
