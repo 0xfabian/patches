@@ -224,8 +224,10 @@ static int16_t PE_MS_ABI crt_dtest(const double *value)
     memcpy(&bits, value, sizeof(bits));
     uint64_t exponent = bits & UINT64_C(0x7ff0000000000000);
     uint64_t fraction = bits & UINT64_C(0x000fffffffffffff);
-    if (exponent == UINT64_C(0x7ff0000000000000)) return fraction ? 2 : 1;
-    if (!exponent) return fraction ? -2 : 0;
+    if (exponent == UINT64_C(0x7ff0000000000000))
+        return fraction ? 2 : 1;
+    if (!exponent)
+        return fraction ? -2 : 0;
     return -1;
 }
 static int32_t PE_MS_ABI crt_fdsign(float value)

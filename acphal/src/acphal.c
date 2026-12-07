@@ -311,8 +311,7 @@ static int32_t PE_MS_ABI ApuAlloc(
         (void *)optional_output,
         size,
         alignment,
-        mode
-    );
+        mode);
 
     if (out == NULL || size == 0 || alignment == 0 ||
         (alignment & (alignment - 1)) != 0) {
@@ -324,8 +323,7 @@ static int32_t PE_MS_ABI ApuAlloc(
         log_err(
             "ApuAlloc: unsupported mode=%u optional_output=%p",
             mode,
-            (void *)optional_output
-        );
+            (void *)optional_output);
         return ACP_NOT_IMPLEMENTED;
     }
 
@@ -348,8 +346,7 @@ static int32_t PE_MS_ABI ApuAlloc(
             alignment,
             mode,
             (void *)heap_base,
-            heap_size
-        );
+            heap_size);
     }
 
     pthread_mutex_unlock(&heap_lock);
@@ -361,8 +358,7 @@ static int32_t PE_MS_ABI ApuAlloc(
             size,
             alignment,
             *out,
-            mode
-        );
+            mode);
     }
 
     return status;

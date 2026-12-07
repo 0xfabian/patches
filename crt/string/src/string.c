@@ -66,15 +66,28 @@ static char *PE_MS_ABI runtime_strncpy(char *destination, const char *source, si
 
 static int32_t PE_MS_ABI runtime_strncpy_s(char *destination, size_t destination_size, const char *source, size_t count)
 {
-    if (!destination || !destination_size) return EINVAL;
-    if (!count) { destination[0] = 0; return 0; }
-    if (!source) { destination[0] = 0; return EINVAL; }
+    if (!destination || !destination_size)
+        return EINVAL;
+    if (!count) {
+        destination[0] = 0;
+        return 0;
+    }
+    if (!source) {
+        destination[0] = 0;
+        return EINVAL;
+    }
     size_t limit = count == SIZE_MAX ? destination_size - 1 : count;
     size_t copied = 0;
-    while (copied < limit && copied < destination_size - 1 && source[copied]) ++copied;
+    while (copied < limit && copied < destination_size - 1 && source[copied])
+        ++copied;
     if (copied == destination_size - 1 && copied < count && source[copied]) {
-        if (count == SIZE_MAX) { memcpy(destination, source, copied); destination[copied] = 0; return 80; }
-        destination[0] = 0; return ERANGE;
+        if (count == SIZE_MAX) {
+            memcpy(destination, source, copied);
+            destination[copied] = 0;
+            return 80;
+        }
+        destination[0] = 0;
+        return ERANGE;
     }
     memcpy(destination, source, copied);
     destination[copied] = 0;
@@ -144,7 +157,7 @@ static int32_t PE_MS_ABI runtime_toupper(int value)
     return value >= 0 && value <= 255 ? toupper(value) : value;
 }
 
-static int32_t PE_MS_ABI runtime_wcscmp(
+int32_t PE_MS_ABI runtime_wcscmp(
     const uint16_t *a,
     const uint16_t *b)
 {
@@ -158,54 +171,119 @@ static int32_t PE_MS_ABI runtime_wcscmp(
 
 static int32_t PE_MS_ABI runtime_strcpy_s(char *d, size_t n, const char *s)
 {
-    if (!d || !n) return EINVAL;
-    if (!s) { d[0] = 0; return EINVAL; }
+    if (!d || !n)
+        return EINVAL;
+    if (!s) {
+        d[0] = 0;
+        return EINVAL;
+    }
     size_t len = strnlen(s, n);
-    if (len == n) { d[0] = 0; return ERANGE; }
-    memcpy(d, s, len + 1); return 0;
+    if (len == n) {
+        d[0] = 0;
+        return ERANGE;
+    }
+    memcpy(d, s, len + 1);
+    return 0;
 }
 static int32_t PE_MS_ABI runtime_strcat_s(char *d, size_t n, const char *s)
 {
-    if (!d || !n) return EINVAL;
+    if (!d || !n)
+        return EINVAL;
     size_t len = strnlen(d, n);
-    if (!s || len == n) { d[0] = 0; return EINVAL; }
+    if (!s || len == n) {
+        d[0] = 0;
+        return EINVAL;
+    }
     int32_t rc = runtime_strcpy_s(d + len, n - len, s);
-    if (rc) d[0] = 0;
+    if (rc)
+        d[0] = 0;
     return rc;
 }
 static uint16_t *PE_MS_ABI runtime_wcsncpy(uint16_t *d, const uint16_t *s, size_t n)
 {
     size_t i = 0;
-    for (; i < n && s[i]; ++i) d[i] = s[i];
-    for (; i < n; ++i) d[i] = 0;
+    for (; i < n && s[i]; ++i)
+        d[i] = s[i];
+    for (; i < n; ++i)
+        d[i] = 0;
     return d;
 }
 static int32_t PE_MS_ABI runtime_wcscat_s(uint16_t *d, size_t n, const uint16_t *s)
 {
-    if (!d || !n) return EINVAL;
+    if (!d || !n)
+        return EINVAL;
     size_t i = 0, j = 0;
-    while (i < n && d[i]) ++i;
-    if (!s || i == n) { d[0] = 0; return EINVAL; }
-    while (j < n - i && s[j]) ++j;
-    if (j == n - i) { d[0] = 0; return ERANGE; }
-    memcpy(d+i, s, (j+1)*sizeof(*d)); return 0;
+    while (i < n && d[i])
+        ++i;
+    if (!s || i == n) {
+        d[0] = 0;
+        return EINVAL;
+    }
+    while (j < n - i && s[j])
+        ++j;
+    if (j == n - i) {
+        d[0] = 0;
+        return ERANGE;
+    }
+    memcpy(d + i, s, (j + 1) * sizeof(*d));
+    return 0;
 }
 static int32_t PE_MS_ABI runtime_wcsnicmp(const uint16_t *a, const uint16_t *b, size_t n)
 {
     while (n--) {
         int32_t l = (int32_t)towlower(*a), r = (int32_t)towlower(*b);
-        if (l != r || !*a) return l-r;
-        ++a; ++b;
+        if (l != r || !*a)
+            return l - r;
+        ++a;
+        ++b;
     }
     return 0;
 }
 /* C-locale approximation, not Windows linguistic collation. */
 static int32_t PE_MS_ABI runtime_wcscoll(const uint16_t *a, const uint16_t *b)
-{ return runtime_wcscmp(a,b); }
+{
+    return runtime_wcscmp(a, b);
+}
 static int32_t PE_MS_ABI runtime_wcsicoll(const uint16_t *a, const uint16_t *b)
-{ return runtime_wcsnicmp(a,b,SIZE_MAX); }
-static int32_t PE_MS_ABI runtime_lstrcmpW(const uint16_t *a, const uint16_t *b)
-{ return runtime_wcscmp(a,b); }
+{
+    return runtime_wcsnicmp(a, b, SIZE_MAX);
+}
+
+static size_t PE_MS_ABI runtime_strlen(const char *text)
+{
+    return strlen(text);
+}
+
+static size_t PE_MS_ABI runtime_wcslen(const uint16_t *text)
+{
+    const uint16_t *cursor = text;
+
+    while (*cursor != 0)
+        ++cursor;
+
+    return (size_t)(cursor - text);
+}
+
+static int32_t PE_MS_ABI runtime_strnicmp(const char *left, const char *right, size_t count)
+{
+    for (size_t index = 0; index < count; ++index) {
+        int left_value = tolower((unsigned char)left[index]);
+        int right_value = tolower((unsigned char)right[index]);
+
+        if (left_value != right_value)
+            return left_value - right_value;
+
+        if (left_value == '\0')
+            return 0;
+    }
+
+    return 0;
+}
+
+static int32_t PE_MS_ABI runtime_strcmp(const char *left, const char *right)
+{
+    return strcmp(left, right);
+}
 
 static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "_stricmp", runtime_stricmp, IAT_PATCH_PARTIAL),
@@ -235,7 +313,10 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "_wcsnicmp", runtime_wcsnicmp, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "wcscoll", runtime_wcscoll, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "_wcsicoll", runtime_wcsicoll, IAT_PATCH_PARTIAL),
-    IAT_PATCH_EXPORT("api-ms-win-core-string-obsolete-l1-1-0.dll", "lstrcmpW", runtime_lstrcmpW, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "strlen", runtime_strlen, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "wcslen", runtime_wcslen, IAT_PATCH_FULL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "_strnicmp", runtime_strnicmp, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-string-l1-1-0.dll", "strcmp", runtime_strcmp, IAT_PATCH_FULL),
     IAT_PATCH_EXPORT_END,
 };
 

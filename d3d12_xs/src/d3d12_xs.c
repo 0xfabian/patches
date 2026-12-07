@@ -28,7 +28,10 @@ struct vulkan_command_segment;
 struct vulkan_image_backing;
 struct skin_action;
 struct upload_page;
-struct skin_page_ref { struct skin_page_ref *next;struct upload_page *page; };
+struct skin_page_ref {
+    struct skin_page_ref *next;
+    struct upload_page *page;
+};
 struct xbox_device;
 static bool skin_prepare_segment(struct vulkan_command_segment *);
 static void skin_release_segment(struct vulkan_command_segment *);
@@ -91,7 +94,7 @@ struct vulkan_sampled_image {
     unsigned mapping;
     unsigned view_format; /* DXGI; zero means use the backing format. */
     unsigned first_mip;
-    unsigned mip_count;   /* Zero retains the existing single-level UI view. */
+    unsigned mip_count; /* Zero retains the existing single-level UI view. */
 };
 
 /* Temporary draw bindings, consumed immediately by vkCmdDraw*. Never queued as frame data. */
@@ -129,19 +132,8 @@ static bool command_segment_copy_image(struct vulkan_command_segment *,
                                        struct vulkan_image_backing *);
 static bool queue_present_vulkan(struct xbox_command_queue *, struct vulkan_image_backing *);
 
-/* Guest HRESULT constants; no native D3D12 headers or runtime needed. */
-#ifndef S_OK
-#define S_OK ((int32_t)0)
-#define E_FAIL ((int32_t)0x80004005)
-#define E_POINTER ((int32_t)0x80004003)
-#define E_NOINTERFACE ((int32_t)0x80004002)
-#define E_OUTOFMEMORY ((int32_t)0x8007000e)
-#define E_INVALIDARG ((int32_t)0x80070057)
-#define E_NOTIMPL ((int32_t)0x80004001)
-#define E_ACCESSDENIED ((int32_t)0x80070005)
-#endif
-
 #include <iat_patch.h>
+#include "hresult.h"
 #include <host.h>
 #include <log.h>
 #include "patch_diagnostics.h"
@@ -385,25 +377,27 @@ static bool com_permissive(void)
     return v && strcmp(v, "1") == 0;
 }
 
-#define COM_STUB(n)                                                                                \
-    static uintptr_t PE_MS_ABI com_stub_##n(struct com_object *object)                             \
-    {                                                                                              \
-        unsigned count =                                                                           \
-            atomic_fetch_add_explicit(&object->fallback_hits[n], 1, memory_order_relaxed) + 1;     \
-        if (count <= 4 || (count && !(count & (count - 1))))                                       \
-            log_warn("D3D12 unsupported COM: interface=%s slot=%u offset=0x%x caller=%p "          \
-                     "object=%p hits=%u; skipped",                                                 \
-                     object->name,                                                                 \
-                     (unsigned)n,                                                                  \
-                     (unsigned)(n * SENTINEL_STRIDE),                                              \
-                     __builtin_return_address(0),                                                  \
-                     (void *)object,                                                               \
-                     count);                                                                       \
-        return 0;                                                                                  \
+#define COM_STUB(n)                                                                            \
+    static uintptr_t PE_MS_ABI com_stub_##n(struct com_object *object)                         \
+    {                                                                                          \
+        unsigned count =                                                                       \
+            atomic_fetch_add_explicit(&object->fallback_hits[n], 1, memory_order_relaxed) + 1; \
+        if (count <= 4 || (count && !(count & (count - 1))))                                   \
+            log_warn("D3D12 unsupported COM: interface=%s slot=%u offset=0x%x caller=%p "      \
+                     "object=%p hits=%u; skipped",                                             \
+                     object->name,                                                             \
+                     (unsigned)n,                                                              \
+                     (unsigned)(n * SENTINEL_STRIDE),                                          \
+                     __builtin_return_address(0),                                              \
+                     (void *)object,                                                           \
+                     count);                                                                   \
+        return 0;                                                                              \
     }
 COM_STUB(0)
 COM_STUB(1)
-COM_STUB(2) COM_STUB(3) COM_STUB(4) COM_STUB(5) COM_STUB(6) COM_STUB(7) COM_STUB(8) COM_STUB(
+COM_STUB(2)
+COM_STUB(3)
+COM_STUB(4) COM_STUB(5) COM_STUB(6) COM_STUB(7) COM_STUB(8) COM_STUB(
     9) COM_STUB(10) COM_STUB(11) COM_STUB(12) COM_STUB(13) COM_STUB(14) COM_STUB(15) COM_STUB(16)
     COM_STUB(17) COM_STUB(18) COM_STUB(19) COM_STUB(20) COM_STUB(21) COM_STUB(22) COM_STUB(
         23) COM_STUB(24) COM_STUB(25) COM_STUB(26) COM_STUB(27) COM_STUB(28) COM_STUB(29)
@@ -554,177 +548,518 @@ COM_STUB(2) COM_STUB(3) COM_STUB(4) COM_STUB(5) COM_STUB(6) COM_STUB(7) COM_STUB
 #undef COM_STUB
                                                                                                                                                                                                                                                                                                                     static const
     uintptr_t com_stubs[COM_SLOT_COUNT] = {
-        (uintptr_t)com_stub_0,   (uintptr_t)com_stub_1,   (uintptr_t)com_stub_2,
-        (uintptr_t)com_stub_3,   (uintptr_t)com_stub_4,   (uintptr_t)com_stub_5,
-        (uintptr_t)com_stub_6,   (uintptr_t)com_stub_7,   (uintptr_t)com_stub_8,
-        (uintptr_t)com_stub_9,   (uintptr_t)com_stub_10,  (uintptr_t)com_stub_11,
-        (uintptr_t)com_stub_12,  (uintptr_t)com_stub_13,  (uintptr_t)com_stub_14,
-        (uintptr_t)com_stub_15,  (uintptr_t)com_stub_16,  (uintptr_t)com_stub_17,
-        (uintptr_t)com_stub_18,  (uintptr_t)com_stub_19,  (uintptr_t)com_stub_20,
-        (uintptr_t)com_stub_21,  (uintptr_t)com_stub_22,  (uintptr_t)com_stub_23,
-        (uintptr_t)com_stub_24,  (uintptr_t)com_stub_25,  (uintptr_t)com_stub_26,
-        (uintptr_t)com_stub_27,  (uintptr_t)com_stub_28,  (uintptr_t)com_stub_29,
-        (uintptr_t)com_stub_30,  (uintptr_t)com_stub_31,  (uintptr_t)com_stub_32,
-        (uintptr_t)com_stub_33,  (uintptr_t)com_stub_34,  (uintptr_t)com_stub_35,
-        (uintptr_t)com_stub_36,  (uintptr_t)com_stub_37,  (uintptr_t)com_stub_38,
-        (uintptr_t)com_stub_39,  (uintptr_t)com_stub_40,  (uintptr_t)com_stub_41,
-        (uintptr_t)com_stub_42,  (uintptr_t)com_stub_43,  (uintptr_t)com_stub_44,
-        (uintptr_t)com_stub_45,  (uintptr_t)com_stub_46,  (uintptr_t)com_stub_47,
-        (uintptr_t)com_stub_48,  (uintptr_t)com_stub_49,  (uintptr_t)com_stub_50,
-        (uintptr_t)com_stub_51,  (uintptr_t)com_stub_52,  (uintptr_t)com_stub_53,
-        (uintptr_t)com_stub_54,  (uintptr_t)com_stub_55,  (uintptr_t)com_stub_56,
-        (uintptr_t)com_stub_57,  (uintptr_t)com_stub_58,  (uintptr_t)com_stub_59,
-        (uintptr_t)com_stub_60,  (uintptr_t)com_stub_61,  (uintptr_t)com_stub_62,
-        (uintptr_t)com_stub_63,  (uintptr_t)com_stub_64,  (uintptr_t)com_stub_65,
-        (uintptr_t)com_stub_66,  (uintptr_t)com_stub_67,  (uintptr_t)com_stub_68,
-        (uintptr_t)com_stub_69,  (uintptr_t)com_stub_70,  (uintptr_t)com_stub_71,
-        (uintptr_t)com_stub_72,  (uintptr_t)com_stub_73,  (uintptr_t)com_stub_74,
-        (uintptr_t)com_stub_75,  (uintptr_t)com_stub_76,  (uintptr_t)com_stub_77,
-        (uintptr_t)com_stub_78,  (uintptr_t)com_stub_79,  (uintptr_t)com_stub_80,
-        (uintptr_t)com_stub_81,  (uintptr_t)com_stub_82,  (uintptr_t)com_stub_83,
-        (uintptr_t)com_stub_84,  (uintptr_t)com_stub_85,  (uintptr_t)com_stub_86,
-        (uintptr_t)com_stub_87,  (uintptr_t)com_stub_88,  (uintptr_t)com_stub_89,
-        (uintptr_t)com_stub_90,  (uintptr_t)com_stub_91,  (uintptr_t)com_stub_92,
-        (uintptr_t)com_stub_93,  (uintptr_t)com_stub_94,  (uintptr_t)com_stub_95,
-        (uintptr_t)com_stub_96,  (uintptr_t)com_stub_97,  (uintptr_t)com_stub_98,
-        (uintptr_t)com_stub_99,  (uintptr_t)com_stub_100, (uintptr_t)com_stub_101,
-        (uintptr_t)com_stub_102, (uintptr_t)com_stub_103, (uintptr_t)com_stub_104,
-        (uintptr_t)com_stub_105, (uintptr_t)com_stub_106, (uintptr_t)com_stub_107,
-        (uintptr_t)com_stub_108, (uintptr_t)com_stub_109, (uintptr_t)com_stub_110,
-        (uintptr_t)com_stub_111, (uintptr_t)com_stub_112, (uintptr_t)com_stub_113,
-        (uintptr_t)com_stub_114, (uintptr_t)com_stub_115, (uintptr_t)com_stub_116,
-        (uintptr_t)com_stub_117, (uintptr_t)com_stub_118, (uintptr_t)com_stub_119,
-        (uintptr_t)com_stub_120, (uintptr_t)com_stub_121, (uintptr_t)com_stub_122,
-        (uintptr_t)com_stub_123, (uintptr_t)com_stub_124, (uintptr_t)com_stub_125,
-        (uintptr_t)com_stub_126, (uintptr_t)com_stub_127, (uintptr_t)com_stub_128,
-        (uintptr_t)com_stub_129, (uintptr_t)com_stub_130, (uintptr_t)com_stub_131,
-        (uintptr_t)com_stub_132, (uintptr_t)com_stub_133, (uintptr_t)com_stub_134,
-        (uintptr_t)com_stub_135, (uintptr_t)com_stub_136, (uintptr_t)com_stub_137,
-        (uintptr_t)com_stub_138, (uintptr_t)com_stub_139, (uintptr_t)com_stub_140,
-        (uintptr_t)com_stub_141, (uintptr_t)com_stub_142, (uintptr_t)com_stub_143,
-        (uintptr_t)com_stub_144, (uintptr_t)com_stub_145, (uintptr_t)com_stub_146,
-        (uintptr_t)com_stub_147, (uintptr_t)com_stub_148, (uintptr_t)com_stub_149,
-        (uintptr_t)com_stub_150, (uintptr_t)com_stub_151, (uintptr_t)com_stub_152,
-        (uintptr_t)com_stub_153, (uintptr_t)com_stub_154, (uintptr_t)com_stub_155,
-        (uintptr_t)com_stub_156, (uintptr_t)com_stub_157, (uintptr_t)com_stub_158,
-        (uintptr_t)com_stub_159, (uintptr_t)com_stub_160, (uintptr_t)com_stub_161,
-        (uintptr_t)com_stub_162, (uintptr_t)com_stub_163, (uintptr_t)com_stub_164,
-        (uintptr_t)com_stub_165, (uintptr_t)com_stub_166, (uintptr_t)com_stub_167,
-        (uintptr_t)com_stub_168, (uintptr_t)com_stub_169, (uintptr_t)com_stub_170,
-        (uintptr_t)com_stub_171, (uintptr_t)com_stub_172, (uintptr_t)com_stub_173,
-        (uintptr_t)com_stub_174, (uintptr_t)com_stub_175, (uintptr_t)com_stub_176,
-        (uintptr_t)com_stub_177, (uintptr_t)com_stub_178, (uintptr_t)com_stub_179,
-        (uintptr_t)com_stub_180, (uintptr_t)com_stub_181, (uintptr_t)com_stub_182,
-        (uintptr_t)com_stub_183, (uintptr_t)com_stub_184, (uintptr_t)com_stub_185,
-        (uintptr_t)com_stub_186, (uintptr_t)com_stub_187, (uintptr_t)com_stub_188,
-        (uintptr_t)com_stub_189, (uintptr_t)com_stub_190, (uintptr_t)com_stub_191,
-        (uintptr_t)com_stub_192, (uintptr_t)com_stub_193, (uintptr_t)com_stub_194,
-        (uintptr_t)com_stub_195, (uintptr_t)com_stub_196, (uintptr_t)com_stub_197,
-        (uintptr_t)com_stub_198, (uintptr_t)com_stub_199, (uintptr_t)com_stub_200,
-        (uintptr_t)com_stub_201, (uintptr_t)com_stub_202, (uintptr_t)com_stub_203,
-        (uintptr_t)com_stub_204, (uintptr_t)com_stub_205, (uintptr_t)com_stub_206,
-        (uintptr_t)com_stub_207, (uintptr_t)com_stub_208, (uintptr_t)com_stub_209,
-        (uintptr_t)com_stub_210, (uintptr_t)com_stub_211, (uintptr_t)com_stub_212,
-        (uintptr_t)com_stub_213, (uintptr_t)com_stub_214, (uintptr_t)com_stub_215,
-        (uintptr_t)com_stub_216, (uintptr_t)com_stub_217, (uintptr_t)com_stub_218,
-        (uintptr_t)com_stub_219, (uintptr_t)com_stub_220, (uintptr_t)com_stub_221,
-        (uintptr_t)com_stub_222, (uintptr_t)com_stub_223, (uintptr_t)com_stub_224,
-        (uintptr_t)com_stub_225, (uintptr_t)com_stub_226, (uintptr_t)com_stub_227,
-        (uintptr_t)com_stub_228, (uintptr_t)com_stub_229, (uintptr_t)com_stub_230,
-        (uintptr_t)com_stub_231, (uintptr_t)com_stub_232, (uintptr_t)com_stub_233,
-        (uintptr_t)com_stub_234, (uintptr_t)com_stub_235, (uintptr_t)com_stub_236,
-        (uintptr_t)com_stub_237, (uintptr_t)com_stub_238, (uintptr_t)com_stub_239,
-        (uintptr_t)com_stub_240, (uintptr_t)com_stub_241, (uintptr_t)com_stub_242,
-        (uintptr_t)com_stub_243, (uintptr_t)com_stub_244, (uintptr_t)com_stub_245,
-        (uintptr_t)com_stub_246, (uintptr_t)com_stub_247, (uintptr_t)com_stub_248,
-        (uintptr_t)com_stub_249, (uintptr_t)com_stub_250, (uintptr_t)com_stub_251,
-        (uintptr_t)com_stub_252, (uintptr_t)com_stub_253, (uintptr_t)com_stub_254,
-        (uintptr_t)com_stub_255, (uintptr_t)com_stub_256, (uintptr_t)com_stub_257,
-        (uintptr_t)com_stub_258, (uintptr_t)com_stub_259, (uintptr_t)com_stub_260,
-        (uintptr_t)com_stub_261, (uintptr_t)com_stub_262, (uintptr_t)com_stub_263,
-        (uintptr_t)com_stub_264, (uintptr_t)com_stub_265, (uintptr_t)com_stub_266,
-        (uintptr_t)com_stub_267, (uintptr_t)com_stub_268, (uintptr_t)com_stub_269,
-        (uintptr_t)com_stub_270, (uintptr_t)com_stub_271, (uintptr_t)com_stub_272,
-        (uintptr_t)com_stub_273, (uintptr_t)com_stub_274, (uintptr_t)com_stub_275,
-        (uintptr_t)com_stub_276, (uintptr_t)com_stub_277, (uintptr_t)com_stub_278,
-        (uintptr_t)com_stub_279, (uintptr_t)com_stub_280, (uintptr_t)com_stub_281,
-        (uintptr_t)com_stub_282, (uintptr_t)com_stub_283, (uintptr_t)com_stub_284,
-        (uintptr_t)com_stub_285, (uintptr_t)com_stub_286, (uintptr_t)com_stub_287,
-        (uintptr_t)com_stub_288, (uintptr_t)com_stub_289, (uintptr_t)com_stub_290,
-        (uintptr_t)com_stub_291, (uintptr_t)com_stub_292, (uintptr_t)com_stub_293,
-        (uintptr_t)com_stub_294, (uintptr_t)com_stub_295, (uintptr_t)com_stub_296,
-        (uintptr_t)com_stub_297, (uintptr_t)com_stub_298, (uintptr_t)com_stub_299,
-        (uintptr_t)com_stub_300, (uintptr_t)com_stub_301, (uintptr_t)com_stub_302,
-        (uintptr_t)com_stub_303, (uintptr_t)com_stub_304, (uintptr_t)com_stub_305,
-        (uintptr_t)com_stub_306, (uintptr_t)com_stub_307, (uintptr_t)com_stub_308,
-        (uintptr_t)com_stub_309, (uintptr_t)com_stub_310, (uintptr_t)com_stub_311,
-        (uintptr_t)com_stub_312, (uintptr_t)com_stub_313, (uintptr_t)com_stub_314,
-        (uintptr_t)com_stub_315, (uintptr_t)com_stub_316, (uintptr_t)com_stub_317,
-        (uintptr_t)com_stub_318, (uintptr_t)com_stub_319, (uintptr_t)com_stub_320,
-        (uintptr_t)com_stub_321, (uintptr_t)com_stub_322, (uintptr_t)com_stub_323,
-        (uintptr_t)com_stub_324, (uintptr_t)com_stub_325, (uintptr_t)com_stub_326,
-        (uintptr_t)com_stub_327, (uintptr_t)com_stub_328, (uintptr_t)com_stub_329,
-        (uintptr_t)com_stub_330, (uintptr_t)com_stub_331, (uintptr_t)com_stub_332,
-        (uintptr_t)com_stub_333, (uintptr_t)com_stub_334, (uintptr_t)com_stub_335,
-        (uintptr_t)com_stub_336, (uintptr_t)com_stub_337, (uintptr_t)com_stub_338,
-        (uintptr_t)com_stub_339, (uintptr_t)com_stub_340, (uintptr_t)com_stub_341,
-        (uintptr_t)com_stub_342, (uintptr_t)com_stub_343, (uintptr_t)com_stub_344,
-        (uintptr_t)com_stub_345, (uintptr_t)com_stub_346, (uintptr_t)com_stub_347,
-        (uintptr_t)com_stub_348, (uintptr_t)com_stub_349, (uintptr_t)com_stub_350,
-        (uintptr_t)com_stub_351, (uintptr_t)com_stub_352, (uintptr_t)com_stub_353,
-        (uintptr_t)com_stub_354, (uintptr_t)com_stub_355, (uintptr_t)com_stub_356,
-        (uintptr_t)com_stub_357, (uintptr_t)com_stub_358, (uintptr_t)com_stub_359,
-        (uintptr_t)com_stub_360, (uintptr_t)com_stub_361, (uintptr_t)com_stub_362,
-        (uintptr_t)com_stub_363, (uintptr_t)com_stub_364, (uintptr_t)com_stub_365,
-        (uintptr_t)com_stub_366, (uintptr_t)com_stub_367, (uintptr_t)com_stub_368,
-        (uintptr_t)com_stub_369, (uintptr_t)com_stub_370, (uintptr_t)com_stub_371,
-        (uintptr_t)com_stub_372, (uintptr_t)com_stub_373, (uintptr_t)com_stub_374,
-        (uintptr_t)com_stub_375, (uintptr_t)com_stub_376, (uintptr_t)com_stub_377,
-        (uintptr_t)com_stub_378, (uintptr_t)com_stub_379, (uintptr_t)com_stub_380,
-        (uintptr_t)com_stub_381, (uintptr_t)com_stub_382, (uintptr_t)com_stub_383,
-        (uintptr_t)com_stub_384, (uintptr_t)com_stub_385, (uintptr_t)com_stub_386,
-        (uintptr_t)com_stub_387, (uintptr_t)com_stub_388, (uintptr_t)com_stub_389,
-        (uintptr_t)com_stub_390, (uintptr_t)com_stub_391, (uintptr_t)com_stub_392,
-        (uintptr_t)com_stub_393, (uintptr_t)com_stub_394, (uintptr_t)com_stub_395,
-        (uintptr_t)com_stub_396, (uintptr_t)com_stub_397, (uintptr_t)com_stub_398,
-        (uintptr_t)com_stub_399, (uintptr_t)com_stub_400, (uintptr_t)com_stub_401,
-        (uintptr_t)com_stub_402, (uintptr_t)com_stub_403, (uintptr_t)com_stub_404,
-        (uintptr_t)com_stub_405, (uintptr_t)com_stub_406, (uintptr_t)com_stub_407,
-        (uintptr_t)com_stub_408, (uintptr_t)com_stub_409, (uintptr_t)com_stub_410,
-        (uintptr_t)com_stub_411, (uintptr_t)com_stub_412, (uintptr_t)com_stub_413,
-        (uintptr_t)com_stub_414, (uintptr_t)com_stub_415, (uintptr_t)com_stub_416,
-        (uintptr_t)com_stub_417, (uintptr_t)com_stub_418, (uintptr_t)com_stub_419,
-        (uintptr_t)com_stub_420, (uintptr_t)com_stub_421, (uintptr_t)com_stub_422,
-        (uintptr_t)com_stub_423, (uintptr_t)com_stub_424, (uintptr_t)com_stub_425,
-        (uintptr_t)com_stub_426, (uintptr_t)com_stub_427, (uintptr_t)com_stub_428,
-        (uintptr_t)com_stub_429, (uintptr_t)com_stub_430, (uintptr_t)com_stub_431,
-        (uintptr_t)com_stub_432, (uintptr_t)com_stub_433, (uintptr_t)com_stub_434,
-        (uintptr_t)com_stub_435, (uintptr_t)com_stub_436, (uintptr_t)com_stub_437,
-        (uintptr_t)com_stub_438, (uintptr_t)com_stub_439, (uintptr_t)com_stub_440,
-        (uintptr_t)com_stub_441, (uintptr_t)com_stub_442, (uintptr_t)com_stub_443,
-        (uintptr_t)com_stub_444, (uintptr_t)com_stub_445, (uintptr_t)com_stub_446,
-        (uintptr_t)com_stub_447, (uintptr_t)com_stub_448, (uintptr_t)com_stub_449,
-        (uintptr_t)com_stub_450, (uintptr_t)com_stub_451, (uintptr_t)com_stub_452,
-        (uintptr_t)com_stub_453, (uintptr_t)com_stub_454, (uintptr_t)com_stub_455,
-        (uintptr_t)com_stub_456, (uintptr_t)com_stub_457, (uintptr_t)com_stub_458,
-        (uintptr_t)com_stub_459, (uintptr_t)com_stub_460, (uintptr_t)com_stub_461,
-        (uintptr_t)com_stub_462, (uintptr_t)com_stub_463, (uintptr_t)com_stub_464,
-        (uintptr_t)com_stub_465, (uintptr_t)com_stub_466, (uintptr_t)com_stub_467,
-        (uintptr_t)com_stub_468, (uintptr_t)com_stub_469, (uintptr_t)com_stub_470,
-        (uintptr_t)com_stub_471, (uintptr_t)com_stub_472, (uintptr_t)com_stub_473,
-        (uintptr_t)com_stub_474, (uintptr_t)com_stub_475, (uintptr_t)com_stub_476,
-        (uintptr_t)com_stub_477, (uintptr_t)com_stub_478, (uintptr_t)com_stub_479,
-        (uintptr_t)com_stub_480, (uintptr_t)com_stub_481, (uintptr_t)com_stub_482,
-        (uintptr_t)com_stub_483, (uintptr_t)com_stub_484, (uintptr_t)com_stub_485,
-        (uintptr_t)com_stub_486, (uintptr_t)com_stub_487, (uintptr_t)com_stub_488,
-        (uintptr_t)com_stub_489, (uintptr_t)com_stub_490, (uintptr_t)com_stub_491,
-        (uintptr_t)com_stub_492, (uintptr_t)com_stub_493, (uintptr_t)com_stub_494,
-        (uintptr_t)com_stub_495, (uintptr_t)com_stub_496, (uintptr_t)com_stub_497,
-        (uintptr_t)com_stub_498, (uintptr_t)com_stub_499, (uintptr_t)com_stub_500,
-        (uintptr_t)com_stub_501, (uintptr_t)com_stub_502, (uintptr_t)com_stub_503,
-        (uintptr_t)com_stub_504, (uintptr_t)com_stub_505, (uintptr_t)com_stub_506,
-        (uintptr_t)com_stub_507, (uintptr_t)com_stub_508, (uintptr_t)com_stub_509,
-        (uintptr_t)com_stub_510, (uintptr_t)com_stub_511,
+        (uintptr_t)com_stub_0,
+        (uintptr_t)com_stub_1,
+        (uintptr_t)com_stub_2,
+        (uintptr_t)com_stub_3,
+        (uintptr_t)com_stub_4,
+        (uintptr_t)com_stub_5,
+        (uintptr_t)com_stub_6,
+        (uintptr_t)com_stub_7,
+        (uintptr_t)com_stub_8,
+        (uintptr_t)com_stub_9,
+        (uintptr_t)com_stub_10,
+        (uintptr_t)com_stub_11,
+        (uintptr_t)com_stub_12,
+        (uintptr_t)com_stub_13,
+        (uintptr_t)com_stub_14,
+        (uintptr_t)com_stub_15,
+        (uintptr_t)com_stub_16,
+        (uintptr_t)com_stub_17,
+        (uintptr_t)com_stub_18,
+        (uintptr_t)com_stub_19,
+        (uintptr_t)com_stub_20,
+        (uintptr_t)com_stub_21,
+        (uintptr_t)com_stub_22,
+        (uintptr_t)com_stub_23,
+        (uintptr_t)com_stub_24,
+        (uintptr_t)com_stub_25,
+        (uintptr_t)com_stub_26,
+        (uintptr_t)com_stub_27,
+        (uintptr_t)com_stub_28,
+        (uintptr_t)com_stub_29,
+        (uintptr_t)com_stub_30,
+        (uintptr_t)com_stub_31,
+        (uintptr_t)com_stub_32,
+        (uintptr_t)com_stub_33,
+        (uintptr_t)com_stub_34,
+        (uintptr_t)com_stub_35,
+        (uintptr_t)com_stub_36,
+        (uintptr_t)com_stub_37,
+        (uintptr_t)com_stub_38,
+        (uintptr_t)com_stub_39,
+        (uintptr_t)com_stub_40,
+        (uintptr_t)com_stub_41,
+        (uintptr_t)com_stub_42,
+        (uintptr_t)com_stub_43,
+        (uintptr_t)com_stub_44,
+        (uintptr_t)com_stub_45,
+        (uintptr_t)com_stub_46,
+        (uintptr_t)com_stub_47,
+        (uintptr_t)com_stub_48,
+        (uintptr_t)com_stub_49,
+        (uintptr_t)com_stub_50,
+        (uintptr_t)com_stub_51,
+        (uintptr_t)com_stub_52,
+        (uintptr_t)com_stub_53,
+        (uintptr_t)com_stub_54,
+        (uintptr_t)com_stub_55,
+        (uintptr_t)com_stub_56,
+        (uintptr_t)com_stub_57,
+        (uintptr_t)com_stub_58,
+        (uintptr_t)com_stub_59,
+        (uintptr_t)com_stub_60,
+        (uintptr_t)com_stub_61,
+        (uintptr_t)com_stub_62,
+        (uintptr_t)com_stub_63,
+        (uintptr_t)com_stub_64,
+        (uintptr_t)com_stub_65,
+        (uintptr_t)com_stub_66,
+        (uintptr_t)com_stub_67,
+        (uintptr_t)com_stub_68,
+        (uintptr_t)com_stub_69,
+        (uintptr_t)com_stub_70,
+        (uintptr_t)com_stub_71,
+        (uintptr_t)com_stub_72,
+        (uintptr_t)com_stub_73,
+        (uintptr_t)com_stub_74,
+        (uintptr_t)com_stub_75,
+        (uintptr_t)com_stub_76,
+        (uintptr_t)com_stub_77,
+        (uintptr_t)com_stub_78,
+        (uintptr_t)com_stub_79,
+        (uintptr_t)com_stub_80,
+        (uintptr_t)com_stub_81,
+        (uintptr_t)com_stub_82,
+        (uintptr_t)com_stub_83,
+        (uintptr_t)com_stub_84,
+        (uintptr_t)com_stub_85,
+        (uintptr_t)com_stub_86,
+        (uintptr_t)com_stub_87,
+        (uintptr_t)com_stub_88,
+        (uintptr_t)com_stub_89,
+        (uintptr_t)com_stub_90,
+        (uintptr_t)com_stub_91,
+        (uintptr_t)com_stub_92,
+        (uintptr_t)com_stub_93,
+        (uintptr_t)com_stub_94,
+        (uintptr_t)com_stub_95,
+        (uintptr_t)com_stub_96,
+        (uintptr_t)com_stub_97,
+        (uintptr_t)com_stub_98,
+        (uintptr_t)com_stub_99,
+        (uintptr_t)com_stub_100,
+        (uintptr_t)com_stub_101,
+        (uintptr_t)com_stub_102,
+        (uintptr_t)com_stub_103,
+        (uintptr_t)com_stub_104,
+        (uintptr_t)com_stub_105,
+        (uintptr_t)com_stub_106,
+        (uintptr_t)com_stub_107,
+        (uintptr_t)com_stub_108,
+        (uintptr_t)com_stub_109,
+        (uintptr_t)com_stub_110,
+        (uintptr_t)com_stub_111,
+        (uintptr_t)com_stub_112,
+        (uintptr_t)com_stub_113,
+        (uintptr_t)com_stub_114,
+        (uintptr_t)com_stub_115,
+        (uintptr_t)com_stub_116,
+        (uintptr_t)com_stub_117,
+        (uintptr_t)com_stub_118,
+        (uintptr_t)com_stub_119,
+        (uintptr_t)com_stub_120,
+        (uintptr_t)com_stub_121,
+        (uintptr_t)com_stub_122,
+        (uintptr_t)com_stub_123,
+        (uintptr_t)com_stub_124,
+        (uintptr_t)com_stub_125,
+        (uintptr_t)com_stub_126,
+        (uintptr_t)com_stub_127,
+        (uintptr_t)com_stub_128,
+        (uintptr_t)com_stub_129,
+        (uintptr_t)com_stub_130,
+        (uintptr_t)com_stub_131,
+        (uintptr_t)com_stub_132,
+        (uintptr_t)com_stub_133,
+        (uintptr_t)com_stub_134,
+        (uintptr_t)com_stub_135,
+        (uintptr_t)com_stub_136,
+        (uintptr_t)com_stub_137,
+        (uintptr_t)com_stub_138,
+        (uintptr_t)com_stub_139,
+        (uintptr_t)com_stub_140,
+        (uintptr_t)com_stub_141,
+        (uintptr_t)com_stub_142,
+        (uintptr_t)com_stub_143,
+        (uintptr_t)com_stub_144,
+        (uintptr_t)com_stub_145,
+        (uintptr_t)com_stub_146,
+        (uintptr_t)com_stub_147,
+        (uintptr_t)com_stub_148,
+        (uintptr_t)com_stub_149,
+        (uintptr_t)com_stub_150,
+        (uintptr_t)com_stub_151,
+        (uintptr_t)com_stub_152,
+        (uintptr_t)com_stub_153,
+        (uintptr_t)com_stub_154,
+        (uintptr_t)com_stub_155,
+        (uintptr_t)com_stub_156,
+        (uintptr_t)com_stub_157,
+        (uintptr_t)com_stub_158,
+        (uintptr_t)com_stub_159,
+        (uintptr_t)com_stub_160,
+        (uintptr_t)com_stub_161,
+        (uintptr_t)com_stub_162,
+        (uintptr_t)com_stub_163,
+        (uintptr_t)com_stub_164,
+        (uintptr_t)com_stub_165,
+        (uintptr_t)com_stub_166,
+        (uintptr_t)com_stub_167,
+        (uintptr_t)com_stub_168,
+        (uintptr_t)com_stub_169,
+        (uintptr_t)com_stub_170,
+        (uintptr_t)com_stub_171,
+        (uintptr_t)com_stub_172,
+        (uintptr_t)com_stub_173,
+        (uintptr_t)com_stub_174,
+        (uintptr_t)com_stub_175,
+        (uintptr_t)com_stub_176,
+        (uintptr_t)com_stub_177,
+        (uintptr_t)com_stub_178,
+        (uintptr_t)com_stub_179,
+        (uintptr_t)com_stub_180,
+        (uintptr_t)com_stub_181,
+        (uintptr_t)com_stub_182,
+        (uintptr_t)com_stub_183,
+        (uintptr_t)com_stub_184,
+        (uintptr_t)com_stub_185,
+        (uintptr_t)com_stub_186,
+        (uintptr_t)com_stub_187,
+        (uintptr_t)com_stub_188,
+        (uintptr_t)com_stub_189,
+        (uintptr_t)com_stub_190,
+        (uintptr_t)com_stub_191,
+        (uintptr_t)com_stub_192,
+        (uintptr_t)com_stub_193,
+        (uintptr_t)com_stub_194,
+        (uintptr_t)com_stub_195,
+        (uintptr_t)com_stub_196,
+        (uintptr_t)com_stub_197,
+        (uintptr_t)com_stub_198,
+        (uintptr_t)com_stub_199,
+        (uintptr_t)com_stub_200,
+        (uintptr_t)com_stub_201,
+        (uintptr_t)com_stub_202,
+        (uintptr_t)com_stub_203,
+        (uintptr_t)com_stub_204,
+        (uintptr_t)com_stub_205,
+        (uintptr_t)com_stub_206,
+        (uintptr_t)com_stub_207,
+        (uintptr_t)com_stub_208,
+        (uintptr_t)com_stub_209,
+        (uintptr_t)com_stub_210,
+        (uintptr_t)com_stub_211,
+        (uintptr_t)com_stub_212,
+        (uintptr_t)com_stub_213,
+        (uintptr_t)com_stub_214,
+        (uintptr_t)com_stub_215,
+        (uintptr_t)com_stub_216,
+        (uintptr_t)com_stub_217,
+        (uintptr_t)com_stub_218,
+        (uintptr_t)com_stub_219,
+        (uintptr_t)com_stub_220,
+        (uintptr_t)com_stub_221,
+        (uintptr_t)com_stub_222,
+        (uintptr_t)com_stub_223,
+        (uintptr_t)com_stub_224,
+        (uintptr_t)com_stub_225,
+        (uintptr_t)com_stub_226,
+        (uintptr_t)com_stub_227,
+        (uintptr_t)com_stub_228,
+        (uintptr_t)com_stub_229,
+        (uintptr_t)com_stub_230,
+        (uintptr_t)com_stub_231,
+        (uintptr_t)com_stub_232,
+        (uintptr_t)com_stub_233,
+        (uintptr_t)com_stub_234,
+        (uintptr_t)com_stub_235,
+        (uintptr_t)com_stub_236,
+        (uintptr_t)com_stub_237,
+        (uintptr_t)com_stub_238,
+        (uintptr_t)com_stub_239,
+        (uintptr_t)com_stub_240,
+        (uintptr_t)com_stub_241,
+        (uintptr_t)com_stub_242,
+        (uintptr_t)com_stub_243,
+        (uintptr_t)com_stub_244,
+        (uintptr_t)com_stub_245,
+        (uintptr_t)com_stub_246,
+        (uintptr_t)com_stub_247,
+        (uintptr_t)com_stub_248,
+        (uintptr_t)com_stub_249,
+        (uintptr_t)com_stub_250,
+        (uintptr_t)com_stub_251,
+        (uintptr_t)com_stub_252,
+        (uintptr_t)com_stub_253,
+        (uintptr_t)com_stub_254,
+        (uintptr_t)com_stub_255,
+        (uintptr_t)com_stub_256,
+        (uintptr_t)com_stub_257,
+        (uintptr_t)com_stub_258,
+        (uintptr_t)com_stub_259,
+        (uintptr_t)com_stub_260,
+        (uintptr_t)com_stub_261,
+        (uintptr_t)com_stub_262,
+        (uintptr_t)com_stub_263,
+        (uintptr_t)com_stub_264,
+        (uintptr_t)com_stub_265,
+        (uintptr_t)com_stub_266,
+        (uintptr_t)com_stub_267,
+        (uintptr_t)com_stub_268,
+        (uintptr_t)com_stub_269,
+        (uintptr_t)com_stub_270,
+        (uintptr_t)com_stub_271,
+        (uintptr_t)com_stub_272,
+        (uintptr_t)com_stub_273,
+        (uintptr_t)com_stub_274,
+        (uintptr_t)com_stub_275,
+        (uintptr_t)com_stub_276,
+        (uintptr_t)com_stub_277,
+        (uintptr_t)com_stub_278,
+        (uintptr_t)com_stub_279,
+        (uintptr_t)com_stub_280,
+        (uintptr_t)com_stub_281,
+        (uintptr_t)com_stub_282,
+        (uintptr_t)com_stub_283,
+        (uintptr_t)com_stub_284,
+        (uintptr_t)com_stub_285,
+        (uintptr_t)com_stub_286,
+        (uintptr_t)com_stub_287,
+        (uintptr_t)com_stub_288,
+        (uintptr_t)com_stub_289,
+        (uintptr_t)com_stub_290,
+        (uintptr_t)com_stub_291,
+        (uintptr_t)com_stub_292,
+        (uintptr_t)com_stub_293,
+        (uintptr_t)com_stub_294,
+        (uintptr_t)com_stub_295,
+        (uintptr_t)com_stub_296,
+        (uintptr_t)com_stub_297,
+        (uintptr_t)com_stub_298,
+        (uintptr_t)com_stub_299,
+        (uintptr_t)com_stub_300,
+        (uintptr_t)com_stub_301,
+        (uintptr_t)com_stub_302,
+        (uintptr_t)com_stub_303,
+        (uintptr_t)com_stub_304,
+        (uintptr_t)com_stub_305,
+        (uintptr_t)com_stub_306,
+        (uintptr_t)com_stub_307,
+        (uintptr_t)com_stub_308,
+        (uintptr_t)com_stub_309,
+        (uintptr_t)com_stub_310,
+        (uintptr_t)com_stub_311,
+        (uintptr_t)com_stub_312,
+        (uintptr_t)com_stub_313,
+        (uintptr_t)com_stub_314,
+        (uintptr_t)com_stub_315,
+        (uintptr_t)com_stub_316,
+        (uintptr_t)com_stub_317,
+        (uintptr_t)com_stub_318,
+        (uintptr_t)com_stub_319,
+        (uintptr_t)com_stub_320,
+        (uintptr_t)com_stub_321,
+        (uintptr_t)com_stub_322,
+        (uintptr_t)com_stub_323,
+        (uintptr_t)com_stub_324,
+        (uintptr_t)com_stub_325,
+        (uintptr_t)com_stub_326,
+        (uintptr_t)com_stub_327,
+        (uintptr_t)com_stub_328,
+        (uintptr_t)com_stub_329,
+        (uintptr_t)com_stub_330,
+        (uintptr_t)com_stub_331,
+        (uintptr_t)com_stub_332,
+        (uintptr_t)com_stub_333,
+        (uintptr_t)com_stub_334,
+        (uintptr_t)com_stub_335,
+        (uintptr_t)com_stub_336,
+        (uintptr_t)com_stub_337,
+        (uintptr_t)com_stub_338,
+        (uintptr_t)com_stub_339,
+        (uintptr_t)com_stub_340,
+        (uintptr_t)com_stub_341,
+        (uintptr_t)com_stub_342,
+        (uintptr_t)com_stub_343,
+        (uintptr_t)com_stub_344,
+        (uintptr_t)com_stub_345,
+        (uintptr_t)com_stub_346,
+        (uintptr_t)com_stub_347,
+        (uintptr_t)com_stub_348,
+        (uintptr_t)com_stub_349,
+        (uintptr_t)com_stub_350,
+        (uintptr_t)com_stub_351,
+        (uintptr_t)com_stub_352,
+        (uintptr_t)com_stub_353,
+        (uintptr_t)com_stub_354,
+        (uintptr_t)com_stub_355,
+        (uintptr_t)com_stub_356,
+        (uintptr_t)com_stub_357,
+        (uintptr_t)com_stub_358,
+        (uintptr_t)com_stub_359,
+        (uintptr_t)com_stub_360,
+        (uintptr_t)com_stub_361,
+        (uintptr_t)com_stub_362,
+        (uintptr_t)com_stub_363,
+        (uintptr_t)com_stub_364,
+        (uintptr_t)com_stub_365,
+        (uintptr_t)com_stub_366,
+        (uintptr_t)com_stub_367,
+        (uintptr_t)com_stub_368,
+        (uintptr_t)com_stub_369,
+        (uintptr_t)com_stub_370,
+        (uintptr_t)com_stub_371,
+        (uintptr_t)com_stub_372,
+        (uintptr_t)com_stub_373,
+        (uintptr_t)com_stub_374,
+        (uintptr_t)com_stub_375,
+        (uintptr_t)com_stub_376,
+        (uintptr_t)com_stub_377,
+        (uintptr_t)com_stub_378,
+        (uintptr_t)com_stub_379,
+        (uintptr_t)com_stub_380,
+        (uintptr_t)com_stub_381,
+        (uintptr_t)com_stub_382,
+        (uintptr_t)com_stub_383,
+        (uintptr_t)com_stub_384,
+        (uintptr_t)com_stub_385,
+        (uintptr_t)com_stub_386,
+        (uintptr_t)com_stub_387,
+        (uintptr_t)com_stub_388,
+        (uintptr_t)com_stub_389,
+        (uintptr_t)com_stub_390,
+        (uintptr_t)com_stub_391,
+        (uintptr_t)com_stub_392,
+        (uintptr_t)com_stub_393,
+        (uintptr_t)com_stub_394,
+        (uintptr_t)com_stub_395,
+        (uintptr_t)com_stub_396,
+        (uintptr_t)com_stub_397,
+        (uintptr_t)com_stub_398,
+        (uintptr_t)com_stub_399,
+        (uintptr_t)com_stub_400,
+        (uintptr_t)com_stub_401,
+        (uintptr_t)com_stub_402,
+        (uintptr_t)com_stub_403,
+        (uintptr_t)com_stub_404,
+        (uintptr_t)com_stub_405,
+        (uintptr_t)com_stub_406,
+        (uintptr_t)com_stub_407,
+        (uintptr_t)com_stub_408,
+        (uintptr_t)com_stub_409,
+        (uintptr_t)com_stub_410,
+        (uintptr_t)com_stub_411,
+        (uintptr_t)com_stub_412,
+        (uintptr_t)com_stub_413,
+        (uintptr_t)com_stub_414,
+        (uintptr_t)com_stub_415,
+        (uintptr_t)com_stub_416,
+        (uintptr_t)com_stub_417,
+        (uintptr_t)com_stub_418,
+        (uintptr_t)com_stub_419,
+        (uintptr_t)com_stub_420,
+        (uintptr_t)com_stub_421,
+        (uintptr_t)com_stub_422,
+        (uintptr_t)com_stub_423,
+        (uintptr_t)com_stub_424,
+        (uintptr_t)com_stub_425,
+        (uintptr_t)com_stub_426,
+        (uintptr_t)com_stub_427,
+        (uintptr_t)com_stub_428,
+        (uintptr_t)com_stub_429,
+        (uintptr_t)com_stub_430,
+        (uintptr_t)com_stub_431,
+        (uintptr_t)com_stub_432,
+        (uintptr_t)com_stub_433,
+        (uintptr_t)com_stub_434,
+        (uintptr_t)com_stub_435,
+        (uintptr_t)com_stub_436,
+        (uintptr_t)com_stub_437,
+        (uintptr_t)com_stub_438,
+        (uintptr_t)com_stub_439,
+        (uintptr_t)com_stub_440,
+        (uintptr_t)com_stub_441,
+        (uintptr_t)com_stub_442,
+        (uintptr_t)com_stub_443,
+        (uintptr_t)com_stub_444,
+        (uintptr_t)com_stub_445,
+        (uintptr_t)com_stub_446,
+        (uintptr_t)com_stub_447,
+        (uintptr_t)com_stub_448,
+        (uintptr_t)com_stub_449,
+        (uintptr_t)com_stub_450,
+        (uintptr_t)com_stub_451,
+        (uintptr_t)com_stub_452,
+        (uintptr_t)com_stub_453,
+        (uintptr_t)com_stub_454,
+        (uintptr_t)com_stub_455,
+        (uintptr_t)com_stub_456,
+        (uintptr_t)com_stub_457,
+        (uintptr_t)com_stub_458,
+        (uintptr_t)com_stub_459,
+        (uintptr_t)com_stub_460,
+        (uintptr_t)com_stub_461,
+        (uintptr_t)com_stub_462,
+        (uintptr_t)com_stub_463,
+        (uintptr_t)com_stub_464,
+        (uintptr_t)com_stub_465,
+        (uintptr_t)com_stub_466,
+        (uintptr_t)com_stub_467,
+        (uintptr_t)com_stub_468,
+        (uintptr_t)com_stub_469,
+        (uintptr_t)com_stub_470,
+        (uintptr_t)com_stub_471,
+        (uintptr_t)com_stub_472,
+        (uintptr_t)com_stub_473,
+        (uintptr_t)com_stub_474,
+        (uintptr_t)com_stub_475,
+        (uintptr_t)com_stub_476,
+        (uintptr_t)com_stub_477,
+        (uintptr_t)com_stub_478,
+        (uintptr_t)com_stub_479,
+        (uintptr_t)com_stub_480,
+        (uintptr_t)com_stub_481,
+        (uintptr_t)com_stub_482,
+        (uintptr_t)com_stub_483,
+        (uintptr_t)com_stub_484,
+        (uintptr_t)com_stub_485,
+        (uintptr_t)com_stub_486,
+        (uintptr_t)com_stub_487,
+        (uintptr_t)com_stub_488,
+        (uintptr_t)com_stub_489,
+        (uintptr_t)com_stub_490,
+        (uintptr_t)com_stub_491,
+        (uintptr_t)com_stub_492,
+        (uintptr_t)com_stub_493,
+        (uintptr_t)com_stub_494,
+        (uintptr_t)com_stub_495,
+        (uintptr_t)com_stub_496,
+        (uintptr_t)com_stub_497,
+        (uintptr_t)com_stub_498,
+        (uintptr_t)com_stub_499,
+        (uintptr_t)com_stub_500,
+        (uintptr_t)com_stub_501,
+        (uintptr_t)com_stub_502,
+        (uintptr_t)com_stub_503,
+        (uintptr_t)com_stub_504,
+        (uintptr_t)com_stub_505,
+        (uintptr_t)com_stub_506,
+        (uintptr_t)com_stub_507,
+        (uintptr_t)com_stub_508,
+        (uintptr_t)com_stub_509,
+        (uintptr_t)com_stub_510,
+        (uintptr_t)com_stub_511,
 };
 
 static uint32_t PE_MS_ABI com_add_ref(struct com_object *object)
@@ -782,7 +1117,7 @@ static void com_set_method(struct com_object *object, size_t slot, iat_patch_tar
     object->methods[slot] = (uintptr_t)method;
 }
 
-#define COM_METHOD(object, slot, function)                                                         \
+#define COM_METHOD(object, slot, function) \
     com_set_method((object), (slot), (iat_patch_target)(function))
 
 /*
@@ -971,7 +1306,9 @@ _Static_assert(sizeof(struct d3d12_command_queue_desc_x) == 32, "Xbox queue desc
 /* Pending queue jobs retain native image backing until presentation. */
 struct xbox_fence;
 struct queue_submission_list;
-enum queue_job_kind { QUEUE_JOB_EXECUTE, QUEUE_JOB_SIGNAL, QUEUE_JOB_PRESENT };
+enum queue_job_kind { QUEUE_JOB_EXECUTE,
+                      QUEUE_JOB_SIGNAL,
+                      QUEUE_JOB_PRESENT };
 struct queue_job {
     enum queue_job_kind kind;
     struct queue_job *next;
@@ -1010,7 +1347,7 @@ struct xbox_command_queue {
 static bool vulkan_check_result(VkResult r, const char *op)
 {
     if (r != VK_SUCCESS) {
-        fprintf(stderr, "[native] %s: VkResult=%d\n", op, (int)r);
+        log_err("[native] %s: VkResult=%d", op, (int)r);
         return false;
     }
     return true;
@@ -1098,7 +1435,7 @@ struct vulkan_image_backing {
 };
 struct upload_page {
     atomic_uint refs;
-    unsigned skin_cache_refs; /* protected by skin_jobs_lock */
+    unsigned skin_cache_refs;     /* protected by skin_jobs_lock */
     unsigned geometry_cache_refs; /* protected by geo_gpu_lock */
     bool geometry_dedicated;
     VkBuffer buffer;
@@ -1193,11 +1530,24 @@ static atomic_uint_fast64_t hud_indirect_recorded;
 static _Atomic(const char *) hud_last_reject;
 /* Atomic recording counters; one snapshot per successful host present. */
 enum hud_reject_kind {
-    HUD_R_LAYOUT, HUD_R_TOPOLOGY_HEADER, HUD_R_PARAMS, HUD_R_MODEL,
-    HUD_R_CAMERA, HUD_R_TOPOLOGY_DATA, HUD_R_TOPOLOGY_ALLOC,
-    HUD_R_HEADER_READ, HUD_R_FORMAT, HUD_R_AXIS, HUD_R_POSITION_LAYOUT,
-    HUD_R_POSITION_READ, HUD_R_POSITION_DECODE, HUD_R_DEGENERATE,
-    HUD_R_TARGET, HUD_R_UPLOAD, HUD_R_DRAW, HUD_R_COUNT
+    HUD_R_LAYOUT,
+    HUD_R_TOPOLOGY_HEADER,
+    HUD_R_PARAMS,
+    HUD_R_MODEL,
+    HUD_R_CAMERA,
+    HUD_R_TOPOLOGY_DATA,
+    HUD_R_TOPOLOGY_ALLOC,
+    HUD_R_HEADER_READ,
+    HUD_R_FORMAT,
+    HUD_R_AXIS,
+    HUD_R_POSITION_LAYOUT,
+    HUD_R_POSITION_READ,
+    HUD_R_POSITION_DECODE,
+    HUD_R_DEGENERATE,
+    HUD_R_TARGET,
+    HUD_R_UPLOAD,
+    HUD_R_DRAW,
+    HUD_R_COUNT
 };
 static const char *const hud_reject_names[HUD_R_COUNT] = {
     "descriptor layout", "topology header", "camera parameters", "model matrix",
@@ -1205,10 +1555,14 @@ static const char *const hud_reject_names[HUD_R_COUNT] = {
     "position header unreadable", "unsupported position format", "unsupported position axis",
     "position layout invalid", "position stream unreadable", "position decode/allocation",
     "no nondegenerate triangles", "debug target allocation", "command segment/upload allocation",
-    "native debug draw"
-};
-enum hud_filter_kind { HUD_F_PASS, HUD_F_VIEW, HUD_F_ROOT, HUD_F_GROUPS,
-                       HUD_F_STATE, HUD_F_INDIRECT, HUD_F_COUNT };
+    "native debug draw"};
+enum hud_filter_kind { HUD_F_PASS,
+                       HUD_F_VIEW,
+                       HUD_F_ROOT,
+                       HUD_F_GROUPS,
+                       HUD_F_STATE,
+                       HUD_F_INDIRECT,
+                       HUD_F_COUNT };
 /* Pass buckets: 0..8 color targets, depth yes/no, viewport class:
  * 2560x1440, 2048x2048, other, or absent. Separate direct/indirect. */
 #define HUD_PASS_COUNT (9u * 2u * 4u)
@@ -1233,16 +1587,21 @@ static double hud_fps, hud_ms;
 static uint64_t hud_now_ns(void)
 {
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts))
+        return 0;
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
 }
 static void hud_present_completed(uint64_t now)
 {
-    if (!now) return;
+    if (!now)
+        return;
     if (hud_previous_present && now > hud_previous_present)
         hud_ms = (double)(now - hud_previous_present) / 1e6;
     hud_previous_present = now;
-    if (!hud_rate_start) { hud_rate_start = now; return; }
+    if (!hud_rate_start) {
+        hud_rate_start = now;
+        return;
+    }
     ++hud_rate_frames;
     uint64_t elapsed = now - hud_rate_start;
     if (elapsed >= UINT64_C(500000000)) {
@@ -1282,8 +1641,13 @@ static bool geometry_debug_targets(struct vulkan_image_backing **color,
     pthread_mutex_lock(&geometry_target_lock);
     if (!geometry_color && !failed) {
         struct vulkan_image_desc desc = {.address = UINT64_MAX,
-            .width = GEOMETRY_WIDTH, .height = GEOMETRY_HEIGHT,
-            .format = 28, .flags = 1, .levels = 1, .layers = 1, .samples = 1};
+                                         .width = GEOMETRY_WIDTH,
+                                         .height = GEOMETRY_HEIGHT,
+                                         .format = 28,
+                                         .flags = 1,
+                                         .levels = 1,
+                                         .layers = 1,
+                                         .samples = 1};
         struct vulkan_image_backing *c = image_backing_create(&desc);
         desc.format = 40;
         desc.flags = 2;
@@ -1291,12 +1655,12 @@ static bool geometry_debug_targets(struct vulkan_image_backing **color,
         if (c && d) {
             geometry_color = c;
             geometry_depth = d;
-            fprintf(stderr, "[geometry] debug RGBA8 + D32 targets ready\n");
+            log_dbg("[geometry] debug RGBA8 + D32 targets ready");
         } else {
             image_backing_release(c);
             image_backing_release(d);
             failed = true;
-            fprintf(stderr, "[geometry] debug target allocation failed; leaving guest rendering intact\n");
+            log_err("[geometry] debug target allocation failed; leaving guest rendering intact");
         }
     }
     *color = geometry_color;
@@ -1378,14 +1742,14 @@ static void upload_destroy(struct upload_page *p)
         vkFreeMemory(vulkan.device, p->memory, NULL);
     free(p);
 }
-static struct upload_page *upload_new_kind(size_t n,bool geometry)
+static struct upload_page *upload_new_kind(size_t n, bool geometry)
 {
     struct upload_page *p = calloc(1, sizeof(*p));
     if (!p)
         return NULL;
     atomic_init(&p->refs, 1);
     p->size = n;
-    p->geometry_dedicated=geometry;
+    p->geometry_dedicated = geometry;
     VkBufferCreateInfo b = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = n,
@@ -1397,23 +1761,27 @@ static struct upload_page *upload_new_kind(size_t n,bool geometry)
     if (!VK(vkCreateBuffer(vulkan.device, &b, NULL, &p->buffer)))
         goto fail;
     vkGetBufferMemoryRequirements(vulkan.device, p->buffer, &req);
-    VkMemoryPropertyFlags visible=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    bool allocated=false;
-    if(geometry) {
+    VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    bool allocated = false;
+    if (geometry) {
         /* Prefer local memory only when the device exposes a coherent CPU
          * mapping. No extra copy or queue ownership transition is needed. */
-        for(uint32_t i=0;i<vulkan.memory_properties.memoryTypeCount;i++) {
-            VkMemoryPropertyFlags flags=vulkan.memory_properties.memoryTypes[i].propertyFlags;
-            if((req.memoryTypeBits&(1u<<i)) && (flags&(visible|VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))==(visible|VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
-                VkMemoryAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.allocationSize=req.size,.memoryTypeIndex=i};
-                if(vkAllocateMemory(vulkan.device,&ai,NULL,&p->memory)==VK_SUCCESS) {allocated=true;break;}
-                p->memory=VK_NULL_HANDLE;
+        for (uint32_t i = 0; i < vulkan.memory_properties.memoryTypeCount; i++) {
+            VkMemoryPropertyFlags flags = vulkan.memory_properties.memoryTypes[i].propertyFlags;
+            if ((req.memoryTypeBits & (1u << i)) && (flags & (visible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) == (visible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+                VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = i};
+                if (vkAllocateMemory(vulkan.device, &ai, NULL, &p->memory) == VK_SUCCESS) {
+                    allocated = true;
+                    break;
+                }
+                p->memory = VK_NULL_HANDLE;
             }
         }
     }
-    if ((!allocated && !vulkan_allocate_memory(req,visible,&p->memory)) ||
-        !VK(vkBindBufferMemory(vulkan.device,p->buffer,p->memory,0)) ||
-        !VK(vkMapMemory(vulkan.device,p->memory,0,n,0,(void **)&p->cpu))) goto fail;
+    if ((!allocated && !vulkan_allocate_memory(req, visible, &p->memory)) ||
+        !VK(vkBindBufferMemory(vulkan.device, p->buffer, p->memory, 0)) ||
+        !VK(vkMapMemory(vulkan.device, p->memory, 0, n, 0, (void **)&p->cpu)))
+        goto fail;
     return p;
 fail:
     upload_destroy(p);
@@ -1451,7 +1819,7 @@ static struct upload_page *upload_get(size_t n)
         atomic_store_explicit(&p->refs, 1, memory_order_relaxed);
     }
     pthread_mutex_unlock(&pool_lock);
-    return p ? p : upload_new_kind(n > UPLOAD_CHUNK ? n : UPLOAD_CHUNK,false);
+    return p ? p : upload_new_kind(n > UPLOAD_CHUNK ? n : UPLOAD_CHUNK, false);
 }
 static void descriptor_put(struct descriptor_page *p)
 {
@@ -2080,9 +2448,12 @@ static VkImageView sample_view(const struct vulkan_sampled_image *binding)
     }
 
     static const VkComponentSwizzle swizzles[] = {
-        VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
-        VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A,
-        VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE,
+        VK_COMPONENT_SWIZZLE_R,
+        VK_COMPONENT_SWIZZLE_G,
+        VK_COMPONENT_SWIZZLE_B,
+        VK_COMPONENT_SWIZZLE_A,
+        VK_COMPONENT_SWIZZLE_ZERO,
+        VK_COMPONENT_SWIZZLE_ONE,
     };
     VkComponentSwizzle selectors[4];
     for (unsigned index = 0; index < 4; ++index) {
@@ -2175,7 +2546,7 @@ static bool vulkan_create_replacement_layout(void)
         i += words;
     }
     if (!packed_shader_abi) {
-        fprintf(stderr, "[native] stale replacement vertex shader; rebuild replacement_vs.spv\n");
+        log_err("[native] stale replacement vertex shader; rebuild replacement_vs.spv");
         return false;
     }
     if (!VK(vkCreateShaderModule(vulkan.device, &sm, NULL, &vulkan.replacement_vertex_module)))
@@ -2332,15 +2703,14 @@ static bool vulkan_initialize(void)
     dummy_texture = image_backing_create(&dd);
     if (!dummy_texture)
         goto fail;
-    fprintf(stderr,
-            "[native] raw Vulkan device ready: %s (%s)\n",
-            vulkan.physical_properties.deviceName,
-            "WSI");
+    log_info("[native] raw Vulkan device ready: %s (%s)",
+             vulkan.physical_properties.deviceName,
+             "WSI");
     pthread_mutex_unlock(&init_lock);
     return true;
 fail:
     init_failed = true;
-    fprintf(stderr, "[native] Vulkan initialization failed\n");
+    log_err("[native] Vulkan initialization failed");
     pthread_mutex_unlock(&init_lock);
     return false;
 }
@@ -2486,8 +2856,7 @@ static struct vulkan_upload_slice command_segment_upload_from(struct vulkan_comm
 static struct vulkan_upload_slice command_segment_upload(struct vulkan_command_segment *segment,
                                                          size_t n)
 {
-    return segment ? command_segment_upload_from(segment, &segment->uploads, n) :
-                     (struct vulkan_upload_slice){0};
+    return segment ? command_segment_upload_from(segment, &segment->uploads, n) : (struct vulkan_upload_slice){0};
 }
 static bool command_segment_defer_read(struct vulkan_command_segment *segment,
                                        void *ctx,
@@ -2562,8 +2931,9 @@ static bool run_pending_read(struct pending_read *p)
                 unsigned sx = p->source_x + x;
                 unsigned sy = p->source_y + (unsigned)y;
                 size_t position = ((size_t)(sy / p->tile_height) * p->tile_columns +
-                    sx / p->tile_width) * p->tile_bytes +
-                    ui_tile_offset(p->tile_mode, p->element_bytes, true, sx, sy);
+                                   sx / p->tile_width) *
+                                      p->tile_bytes +
+                                  ui_tile_offset(p->tile_mode, p->element_bytes, true, sx, sy);
                 if (position > p->tiled_footprint - p->element_bytes) {
                     ok = false;
                     break;
@@ -2606,9 +2976,12 @@ upload_owner(struct vulkan_command_segment *segment, const void *ptr, size_t *of
                 return p;
             }
         }
-    for(struct skin_page_ref *r=segment->skin_page_refs;r;r=r->next) {
-        uintptr_t b=(uintptr_t)r->page->cpu;
-        if(a>=b && a-b<r->page->size) {*off=a-b;return r->page;}
+    for (struct skin_page_ref *r = segment->skin_page_refs; r; r = r->next) {
+        uintptr_t b = (uintptr_t)r->page->cpu;
+        if (a >= b && a - b < r->page->size) {
+            *off = a - b;
+            return r->page;
+        }
     }
     return NULL;
 }
@@ -2630,8 +3003,8 @@ static bool command_segment_upload_image_region(struct vulkan_command_segment *s
     bool compressed;
     unsigned bytes = dxgi_format_block_bytes(image->desc.format, &compressed);
     if (!bytes || (compressed && ((x & 3u) || (y & 3u) ||
-        ((width & 3u) && x + width != mip_width) ||
-        ((height & 3u) && y + height != mip_height))))
+                                  ((width & 3u) && x + width != mip_width) ||
+                                  ((height & 3u) && y + height != mip_height))))
         return false;
     size_t row = (size_t)(compressed ? (width + 3u) / 4u : width) * bytes;
     size_t rows = compressed ? (height + 3u) / 4u : height;
@@ -2650,7 +3023,7 @@ static bool command_segment_upload_image_region(struct vulkan_command_segment *s
             memcpy((char *)upload.cpu + index * row,
                    (const char *)raw + index * source_pitch, row);
     } else if (!upload_rows_later(segment, context, read, address, upload.cpu,
-                                 row, rows, source_pitch, row)) {
+                                  row, rows, source_pitch, row)) {
         return false;
     }
     VkBufferImageCopy copy = {
@@ -2707,8 +3080,8 @@ static bool texture_payload_valid(const struct vulkan_image_desc *description,
 }
 
 static bool texture_upload_payload(struct vulkan_command_segment *segment,
-                                    struct vulkan_image_backing *image,
-                                    const void *raw, size_t length, size_t pitch)
+                                   struct vulkan_image_backing *image,
+                                   const void *raw, size_t length, size_t pitch)
 {
     if (!texture_payload_valid(&image->desc, length, pitch))
         return false;
@@ -2720,8 +3093,8 @@ static bool texture_upload_payload(struct vulkan_command_segment *segment,
         size_t row, rows;
         if (!image_mip_rows(&image->desc, mip, &row, &rows) ||
             !command_segment_upload_image_region(segment, image, mip, 0, 0,
-                image_mip_extent(image->desc.width, mip), image_mip_extent(image->desc.height, mip),
-                (const char *)raw + offset, row, NULL, NULL, 0))
+                                                 image_mip_extent(image->desc.width, mip), image_mip_extent(image->desc.height, mip),
+                                                 (const char *)raw + offset, row, NULL, NULL, 0))
             return false;
         offset += row * rows;
     }
@@ -2966,7 +3339,7 @@ static VkDescriptorSet command_segment_bind_descriptors(struct vulkan_command_se
                       VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
         }
         im[i] = (VkDescriptorImageInfo){linear ? vulkan.linear_sampler : vulkan.nearest_sampler,
-                                       view, VK_IMAGE_LAYOUT_GENERAL};
+                                        view, VK_IMAGE_LAYOUT_GENERAL};
     }
     struct descriptor_page *p = segment->descriptors;
     if (!p || p->used >= SETS) {
@@ -3003,7 +3376,7 @@ static VkDescriptorSet command_segment_bind_descriptors(struct vulkan_command_se
 static VkRect2D vulkan_clamp_rect(const struct vulkan_rect *rectangle, unsigned w, unsigned h)
 {
     int64_t x = rectangle ? rectangle->left : 0, y = rectangle ? rectangle->top : 0,
-            x1 = rectangle ? rectangle->right : w, y1 = rectangle ? rectangle->bottom : h;
+            x1 = rectangle ? rectangle->right : (int64_t)w, y1 = rectangle ? rectangle->bottom : (int64_t)h;
     if (x < 0)
         x = 0;
     if (y < 0)
@@ -3144,7 +3517,9 @@ static bool vulkan_record_draw(struct vulkan_command_segment *segment,
             (alpha_target ? 8u : 0u) |
             (draw->mode == 12 && draw->textures[1].image ? 16u : 0u) |
             (draw->mode == 12 && draw->textures[1].image &&
-             vulkan_format_is_srgb(sampled_image_format(&draw->textures[1])) ? 32u : 0u)};
+                     vulkan_format_is_srgb(sampled_image_format(&draw->textures[1]))
+                 ? 32u
+                 : 0u)};
     float gamma_exponent = draw->video_gamma > 0.0f ? draw->video_gamma : 1.0f;
     memcpy(&args[10], &gamma_exponent, sizeof(gamma_exponent));
     vkCmdPushConstants(segment->command_buffer,
@@ -3224,13 +3599,14 @@ static bool command_segment_clear_color(struct vulkan_command_segment *segment,
     VkClearValue v;
     if (vulkan_format_is_uint(image->format)) {
         for (unsigned i = 0; i < 4; i++)
-            v.color.uint32[i] = isnan(c[i]) || c[i] <= 0                   ? 0
+            v.color.uint32[i] = isnan(c[i]) || c[i] <= 0    ? 0
                                 : c[i] >= (float)UINT32_MAX ? UINT32_MAX
                                                             : (uint32_t)c[i];
     } else if (vulkan_format_is_sint(image->format)) {
         for (unsigned i = 0; i < 4; ++i)
-            v.color.int32[i] = isnan(c[i]) ? 0 : c[i] <= (float)INT32_MIN ? INT32_MIN :
-                               c[i] >= (float)INT32_MAX ? INT32_MAX : (int32_t)c[i];
+            v.color.int32[i] = isnan(c[i]) ? 0 : c[i] <= (float)INT32_MIN ? INT32_MIN
+                                             : c[i] >= (float)INT32_MAX   ? INT32_MAX
+                                                                          : (int32_t)c[i];
     } else {
         memcpy(v.color.float32, c, 16);
         if (image->desc.format == 65)
@@ -3274,8 +3650,8 @@ static bool image_copy_region_valid(const struct vulkan_image_backing *image,
     if (!dxgi_format_block_bytes(image->desc.format, &compressed))
         return false;
     if (compressed && ((x & 3u) || (y & 3u) ||
-        ((width & 3u) && x + width != mip_width) ||
-        ((height & 3u) && y + height != mip_height)))
+                       ((width & 3u) && x + width != mip_width) ||
+                       ((height & 3u) && y + height != mip_height)))
         return false;
     if (image->desc.samples > 1 && (x || y || width != mip_width || height != mip_height))
         return false;
@@ -3283,11 +3659,11 @@ static bool image_copy_region_valid(const struct vulkan_image_backing *image,
 }
 
 static bool command_segment_copy_image_region(struct vulkan_command_segment *segment,
-                                               struct vulkan_image_backing *destination,
-                                               unsigned destination_mip, unsigned dx, unsigned dy,
-                                               struct vulkan_image_backing *source,
-                                               unsigned source_mip, unsigned sx, unsigned sy,
-                                               unsigned width, unsigned height)
+                                              struct vulkan_image_backing *destination,
+                                              unsigned destination_mip, unsigned dx, unsigned dy,
+                                              struct vulkan_image_backing *source,
+                                              unsigned source_mip, unsigned sx, unsigned sy,
+                                              unsigned width, unsigned height)
 {
     if (!segment || segment->closed || !destination || !source || destination == source ||
         !dxgi_views_compatible(destination->desc.format, source->desc.format) ||
@@ -3324,7 +3700,7 @@ static bool command_segment_copy_image(struct vulkan_command_segment *segment,
         return false;
     for (unsigned mip = 0; mip < image_mip_count(&source->desc); ++mip) {
         if (!command_segment_copy_image_region(segment, destination, mip, 0, 0, source, mip, 0, 0,
-                image_mip_extent(source->desc.width, mip), image_mip_extent(source->desc.height, mip)))
+                                               image_mip_extent(source->desc.width, mip), image_mip_extent(source->desc.height, mip)))
             return false;
     }
     return true;
@@ -3362,7 +3738,7 @@ static void queue_destroy_vulkan_state(struct xbox_command_queue *command_queue)
         return;
     queue_destroy_presentation(command_queue);
     if (!queue_wait_vulkan(command_queue))
-        fprintf(stderr, "[native] Vulkan queue wait failed\n");
+        log_err("[native] Vulkan queue wait failed");
     while (command_queue->in_flight_head) {
         struct in_flight *p = command_queue->in_flight_head;
         command_queue->in_flight_head = p->next;
@@ -3387,8 +3763,7 @@ static bool queue_submit_segment_with_signal(struct xbox_command_queue *command_
         return false;
     for (struct pending_read *p = segment->reads; p; p = p->next)
         if (!run_pending_read(p)) {
-            fprintf(stderr,
-                    "[native] guest upload failed va=%#llx bytes=%zu\n",
+            log_err("[native] guest upload failed va=%#llx bytes=%zu",
                     (unsigned long long)p->va,
                     p->bytes);
             return false;
@@ -3438,7 +3813,7 @@ static bool queue_submit_segment_with_signal(struct xbox_command_queue *command_
  * for the unimplemented deferred lighting/resolve pass, not an alpha-key
  * overlay. Both the scene and all subsequent guest draws use the same queue. */
 static bool queue_resolve_geometry_locked(struct xbox_command_queue *queue,
-                                         struct vulkan_image_backing *target)
+                                          struct vulkan_image_backing *target)
 {
     struct vulkan_image_backing *source;
     pthread_mutex_lock(&geometry_target_lock);
@@ -3454,11 +3829,7 @@ static bool queue_resolve_geometry_locked(struct xbox_command_queue *queue,
     struct vulkan_upload_slice b = command_segment_upload(r, 256);
     const float black[4] = {0, 0, 0, 0};
     struct vulkan_draw_parameters d = {
-        .target = target, .textures = {{source, 0}},
-        .vb = b, .constants = b, .mode = 12, .blend = 2,
-        .topology = 4, .count = 3, .instances = 1,
-        .viewport = {0, 0, (float)target->desc.width, (float)target->desc.height, 0, 1},
-        .scissor = {0, 0, (int32_t)target->desc.width, (int32_t)target->desc.height}};
+        .target = target, .textures = {{source, 0}}, .vb = b, .constants = b, .mode = 12, .blend = 2, .topology = 4, .count = 3, .instances = 1, .viewport = {0, 0, (float)target->desc.width, (float)target->desc.height, 0, 1}, .scissor = {0, 0, (int32_t)target->desc.width, (int32_t)target->desc.height}};
     /* Prepare and submit clear + resolve together. A failed recording cannot
      * clear the guest image without the matching scene draw. */
     bool ok = b.va && command_segment_clear_color(r, target, black, 0, NULL) &&
@@ -3556,7 +3927,7 @@ static bool queue_create_swapchain(struct xbox_command_queue *command_queue)
     if (!VK(vkGetPhysicalDeviceSurfaceSupportKHR(
             vulkan.physical_device, vulkan.graphics_family, wsi.surface, &supports)) ||
         !supports) {
-        fprintf(stderr, "[native] graphics family cannot present to SDL surface\n");
+        log_err("[native] graphics family cannot present to SDL surface");
         return false;
     }
     VkSurfaceCapabilitiesKHR caps;
@@ -3672,7 +4043,7 @@ static bool queue_create_swapchain(struct xbox_command_queue *command_queue)
     VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (!VK(vkCreateFence(vulkan.device, &fi, NULL, &wsi.acquire)))
         goto fail;
-    fprintf(stderr, "[native] Vulkan swapchain %ux%u images=%u\n", e.width, e.height, n);
+    log_info("[native] Vulkan swapchain %ux%u images=%u", e.width, e.height, n);
     return true;
 fail:
     queue_destroy_swapchain(command_queue);
@@ -3686,7 +4057,8 @@ static void debug_hud_record(struct vulkan_command_segment *segment,
                              bool debug_shown, bool integrated, uint64_t draws,
                              uint64_t triangles, const struct hud_sample *sample)
 {
-    if (!(window_debug_hud ? window_debug_hud() : debug_hud_initial)) return;
+    if (!(window_debug_hud ? window_debug_hud() : debug_hud_initial))
+        return;
     static const char *const names[] = {"ORIGINAL", "SOLID", "WIREFRAME", "DEPTH", "NORMALS", "AXIS COLORS"};
     char title[80], rate[80], calls[80], matched[80], submitted[80], status[80], reject[80], indirect[80];
     snprintf(title, sizeof(title), "MODE %u: %s  %s / %s", mode,
@@ -3705,10 +4077,9 @@ static void debug_hud_record(struct vulkan_command_segment *segment,
              (unsigned long long)(sample->rejected - hud_previous.rejected));
     snprintf(submitted, sizeof(submitted), "DRAW CALLS: %llu  TRIANGLES: %llu",
              (unsigned long long)draws, (unsigned long long)triangles);
-    snprintf(status, sizeof(status), "%s", !mode ? "SHOWING: ORIGINAL (DEBUG OFF)" :
-             integrated ? "SHOWING: ORDERED SCENE + GAME UI" :
-             debug_shown ? "SHOWING: GEOMETRY FALLBACK (UI TARGET NOT RESOLVED)" :
-                           "SHOWING: ORIGINAL (NO SUBMITTED GEOMETRY)");
+    snprintf(status, sizeof(status), "%s", !mode ? "SHOWING: ORIGINAL (DEBUG OFF)" : integrated ? "SHOWING: ORDERED SCENE + GAME UI"
+                                                                                 : debug_shown  ? "SHOWING: GEOMETRY FALLBACK (UI TARGET NOT RESOLVED)"
+                                                                                                : "SHOWING: ORIGINAL (NO SUBMITTED GEOMETRY)");
     const char *reason = atomic_load_explicit(&hud_last_reject, memory_order_relaxed);
     snprintf(reject, sizeof(reject), "LAST REJECT: %s", reason ? reason : "NONE");
     snprintf(indirect, sizeof(indirect), "UNCULLED INDIRECT RECORDED: %llu",
@@ -3717,15 +4088,17 @@ static void debug_hud_record(struct vulkan_command_segment *segment,
      * unsupported formats and offscreen pass buckets. No extra guest reads. */
     char counts[5][96], filter[96], format[96], bad[96], pass[4][96];
     uint64_t r[HUD_R_COUNT], f[HUD_F_COUNT];
-    for (unsigned i = 0; i < HUD_R_COUNT; ++i) r[i] = sample->reasons[i] - hud_previous.reasons[i];
-    for (unsigned i = 0; i < HUD_F_COUNT; ++i) f[i] = sample->filters[i] - hud_previous.filters[i];
+    for (unsigned i = 0; i < HUD_R_COUNT; ++i)
+        r[i] = sample->reasons[i] - hud_previous.reasons[i];
+    for (unsigned i = 0; i < HUD_F_COUNT; ++i)
+        f[i] = sample->filters[i] - hud_previous.filters[i];
 #define HUD_N(v) ((unsigned long long)(v))
     snprintf(counts[0], sizeof(counts[0]), "REJ LAYOUT:%llu TOPO HDR:%llu PARAM:%llu MODEL:%llu",
              HUD_N(r[HUD_R_LAYOUT]), HUD_N(r[HUD_R_TOPOLOGY_HEADER]), HUD_N(r[HUD_R_PARAMS]), HUD_N(r[HUD_R_MODEL]));
     snprintf(counts[1], sizeof(counts[1]), "REJ CAMERA:%llu TOPO DATA:%llu ALLOC:%llu",
              HUD_N(r[HUD_R_CAMERA]), HUD_N(r[HUD_R_TOPOLOGY_DATA]), HUD_N(r[HUD_R_TOPOLOGY_ALLOC]));
     snprintf(counts[2], sizeof(counts[2]), "REJ HDR READ:%llu FORMAT/AXIS:%llu POS LAYOUT:%llu",
-             HUD_N(r[HUD_R_HEADER_READ]), HUD_N(r[HUD_R_FORMAT]+r[HUD_R_AXIS]), HUD_N(r[HUD_R_POSITION_LAYOUT]));
+             HUD_N(r[HUD_R_HEADER_READ]), HUD_N(r[HUD_R_FORMAT] + r[HUD_R_AXIS]), HUD_N(r[HUD_R_POSITION_LAYOUT]));
     snprintf(counts[3], sizeof(counts[3]), "REJ POS READ:%llu DECODE:%llu DEGENERATE:%llu",
              HUD_N(r[HUD_R_POSITION_READ]), HUD_N(r[HUD_R_POSITION_DECODE]), HUD_N(r[HUD_R_DEGENERATE]));
     snprintf(counts[4], sizeof(counts[4]), "REJ TARGET:%llu UPLOAD:%llu DRAW:%llu",
@@ -3733,59 +4106,77 @@ static void debug_hud_record(struct vulkan_command_segment *segment,
     snprintf(filter, sizeof(filter), "SKIP PASS:%llu VIEW:%llu ROOT:%llu GROUP:%llu STATE:%llu IND:%llu",
              HUD_N(f[HUD_F_PASS]), HUD_N(f[HUD_F_VIEW]), HUD_N(f[HUD_F_ROOT]),
              HUD_N(f[HUD_F_GROUPS]), HUD_N(f[HUD_F_STATE]), HUD_N(f[HUD_F_INDIRECT]));
-    uint64_t seen = 0, top[3] = {0}; unsigned ids[3] = {0};
+    uint64_t seen = 0, top[3] = {0};
+    unsigned ids[3] = {0};
     for (unsigned i = 0; i < HUD_FORMAT_COUNT; ++i) {
         seen += sample->formats[i] - hud_previous.formats[i];
         uint64_t hits = sample->bad_formats[i] - hud_previous.bad_formats[i];
-        for (unsigned j = 0; j < 3; ++j) if (hits > top[j]) {
-            for (unsigned k = 2; k > j; --k) { top[k] = top[k-1]; ids[k] = ids[k-1]; }
-            top[j] = hits; ids[j] = i; break;
-        }
+        for (unsigned j = 0; j < 3; ++j)
+            if (hits > top[j]) {
+                for (unsigned k = 2; k > j; --k) {
+                    top[k] = top[k - 1];
+                    ids[k] = ids[k - 1];
+                }
+                top[j] = hits;
+                ids[j] = i;
+                break;
+            }
     }
     snprintf(format, sizeof(format), "POS HDR:%llu  0X42:%llu  0X63:%llu", HUD_N(seen),
-             HUD_N(sample->formats[0x42]-hud_previous.formats[0x42]),
-             HUD_N(sample->formats[0x63]-hud_previous.formats[0x63]));
+             HUD_N(sample->formats[0x42] - hud_previous.formats[0x42]),
+             HUD_N(sample->formats[0x63] - hud_previous.formats[0x63]));
     size_t used = (size_t)snprintf(bad, sizeof(bad), "TOP UNSUPPORTED FORMATS:");
     for (unsigned i = 0; i < 3 && top[i] && used < sizeof(bad); ++i)
-        used += (size_t)snprintf(bad+used, sizeof(bad)-used, " %03X:%llu", ids[i], HUD_N(top[i]));
-    if (!top[0]) snprintf(bad, sizeof(bad), "TOP UNSUPPORTED FORMATS: NONE");
+        used += (size_t)snprintf(bad + used, sizeof(bad) - used, " %03X:%llu", ids[i], HUD_N(top[i]));
+    if (!top[0])
+        snprintf(bad, sizeof(bad), "TOP UNSUPPORTED FORMATS: NONE");
     const unsigned main_pass = hud_pass_index(6, true, 0), body_pass = hud_pass_index(5, false, 1);
     unsigned chosen[4] = {main_pass, body_pass, HUD_PASS_COUNT, HUD_PASS_COUNT};
     uint64_t best[2] = {0};
     for (unsigned i = 0; i < HUD_PASS_COUNT; ++i) {
-        if (i == main_pass || i == body_pass) continue;
-        uint64_t hits = sample->passes[0][i]-hud_previous.passes[0][i] +
-                        sample->passes[1][i]-hud_previous.passes[1][i];
-        if (hits > best[0]) { best[1] = best[0]; chosen[3] = chosen[2]; best[0] = hits; chosen[2] = i; }
-        else if (hits > best[1]) { best[1] = hits; chosen[3] = i; }
+        if (i == main_pass || i == body_pass)
+            continue;
+        uint64_t hits = sample->passes[0][i] - hud_previous.passes[0][i] +
+                        sample->passes[1][i] - hud_previous.passes[1][i];
+        if (hits > best[0]) {
+            best[1] = best[0];
+            chosen[3] = chosen[2];
+            best[0] = hits;
+            chosen[2] = i;
+        } else if (hits > best[1]) {
+            best[1] = hits;
+            chosen[3] = i;
+        }
     }
     static const char *const views[] = {"2560X1440", "2048X2048", "OTHER VIEW", "NO VIEW"};
     for (unsigned i = 0; i < 4; ++i) {
         unsigned k = chosen[i];
-        if (k == HUD_PASS_COUNT) { snprintf(pass[i], sizeof(pass[i]), "OTHER PASS: NONE"); continue; }
-        snprintf(pass[i], sizeof(pass[i]), "PASS %uRT D%u %s: DIRECT %llu IND %llu", k/8, (k/4)%2, views[k%4],
-                 HUD_N(sample->passes[0][k]-hud_previous.passes[0][k]),
-                 HUD_N(sample->passes[1][k]-hud_previous.passes[1][k]));
+        if (k == HUD_PASS_COUNT) {
+            snprintf(pass[i], sizeof(pass[i]), "OTHER PASS: NONE");
+            continue;
+        }
+        snprintf(pass[i], sizeof(pass[i]), "PASS %uRT D%u %s: DIRECT %llu IND %llu", k / 8, (k / 4) % 2, views[k % 4],
+                 HUD_N(sample->passes[0][k] - hud_previous.passes[0][k]),
+                 HUD_N(sample->passes[1][k] - hud_previous.passes[1][k]));
     }
 #undef HUD_N
     const char *lines[] = {title, rate, calls, matched, submitted, indirect, status, reject,
-        counts[0], counts[1], counts[2], counts[3], counts[4], filter, format, bad,
-        pass[0], pass[1], pass[2], pass[3]};
+                           counts[0], counts[1], counts[2], counts[3], counts[4], filter, format, bad,
+                           pass[0], pass[1], pass[2], pass[3]};
     uint32_t w = target->desc.width, h = target->desc.height;
-    size_t n = debug_hud_build(NULL, 0, w, h, lines, sizeof(lines)/sizeof(lines[0]));
-    if (!n || n > UINT32_MAX || n > SIZE_MAX / sizeof(struct debug_hud_vertex)) return;
+    size_t n = debug_hud_build(NULL, 0, w, h, lines, sizeof(lines) / sizeof(lines[0]));
+    if (!n || n > UINT32_MAX || n > SIZE_MAX / sizeof(struct debug_hud_vertex))
+        return;
     struct vulkan_upload_slice vb = command_segment_upload(segment, n * sizeof(struct debug_hud_vertex));
     struct vulkan_upload_slice cb = command_segment_upload(segment, 16);
-    if (!vb.va || !cb.va) return;
-    if (debug_hud_build(vb.cpu, n, w, h, lines, sizeof(lines)/sizeof(lines[0])) != n) return;
-    const float white[4] = {1,1,1,1};
+    if (!vb.va || !cb.va)
+        return;
+    if (debug_hud_build(vb.cpu, n, w, h, lines, sizeof(lines) / sizeof(lines[0])) != n)
+        return;
+    const float white[4] = {1, 1, 1, 1};
     memcpy(cb.cpu, white, sizeof(white));
     struct vulkan_draw_parameters draw = {
-        .target = target, .vb = vb, .constants = cb, .mode = 1,
-        .blend = 0, .topology = 4, .stride = sizeof(struct debug_hud_vertex),
-        .cb_bytes = 16, .count = (unsigned)n, .instances = 1,
-        .viewport = {0,0,(float)w,(float)h,0,1},
-        .scissor = {0,0,(int32_t)w,(int32_t)h}};
+        .target = target, .vb = vb, .constants = cb, .mode = 1, .blend = 0, .topology = 4, .stride = sizeof(struct debug_hud_vertex), .cb_bytes = 16, .count = (unsigned)n, .instances = 1, .viewport = {0, 0, (float)w, (float)h, 0, 1}, .scissor = {0, 0, (int32_t)w, (int32_t)h}};
     /* Best effort only: an unavailable HUD never suppresses presentation. */
     (void)vulkan_record_draw(segment, &draw);
 }
@@ -3885,7 +4276,7 @@ static bool queue_present_vulkan(struct xbox_command_queue *command_queue,
             static unsigned debug_frames;
             unsigned frame = ++debug_frames;
             if (frame <= 8 || !(frame & (frame - 1)))
-                fprintf(stderr, "[geometry] present frame=%u draws=%llu mode=%u\n",
+                log_dbg("[geometry] present frame=%u draws=%llu mode=%u",
                         frame, (unsigned long long)debug_draws, geometry_debug_mode());
         }
     }
@@ -4102,57 +4493,78 @@ struct xbox_page_mapping {
 static pthread_rwlock_t page_mapping_lock = PTHREAD_RWLOCK_INITIALIZER;
 /* Only D3D12-owned mmap ranges participate. Guest supplied memory and XMem
  * allocations still use fault-checked I/O: a GPU mapping is not a lifetime pin. */
-struct owned_host_range { uintptr_t base; size_t size; };
+struct owned_host_range {
+    uintptr_t base;
+    size_t size;
+};
 static pthread_rwlock_t owned_host_lock = PTHREAD_RWLOCK_INITIALIZER;
 static struct owned_host_range *owned_host_ranges;
 static size_t owned_host_count, owned_host_capacity;
 static size_t owned_host_lower(uintptr_t base)
 {
-    size_t lo=0, hi=owned_host_count;
-    while(lo<hi) { size_t m=lo+(hi-lo)/2; if(owned_host_ranges[m].base<base) lo=m+1; else hi=m; }
+    size_t lo = 0, hi = owned_host_count;
+    while (lo < hi) {
+        size_t m = lo + (hi - lo) / 2;
+        if (owned_host_ranges[m].base < base)
+            lo = m + 1;
+        else
+            hi = m;
+    }
     return lo;
 }
-static void owned_host_register(void *ptr,size_t size)
+static void owned_host_register(void *ptr, size_t size)
 {
-    uintptr_t base=(uintptr_t)ptr;
-    if(!base || !size || size>UINTPTR_MAX-base) return;
+    uintptr_t base = (uintptr_t)ptr;
+    if (!base || !size || size > UINTPTR_MAX - base)
+        return;
     pthread_rwlock_wrlock(&owned_host_lock);
-    size_t i=owned_host_lower(base);
-    if(owned_host_count==owned_host_capacity) {
-        size_t cap=owned_host_capacity?owned_host_capacity*2:64;
-        if(cap<owned_host_capacity || cap>SIZE_MAX/sizeof(*owned_host_ranges)) goto done;
-        void *p=realloc(owned_host_ranges,cap*sizeof(*owned_host_ranges));
-        if(!p) goto done;
-        owned_host_ranges=p;owned_host_capacity=cap;
+    size_t i = owned_host_lower(base);
+    if (owned_host_count == owned_host_capacity) {
+        size_t cap = owned_host_capacity ? owned_host_capacity * 2 : 64;
+        if (cap < owned_host_capacity || cap > SIZE_MAX / sizeof(*owned_host_ranges))
+            goto done;
+        void *p = realloc(owned_host_ranges, cap * sizeof(*owned_host_ranges));
+        if (!p)
+            goto done;
+        owned_host_ranges = p;
+        owned_host_capacity = cap;
     }
-    if((i && owned_host_ranges[i-1].size>base-owned_host_ranges[i-1].base) ||
-       (i<owned_host_count && size>owned_host_ranges[i].base-base)) goto done;
-    memmove(owned_host_ranges+i+1,owned_host_ranges+i,(owned_host_count-i)*sizeof(*owned_host_ranges));
-    owned_host_ranges[i]=(struct owned_host_range){base,size};++owned_host_count;
+    if ((i && owned_host_ranges[i - 1].size > base - owned_host_ranges[i - 1].base) ||
+        (i < owned_host_count && size > owned_host_ranges[i].base - base))
+        goto done;
+    memmove(owned_host_ranges + i + 1, owned_host_ranges + i, (owned_host_count - i) * sizeof(*owned_host_ranges));
+    owned_host_ranges[i] = (struct owned_host_range){base, size};
+    ++owned_host_count;
 done:
     pthread_rwlock_unlock(&owned_host_lock);
 }
-static void owned_host_unmap(void *ptr,size_t size)
+static void owned_host_unmap(void *ptr, size_t size)
 {
     pthread_rwlock_wrlock(&owned_host_lock);
-    size_t i=owned_host_lower((uintptr_t)ptr);
-    if(i<owned_host_count && owned_host_ranges[i].base==(uintptr_t)ptr) {
+    size_t i = owned_host_lower((uintptr_t)ptr);
+    if (i < owned_host_count && owned_host_ranges[i].base == (uintptr_t)ptr) {
         --owned_host_count;
-        memmove(owned_host_ranges+i,owned_host_ranges+i+1,(owned_host_count-i)*sizeof(*owned_host_ranges));
+        memmove(owned_host_ranges + i, owned_host_ranges + i + 1, (owned_host_count - i) * sizeof(*owned_host_ranges));
     }
-    munmap(ptr,size);
+    munmap(ptr, size);
     pthread_rwlock_unlock(&owned_host_lock);
 }
-static bool owned_host_read(uint64_t address,void *buffer,size_t size)
+static bool owned_host_read(uint64_t address, void *buffer, size_t size)
 {
-    if(!address || size>UINTPTR_MAX-address) return false;
+    if (!address || size > UINTPTR_MAX - address)
+        return false;
     pthread_rwlock_rdlock(&owned_host_lock);
-    size_t i=owned_host_lower((uintptr_t)address);
-    if(i==owned_host_count || owned_host_ranges[i].base!=address) { if(!i) goto miss; --i; }
-    const struct owned_host_range *r=&owned_host_ranges[i];
-    size_t off=(size_t)(address-r->base);
-    if(off>r->size || size>r->size-off) goto miss;
-    memcpy(buffer,(const void *)(uintptr_t)address,size);
+    size_t i = owned_host_lower((uintptr_t)address);
+    if (i == owned_host_count || owned_host_ranges[i].base != address) {
+        if (!i)
+            goto miss;
+        --i;
+    }
+    const struct owned_host_range *r = &owned_host_ranges[i];
+    size_t off = (size_t)(address - r->base);
+    if (off > r->size || size > r->size - off)
+        goto miss;
+    memcpy(buffer, (const void *)(uintptr_t)address, size);
     pthread_rwlock_unlock(&owned_host_lock);
     return true;
 miss:
@@ -4214,7 +4626,8 @@ static bool page_mapping_read(void *out, uint64_t address, size_t size)
     if (!address || size > UINT64_MAX - address)
         return false;
 
-    if (owned_host_read(address,out,size)) return true;
+    if (owned_host_read(address, out, size))
+        return true;
     struct iovec local = {out, size};
     struct iovec remote = {(void *)(uintptr_t)address, size};
     return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)size;
@@ -4562,52 +4975,274 @@ static int32_t PE_MS_ABI device_create_fence(struct xbox_device *device,
  * No PC graphics runtime is involved. DXBC wrapper + RTS0 v1.0/1.1 payload.
  * The rendering backend uses its own VkPipelineLayout for replacement shaders.
  */
-struct rs_guest_desc { uint32_t version,pad,count,pad2; const void *params; uint32_t samplers,pad3; const uint32_t *static_samplers; uint32_t flags,pad4; };
-struct rs_guest_param { uint32_t type,pad; union { struct {uint32_t count,pad; const uint32_t *ranges;} table; uint32_t words[4]; } u; uint32_t visibility,pad2; };
-_Static_assert(sizeof(struct rs_guest_param)==32,"root parameter ABI");
-_Static_assert(sizeof(struct rs_guest_desc)==48,"versioned root desc ABI");
+struct rs_guest_desc {
+    uint32_t version, pad, count, pad2;
+    const void *params;
+    uint32_t samplers, pad3;
+    const uint32_t *static_samplers;
+    uint32_t flags, pad4;
+};
+struct rs_guest_param {
+    uint32_t type, pad;
+    union {
+        struct {
+            uint32_t count, pad;
+            const uint32_t *ranges;
+        } table;
+        uint32_t words[4];
+    } u;
+    uint32_t visibility, pad2;
+};
+_Static_assert(sizeof(struct rs_guest_param) == 32, "root parameter ABI");
+_Static_assert(sizeof(struct rs_guest_desc) == 48, "versioned root desc ABI");
 struct rs_blob;
-struct rs_blob_vtable { int32_t (PE_MS_ABI *query)(struct rs_blob *,const void *,void **); uint32_t (PE_MS_ABI *add)(struct rs_blob *); uint32_t (PE_MS_ABI *release)(struct rs_blob *); void *(PE_MS_ABI *pointer)(struct rs_blob *); size_t (PE_MS_ABI *size)(struct rs_blob *); };
-struct rs_blob {const struct rs_blob_vtable *vtable; atomic_uint refs; size_t length; uint32_t data[];};
-static uint32_t PE_MS_ABI rs_add(struct rs_blob *b){return atomic_fetch_add(&b->refs,1)+1;}
-static uint32_t PE_MS_ABI rs_release(struct rs_blob *b){unsigned n=atomic_fetch_sub(&b->refs,1)-1;if(!n)free(b);return n;}
-static int32_t PE_MS_ABI rs_query(struct rs_blob *b,const void *iid,void **out){static const uint8_t unknown[16]={0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};static const uint8_t blob[16]={0x08,0xfb,0xa5,0x8b,0x95,0x51,0xe2,0x40,0xac,0x58,0x0d,0x98,0x9c,0x3a,0x01,0x02};if(!out)return E_POINTER;*out=NULL;if(!iid||(!iid_equal(iid,unknown)&&!iid_equal(iid,blob)))return E_NOINTERFACE;*out=b;rs_add(b);return S_OK;}
-static void *PE_MS_ABI rs_pointer(struct rs_blob *b){return b->data;}
-static size_t PE_MS_ABI rs_size(struct rs_blob *b){return b->length;}
-static const struct rs_blob_vtable rs_vtable={rs_query,rs_add,rs_release,rs_pointer,rs_size};
+struct rs_blob_vtable {
+    int32_t(PE_MS_ABI *query)(struct rs_blob *, const void *, void **);
+    uint32_t(PE_MS_ABI *add)(struct rs_blob *);
+    uint32_t(PE_MS_ABI *release)(struct rs_blob *);
+    void *(PE_MS_ABI *pointer)(struct rs_blob *);
+    size_t(PE_MS_ABI *size)(struct rs_blob *);
+};
+struct rs_blob {
+    const struct rs_blob_vtable *vtable;
+    atomic_uint refs;
+    size_t length;
+    uint32_t data[];
+};
+static uint32_t PE_MS_ABI rs_add(struct rs_blob *b)
+{
+    return atomic_fetch_add(&b->refs, 1) + 1;
+}
+static uint32_t PE_MS_ABI rs_release(struct rs_blob *b)
+{
+    unsigned n = atomic_fetch_sub(&b->refs, 1) - 1;
+    if (!n)
+        free(b);
+    return n;
+}
+static int32_t PE_MS_ABI rs_query(struct rs_blob *b, const void *iid, void **out)
+{
+    static const uint8_t unknown[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46};
+    static const uint8_t blob[16] = {0x08, 0xfb, 0xa5, 0x8b, 0x95, 0x51, 0xe2, 0x40, 0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02};
+    if (!out)
+        return E_POINTER;
+    *out = NULL;
+    if (!iid || (!iid_equal(iid, unknown) && !iid_equal(iid, blob)))
+        return E_NOINTERFACE;
+    *out = b;
+    rs_add(b);
+    return S_OK;
+}
+static void *PE_MS_ABI rs_pointer(struct rs_blob *b)
+{
+    return b->data;
+}
+static size_t PE_MS_ABI rs_size(struct rs_blob *b)
+{
+    return b->length;
+}
+static const struct rs_blob_vtable rs_vtable = {rs_query, rs_add, rs_release, rs_pointer, rs_size};
 /* Standard MD5 compression, with DXBC container's different final padding.
  * DWORDs in these containers are little-endian (the loader is x86-64 only). */
-static void rs_hash_block(uint32_t state[4],const uint8_t bytes[64]){
-    static const uint32_t k[64]={
-        0xd76aa478u,0xe8c7b756u,0x242070dbu,0xc1bdceeeu,0xf57c0fafu,0x4787c62au,0xa8304613u,0xfd469501u,
-        0x698098d8u,0x8b44f7afu,0xffff5bb1u,0x895cd7beu,0x6b901122u,0xfd987193u,0xa679438eu,0x49b40821u,
-        0xf61e2562u,0xc040b340u,0x265e5a51u,0xe9b6c7aau,0xd62f105du,0x02441453u,0xd8a1e681u,0xe7d3fbc8u,
-        0x21e1cde6u,0xc33707d6u,0xf4d50d87u,0x455a14edu,0xa9e3e905u,0xfcefa3f8u,0x676f02d9u,0x8d2a4c8au,
-        0xfffa3942u,0x8771f681u,0x6d9d6122u,0xfde5380cu,0xa4beea44u,0x4bdecfa9u,0xf6bb4b60u,0xbebfbc70u,
-        0x289b7ec6u,0xeaa127fau,0xd4ef3085u,0x04881d05u,0xd9d4d039u,0xe6db99e5u,0x1fa27cf8u,0xc4ac5665u,
-        0xf4292244u,0x432aff97u,0xab9423a7u,0xfc93a039u,0x655b59c3u,0x8f0ccc92u,0xffeff47du,0x85845dd1u,
-        0x6fa87e4fu,0xfe2ce6e0u,0xa3014314u,0x4e0811a1u,0xf7537e82u,0xbd3af235u,0x2ad7d2bbu,0xeb86d391u,
-    };static const unsigned shifts[4][4]={{7,12,17,22},{5,9,14,20},{4,11,16,23},{6,10,15,21}};uint32_t w[16];memcpy(w,bytes,64);uint32_t a=state[0],b=state[1],c=state[2],d=state[3];
-    for(unsigned i=0;i<64;i++){uint32_t f;unsigned g;if(i<16){f=(b&c)|(~b&d);g=i;}else if(i<32){f=(d&b)|(~d&c);g=(5*i+1)%16;}else if(i<48){f=b^c^d;g=(3*i+5)%16;}else{f=c^(b|~d);g=(7*i)%16;}uint32_t t=a+f+k[i]+w[g];unsigned s=shifts[i/16][i%4];a=d;d=c;c=b;b+=(t<<s)|(t>>(32-s));}state[0]+=a;state[1]+=b;state[2]+=c;state[3]+=d;
+static void rs_hash_block(uint32_t state[4], const uint8_t bytes[64])
+{
+    static const uint32_t k[64] = {
+        0xd76aa478u,
+        0xe8c7b756u,
+        0x242070dbu,
+        0xc1bdceeeu,
+        0xf57c0fafu,
+        0x4787c62au,
+        0xa8304613u,
+        0xfd469501u,
+        0x698098d8u,
+        0x8b44f7afu,
+        0xffff5bb1u,
+        0x895cd7beu,
+        0x6b901122u,
+        0xfd987193u,
+        0xa679438eu,
+        0x49b40821u,
+        0xf61e2562u,
+        0xc040b340u,
+        0x265e5a51u,
+        0xe9b6c7aau,
+        0xd62f105du,
+        0x02441453u,
+        0xd8a1e681u,
+        0xe7d3fbc8u,
+        0x21e1cde6u,
+        0xc33707d6u,
+        0xf4d50d87u,
+        0x455a14edu,
+        0xa9e3e905u,
+        0xfcefa3f8u,
+        0x676f02d9u,
+        0x8d2a4c8au,
+        0xfffa3942u,
+        0x8771f681u,
+        0x6d9d6122u,
+        0xfde5380cu,
+        0xa4beea44u,
+        0x4bdecfa9u,
+        0xf6bb4b60u,
+        0xbebfbc70u,
+        0x289b7ec6u,
+        0xeaa127fau,
+        0xd4ef3085u,
+        0x04881d05u,
+        0xd9d4d039u,
+        0xe6db99e5u,
+        0x1fa27cf8u,
+        0xc4ac5665u,
+        0xf4292244u,
+        0x432aff97u,
+        0xab9423a7u,
+        0xfc93a039u,
+        0x655b59c3u,
+        0x8f0ccc92u,
+        0xffeff47du,
+        0x85845dd1u,
+        0x6fa87e4fu,
+        0xfe2ce6e0u,
+        0xa3014314u,
+        0x4e0811a1u,
+        0xf7537e82u,
+        0xbd3af235u,
+        0x2ad7d2bbu,
+        0xeb86d391u,
+    };
+    static const unsigned shifts[4][4] = {{7, 12, 17, 22}, {5, 9, 14, 20}, {4, 11, 16, 23}, {6, 10, 15, 21}};
+    uint32_t w[16];
+    memcpy(w, bytes, 64);
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    for (unsigned i = 0; i < 64; i++) {
+        uint32_t f;
+        unsigned g;
+        if (i < 16) {
+            f = (b & c) | (~b & d);
+            g = i;
+        } else if (i < 32) {
+            f = (d & b) | (~d & c);
+            g = (5 * i + 1) % 16;
+        } else if (i < 48) {
+            f = b ^ c ^ d;
+            g = (3 * i + 5) % 16;
+        } else {
+            f = c ^ (b | ~d);
+            g = (7 * i) % 16;
+        }
+        uint32_t t = a + f + k[i] + w[g];
+        unsigned s = shifts[i / 16][i % 4];
+        a = d;
+        d = c;
+        c = b;
+        b += (t << s) | (t >> (32 - s));
+    }
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
 }
-static void rs_hash(const uint8_t *p,size_t n,uint32_t out[4]){uint32_t bits=(uint32_t)n*8,state[4]={0x67452301,0xefcdab89,0x98badcfe,0x10325476};while(n>=64){rs_hash_block(state,p);p+=64;n-=64;}uint8_t block[64]={0};if(n>=56){memcpy(block,p,n);block[n]=0x80;rs_hash_block(state,block);memset(block,0,64);}else{memcpy(block+4,p,n);block[4+n]=0x80;}uint32_t end=(bits>>2)|1u;memcpy(block,&bits,4);memcpy(block+60,&end,4);rs_hash_block(state,block);memcpy(out,state,16);}
-static int32_t PE_MS_ABI serialize_versioned_root_signature(const struct rs_guest_desc *d,struct rs_blob **out,struct rs_blob **diagnostic){
-    if(diagnostic)*diagnostic=NULL;
-    if(!out)return E_POINTER;
-    *out=NULL;
-    if(!d||(d->version!=1&&d->version!=2)||d->count>64||d->samplers>2048||(d->count&&!d->params)||(d->samplers&&!d->static_samplers))return E_INVALIDARG;
-    const struct rs_guest_param *params=d->params;unsigned range_words=d->version==1?5:6;size_t words=6+3*d->count;
-    for(unsigned i=0;i<d->count;i++){const struct rs_guest_param *p=params+i;if(p->type>4)return E_INVALIDARG;if(p->type==0){if(p->u.table.count>65536||(p->u.table.count&&!p->u.table.ranges))return E_INVALIDARG;words+=2+(size_t)p->u.table.count*range_words;}else words+=p->type==1||d->version==2?3:2;}
-    size_t sampler_off=words;words+=(size_t)d->samplers*13;if(words>SIZE_MAX/4-11||words>16u*1024u*1024u/4)return E_INVALIDARG;
-    size_t bytes=(words+11)*4;struct rs_blob *b=calloc(1,sizeof(*b)+bytes);if(!b)return E_OUTOFMEMORY;b->vtable=&rs_vtable;atomic_init(&b->refs,1);b->length=bytes;
-    uint32_t *h=b->data,*r=h+11;h[0]=0x43425844;h[5]=1;h[6]=(uint32_t)bytes;h[7]=1;h[8]=36;h[9]=0x30535452;h[10]=(uint32_t)words*4;
-    r[0]=d->version;r[1]=d->count;r[2]=24;r[3]=d->samplers;r[4]=(uint32_t)sampler_off*4;r[5]=d->flags;
-    size_t cursor=6+3*d->count;for(unsigned i=0;i<d->count;i++){const struct rs_guest_param *p=params+i;uint32_t *head=r+6+i*3;head[0]=p->type;head[1]=p->visibility;head[2]=(uint32_t)cursor*4;if(p->type==0){r[cursor++]=p->u.table.count;r[cursor]=(uint32_t)(cursor+1)*4;cursor++;size_t n=(size_t)p->u.table.count*range_words;if(n)memcpy(r+cursor,p->u.table.ranges,n*4);cursor+=n;}else{unsigned n=p->type==1||d->version==2?3:2;memcpy(r+cursor,p->u.words,n*4);cursor+=n;}}
-    if(d->samplers)memcpy(r+sampler_off,d->static_samplers,(size_t)d->samplers*52);
-    rs_hash((uint8_t *)h+20,bytes-20,h+1);
-    *out=b;return S_OK;
+static void rs_hash(const uint8_t *p, size_t n, uint32_t out[4])
+{
+    uint32_t bits = (uint32_t)n * 8, state[4] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476};
+    while (n >= 64) {
+        rs_hash_block(state, p);
+        p += 64;
+        n -= 64;
+    }
+    uint8_t block[64] = {0};
+    if (n >= 56) {
+        memcpy(block, p, n);
+        block[n] = 0x80;
+        rs_hash_block(state, block);
+        memset(block, 0, 64);
+    } else {
+        memcpy(block + 4, p, n);
+        block[4 + n] = 0x80;
+    }
+    uint32_t end = (bits >> 2) | 1u;
+    memcpy(block, &bits, 4);
+    memcpy(block + 60, &end, 4);
+    rs_hash_block(state, block);
+    memcpy(out, state, 16);
 }
-
+static int32_t PE_MS_ABI serialize_versioned_root_signature(const struct rs_guest_desc *d, struct rs_blob **out, struct rs_blob **diagnostic)
+{
+    if (diagnostic)
+        *diagnostic = NULL;
+    if (!out)
+        return E_POINTER;
+    *out = NULL;
+    if (!d || (d->version != 1 && d->version != 2) || d->count > 64 || d->samplers > 2048 || (d->count && !d->params) || (d->samplers && !d->static_samplers))
+        return E_INVALIDARG;
+    const struct rs_guest_param *params = d->params;
+    unsigned range_words = d->version == 1 ? 5 : 6;
+    size_t words = 6 + 3 * d->count;
+    for (unsigned i = 0; i < d->count; i++) {
+        const struct rs_guest_param *p = params + i;
+        if (p->type > 4)
+            return E_INVALIDARG;
+        if (p->type == 0) {
+            if (p->u.table.count > 65536 || (p->u.table.count && !p->u.table.ranges))
+                return E_INVALIDARG;
+            words += 2 + (size_t)p->u.table.count * range_words;
+        } else
+            words += p->type == 1 || d->version == 2 ? 3 : 2;
+    }
+    size_t sampler_off = words;
+    words += (size_t)d->samplers * 13;
+    if (words > SIZE_MAX / 4 - 11 || words > 16u * 1024u * 1024u / 4)
+        return E_INVALIDARG;
+    size_t bytes = (words + 11) * 4;
+    struct rs_blob *b = calloc(1, sizeof(*b) + bytes);
+    if (!b)
+        return E_OUTOFMEMORY;
+    b->vtable = &rs_vtable;
+    atomic_init(&b->refs, 1);
+    b->length = bytes;
+    uint32_t *h = b->data, *r = h + 11;
+    h[0] = 0x43425844;
+    h[5] = 1;
+    h[6] = (uint32_t)bytes;
+    h[7] = 1;
+    h[8] = 36;
+    h[9] = 0x30535452;
+    h[10] = (uint32_t)words * 4;
+    r[0] = d->version;
+    r[1] = d->count;
+    r[2] = 24;
+    r[3] = d->samplers;
+    r[4] = (uint32_t)sampler_off * 4;
+    r[5] = d->flags;
+    size_t cursor = 6 + 3 * d->count;
+    for (unsigned i = 0; i < d->count; i++) {
+        const struct rs_guest_param *p = params + i;
+        uint32_t *head = r + 6 + i * 3;
+        head[0] = p->type;
+        head[1] = p->visibility;
+        head[2] = (uint32_t)cursor * 4;
+        if (p->type == 0) {
+            r[cursor++] = p->u.table.count;
+            r[cursor] = (uint32_t)(cursor + 1) * 4;
+            cursor++;
+            size_t n = (size_t)p->u.table.count * range_words;
+            if (n)
+                memcpy(r + cursor, p->u.table.ranges, n * 4);
+            cursor += n;
+        } else {
+            unsigned n = p->type == 1 || d->version == 2 ? 3 : 2;
+            memcpy(r + cursor, p->u.words, n * 4);
+            cursor += n;
+        }
+    }
+    if (d->samplers)
+        memcpy(r + sampler_off, d->static_samplers, (size_t)d->samplers * 52);
+    rs_hash((uint8_t *)h + 20, bytes - 20, h + 1);
+    *out = b;
+    return S_OK;
+}
 
 /* The caller releases the serializer blob after creation. Retain our own copy
  * of the root-signature chunk for pipeline creation and future translation. */
@@ -5086,11 +5721,11 @@ struct xbox_command_list {
 };
 
 static void fc_list_begin(struct xbox_command_list *);
-static void fc_snapshot_list(struct queue_submission_list *,const struct xbox_command_list *);
-static void fc_draw(struct xbox_command_list *,const void *,const char *,uint32_t,uint32_t,uint32_t,
-                    int32_t,uint32_t,const struct xbox_command_signature *,struct xbox_resource *,
-                    uint64_t,struct xbox_resource *,uint64_t);
-static void fc_aux(struct xbox_command_list *,const char *,const void *,size_t,uint64_t,uint64_t,uint64_t);
+static void fc_snapshot_list(struct queue_submission_list *, const struct xbox_command_list *);
+static void fc_draw(struct xbox_command_list *, const void *, const char *, uint32_t, uint32_t, uint32_t,
+                    int32_t, uint32_t, const struct xbox_command_signature *, struct xbox_resource *,
+                    uint64_t, struct xbox_resource *, uint64_t);
+static void fc_aux(struct xbox_command_list *, const char *, const void *, size_t, uint64_t, uint64_t, uint64_t);
 static void command_list_record_guest_draw(
     struct xbox_command_list *, bool, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
 static void command_list_record_debug_mesh(struct xbox_command_list *, uint32_t, uint32_t, uint32_t, bool);
@@ -5275,7 +5910,7 @@ static void command_list_record_memory_op(struct xbox_command_list *list,
         list->write_capacity = capacity;
     }
 
-    fc_aux(list,"memory-op",&op,sizeof(op),op.address,op.source,op.size);
+    fc_aux(list, "memory-op", &op, sizeof(op), op.address, op.source, op.size);
     list->writes[list->write_count++] = op;
 
     log_info("D3D12CommandList::%s%uBitValueX: "
@@ -5365,10 +6000,11 @@ static void PE_MS_ABI command_list_barrier(struct xbox_command_list *list,
 
     for (uint32_t i = 0; i < count; ++i) {
         /* PC enhanced barrier sizes; console payload layout is not yet verified. */
-        size_t stride = groups[i].type == 0 ? 16 : groups[i].type == 1 ? 64 :
-                        groups[i].type == 2 ? 40 : 0;
-        fc_aux(list,"barrier-group-PC-layout-candidate",groups[i].barriers,
-               stride * (size_t)groups[i].count,groups[i].type,groups[i].count,stride);
+        size_t stride = groups[i].type == 0 ? 16 : groups[i].type == 1 ? 64
+                                               : groups[i].type == 2   ? 40
+                                                                       : 0;
+        fc_aux(list, "barrier-group-PC-layout-candidate", groups[i].barriers,
+               stride * (size_t)groups[i].count, groups[i].type, groups[i].count, stride);
         log_info("Barrier group[%u]: "
                  "type=%u count=%u barriers=%p",
                  i,
@@ -5394,9 +6030,10 @@ static void PE_MS_ABI command_list_clear_render_target_view(struct xbox_command_
     if (!destination || !color)
         PATCH_ABORT();
 
-    fc_aux(list,"clear-color",color,4*sizeof(float),destination,rect_count,0);
-    if (rect_count && rects) fc_aux(list,"clear-rects",rects,(size_t)rect_count*sizeof(*rects),destination,0,0);
-    fc_aux(list,"clear-rtv",(const void *)destination,32,destination,0,0);
+    fc_aux(list, "clear-color", color, 4 * sizeof(float), destination, rect_count, 0);
+    if (rect_count && rects)
+        fc_aux(list, "clear-rects", rects, (size_t)rect_count * sizeof(*rects), destination, 0, 0);
+    fc_aux(list, "clear-rtv", (const void *)destination, 32, destination, 0, 0);
     command_list_record_guest_clear_color(list, destination, color, rect_count, rects);
 
     log_info("D3D12CommandList::ClearRenderTargetView: "
@@ -5480,9 +6117,7 @@ static bool gpu_memory_transfer_locked(
 
         struct iovec local = {bytes, chunk};
         struct iovec remote = {(void *)(uintptr_t)host, chunk};
-        ssize_t result = (!write && owned_host_read(host,bytes,chunk)) ? (ssize_t)chunk :
-            (write ? process_vm_writev(getpid(), &local, 1, &remote, 1, 0)
-                   : process_vm_readv(getpid(), &local, 1, &remote, 1, 0));
+        ssize_t result = (!write && owned_host_read(host, bytes, chunk)) ? (ssize_t)chunk : (write ? process_vm_writev(getpid(), &local, 1, &remote, 1, 0) : process_vm_readv(getpid(), &local, 1, &remote, 1, 0));
         if (result != (ssize_t)chunk) {
             log_err("GPU VA %s failed: guest=0x%llx host=0x%llx size=%zu result=%zd",
                     write ? "write" : "read",
@@ -5666,7 +6301,7 @@ struct queue_submission_list {
     void *origin;
     uint32_t type;
     bool closed;
-    uint64_t capture_id,capture_events;
+    uint64_t capture_id, capture_events;
     uint64_t draw_count, dispatch_count, indirect_count;
     struct xbox_command_allocator *allocator;
     struct deferred_gpu_write *writes;
@@ -5709,7 +6344,7 @@ static void queue_execute_submission(struct xbox_command_queue *queue,
         for (size_t j = 0; j <= list->write_count; j++) {
             while (segment < list->segment_count && list->segments[segment].before == j) {
                 if (!queue_submit_segment(queue, list->segments[segment++].record)) {
-                    fprintf(stderr, "[native] command submission failed list=%p\n", list->origin);
+                    log_err("[native] command submission failed list=%p", list->origin);
                     PATCH_ABORT();
                 }
             }
@@ -5722,9 +6357,8 @@ static void queue_execute_submission(struct xbox_command_queue *queue,
             if (!execute_gpu_write((struct xbox_device *)queue->base.parent, &list->writes[j])) {
                 const char *v = getenv("LOADER_D3D12_SKIP_FAILED_OPS");
                 const struct deferred_gpu_write *op = &list->writes[j];
-                fprintf(stderr,
-                        "[queue] deferred %s failed: list=%p op=%zu address=%#llx value=%#llx "
-                        "comparison=%u\n",
+                log_err("[queue] deferred %s failed: list=%p op=%zu address=%#llx value=%#llx "
+                        "comparison=%u",
                         op->is_wait ? "wait" : "write",
                         list->origin,
                         j,
@@ -5804,7 +6438,7 @@ static void PE_MS_ABI queue_execute_command_lists_x(struct xbox_command_queue *q
         if (!src)
             goto fail;
         dst->origin = src;
-        fc_snapshot_list(dst,src);
+        fc_snapshot_list(dst, src);
         dst->type = src->desc.type;
         dst->closed = src->closed;
         dst->draw_count = src->graphics.draw_count;
@@ -5844,7 +6478,7 @@ static void PE_MS_ABI queue_execute_command_lists_x(struct xbox_command_queue *q
     return;
 fail:
     queue_job_free(job);
-    fprintf(stderr, "D3D12 queue submission snapshot/enqueue failed\n");
+    log_err("D3D12 queue submission snapshot/enqueue failed");
     PATCH_ABORT();
 }
 
@@ -5938,7 +6572,7 @@ static void PE_MS_ABI command_list_draw_instanced(struct xbox_command_list *list
                                                   uint32_t first_instance)
 {
     ++list->graphics.draw_count;
-    fc_draw(list,__builtin_return_address(0),"draw",vertices,instances,first_vertex,0,first_instance,NULL,NULL,0,NULL,0);
+    fc_draw(list, __builtin_return_address(0), "draw", vertices, instances, first_vertex, 0, first_instance, NULL, NULL, 0, NULL, 0);
     shader_dump_draw(list,
                      __builtin_return_address(0),
                      "draw",
@@ -6033,7 +6667,7 @@ static void PE_MS_ABI command_list_draw_indexed_instanced(struct xbox_command_li
                                                           uint32_t first_instance)
 {
     ++list->graphics.draw_count;
-    fc_draw(list,__builtin_return_address(0),"indexed",indices,instances,first_index,base_vertex,first_instance,NULL,NULL,0,NULL,0);
+    fc_draw(list, __builtin_return_address(0), "indexed", indices, instances, first_index, base_vertex, first_instance, NULL, NULL, 0, NULL, 0);
     shader_dump_draw(list,
                      __builtin_return_address(0),
                      "indexed",
@@ -6063,9 +6697,10 @@ static void PE_MS_ABI command_list_dispatch(struct xbox_command_list *list,
                                             uint32_t z)
 {
     ++list->graphics.dispatch_count;
-    fc_draw(list,__builtin_return_address(0),"dispatch_xyz",x,y,z,0,0,NULL,NULL,0,NULL,0);
+    fc_draw(list, __builtin_return_address(0), "dispatch_xyz", x, y, z, 0, 0, NULL, NULL, 0, NULL, 0);
     shader_dump_draw(list, __builtin_return_address(0), "dispatch_xyz", x, y, z, 0, 0);
-    if (command_list_record_skin_compute(list,x,y,z)) return;
+    if (command_list_record_skin_compute(list, x, y, z))
+        return;
     log_info("D3D12CommandList::Dispatch: caller=%p list=%p groups=[%u,%u,%u] pipeline=%p "
              "(discovery only)",
              __builtin_return_address(0),
@@ -6470,10 +7105,12 @@ static void PE_MS_ABI command_list_clear_depth_stencil_view(struct xbox_command_
              (const void *)rects);
     if (!target || (count && !rects))
         PATCH_ABORT();
-    uint32_t depth_bits; memcpy(&depth_bits,&depth,sizeof(depth_bits));
-    fc_aux(list,"clear-depth",NULL,0,target,((uint64_t)flags<<32)|depth_bits,((uint64_t)count<<32)|stencil);
-    fc_aux(list,"clear-dsv",(const void *)target,32,target,0,0);
-    if (count) fc_aux(list,"clear-depth-rects",rects,(size_t)count*sizeof(*rects),target,0,0);
+    uint32_t depth_bits;
+    memcpy(&depth_bits, &depth, sizeof(depth_bits));
+    fc_aux(list, "clear-depth", NULL, 0, target, ((uint64_t)flags << 32) | depth_bits, ((uint64_t)count << 32) | stencil);
+    fc_aux(list, "clear-dsv", (const void *)target, 32, target, 0, 0);
+    if (count)
+        fc_aux(list, "clear-depth-rects", rects, (size_t)count * sizeof(*rects), target, 0, 0);
     command_list_record_guest_clear_depth(list, target, flags, depth, stencil, count, rects);
 }
 
@@ -6515,8 +7152,8 @@ static void hud_record_mesh_pass(const struct xbox_command_list *list, bool indi
     unsigned view = 3;
     if (g->viewport_count) {
         const struct discovery_viewport *v = &g->viewports[0];
-        view = v->width == 2560.0f && v->height == 1440.0f ? 0 :
-               v->width == 2048.0f && v->height == 2048.0f ? 1 : 2;
+        view = v->width == 2560.0f && v->height == 1440.0f ? 0 : v->width == 2048.0f && v->height == 2048.0f ? 1
+                                                                                                             : 2;
     }
     unsigned i = hud_pass_index(g->render_target_count, g->depth_target != 0, view);
     atomic_fetch_add_explicit(&hud_passes[indirect ? 1 : 0][i], 1, memory_order_relaxed);
@@ -6531,7 +7168,7 @@ static void PE_MS_ABI command_list_execute_indirect(struct xbox_command_list *li
                                                     uint64_t count_offset)
 {
     ++list->graphics.indirect_count;
-    fc_draw(list,__builtin_return_address(0),"indirect",max_count,0,0,0,0,signature,arguments,argument_offset,count_buffer,count_offset);
+    fc_draw(list, __builtin_return_address(0), "indirect", max_count, 0, 0, 0, 0, signature, arguments, argument_offset, count_buffer, count_offset);
     atomic_fetch_add_explicit(&hud_indirect_calls, 1, memory_order_relaxed);
     /* Diagnostic only: a single DISPATCH_MESH packet with no count buffer.
      * Ignore its generated dimensions and decode the full resident mesh.
@@ -6603,7 +7240,7 @@ static void PE_MS_ABI command_list_dispatch_mesh(struct xbox_command_list *list,
                                                  uint32_t z)
 {
     ++list->graphics.mesh_dispatch_count;
-    fc_draw(list,__builtin_return_address(0),"mesh",x,y,z,0,0,NULL,NULL,0,NULL,0);
+    fc_draw(list, __builtin_return_address(0), "mesh", x, y, z, 0, 0, NULL, NULL, 0, NULL, 0);
     atomic_fetch_add_explicit(&hud_mesh_calls, 1, memory_order_relaxed);
     hud_record_mesh_pass(list, false);
     shader_dump_draw(list, __builtin_return_address(0), "mesh", x, y, z, 0, 0);
@@ -6774,8 +7411,8 @@ static void PE_MS_ABI list_copy_resource(struct xbox_command_list *,
 struct xbox_texture_copy_location;
 struct xbox_texture_copy_box;
 static void PE_MS_ABI list_copy_texture_region(struct xbox_command_list *,
-    const struct xbox_texture_copy_location *, uint32_t, uint32_t, uint32_t,
-    const struct xbox_texture_copy_location *, const struct xbox_texture_copy_box *);
+                                               const struct xbox_texture_copy_location *, uint32_t, uint32_t, uint32_t,
+                                               const struct xbox_texture_copy_location *, const struct xbox_texture_copy_box *);
 static bool list_copy_texture_resource(struct xbox_command_list *, struct xbox_resource *,
                                        struct xbox_resource *);
 
@@ -6794,7 +7431,7 @@ static void PE_MS_ABI list_flush_pipeline(struct xbox_command_list *l,
                                           uint64_t address,
                                           uint64_t bytes)
 {
-    fc_aux(l,"flush-pipeline",NULL,0,flags,address,bytes);
+    fc_aux(l, "flush-pipeline", NULL, 0, flags, address, bytes);
     log_dbg("FlushPipelineX: list=%p flags=%#x address=%llx bytes=%llu (software ordering)",
             (void *)l,
             flags,
@@ -7263,7 +7900,7 @@ static void PE_MS_ABI list_copy_resource(struct xbox_command_list *list,
                                          struct xbox_resource *src)
 {
     if (dst && src && dst->desc.dimension == 3 && src->desc.dimension == 3) {
-        fc_aux(list,"copy-texture-resource",NULL,0,dst->gpu_address,src->gpu_address,0);
+        fc_aux(list, "copy-texture-resource", NULL, 0, dst->gpu_address, src->gpu_address, 0);
         if (dst != src && !list_copy_texture_resource(list, dst, src))
             log_warn("CopyResource: unsupported texture pair");
         return;
@@ -7371,7 +8008,7 @@ static void queue_publish_present(struct xbox_command_queue *queue,
         static atomic_uint misses;
         unsigned n = atomic_fetch_add(&misses, 1) + 1;
         if (n <= 8 || !(n & (n - 1)))
-            fprintf(stderr, "[native] PresentX failed (%u)\n", n);
+            log_err("[native] PresentX failed (%u)", n);
     }
 }
 
@@ -7736,7 +8373,7 @@ device_create_descriptor_heap(struct xbox_device *device,
         }
 
         heap->owns_memory = true;
-        owned_host_register(heap->memory,heap->memory_size);
+        owned_host_register(heap->memory, heap->memory_size);
     }
 
     heap->base.destroy = descriptor_heap_destroy;
@@ -8359,7 +8996,8 @@ static const char *gfx10_build_image_view(const struct xbox_resource *r,
     }
 
     uint64_t va = r->gpu_address;
-    uint64_t alignment = mode == 10 ? 65536 : mode == 5 ? 4096 : 256;
+    uint64_t alignment = mode == 10 ? 65536 : mode == 5 ? 4096
+                                                        : 256;
     if (!va || (va & (alignment - 1)) || va >= (UINT64_C(1) << 48))
         return "image address unsupported";
     if (!d->width || d->width > 16384 || !d->height || d->height > 16384)
@@ -8461,9 +9099,8 @@ static void gfx10_log_view(const char *kind,
                 break;
         if (i == used && used < 64) {
             keys[used++] = key;
-            fprintf(stderr,
-                    "UI shader image view rejected: %s format=%u dim=%u layout=%#x mips=%u "
-                    "size=%llux%u\n",
+            log_dbg("UI shader image view rejected: %s format=%u dim=%u layout=%#x mips=%u "
+                    "size=%llux%u",
                     reason,
                     format,
                     dimension,
@@ -8541,7 +9178,8 @@ static bool native_image_srv_reference(const struct xbox_resource *resource,
         selectors |= (selector < 4 ? selector + 4 : selector - 4) << (3 * index);
     }
     uint32_t bytes = 0, code = 0, channels = 0;
-    unsigned encoded_format = view->format == 87 ? 28 : view->format == 91 ? 29 : view->format;
+    unsigned encoded_format = view->format == 87 ? 28 : view->format == 91 ? 29
+                                                                           : view->format;
     (void)gfx10_image_format(encoded_format, &bytes, &code, &channels);
     uint32_t width = (uint32_t)description->width - 1;
     uint32_t height = description->height - 1;
@@ -8960,8 +9598,8 @@ _Static_assert(sizeof(struct d3d12_raw_srv_desc_x) == 0x30,
                "Invalid raw SRV descriptor layout");
 
 static const char *gfx10_build_raw_srv_x(const struct d3d12_resource_desc *description,
-                                        const struct d3d12_raw_srv_desc_x *raw_view,
-                                        uint32_t words[8])
+                                         const struct d3d12_raw_srv_desc_x *raw_view,
+                                         uint32_t words[8])
 {
     const struct d3d12_srv_desc *view = &raw_view->view;
 
@@ -9020,12 +9658,12 @@ static void PE_MS_ABI device_create_raw_srv_x(struct xbox_device *device,
     uint32_t words[8] = {0};
     const char *reason = "missing raw resource or view description";
 
-    struct iovec local[2]={{&description,sizeof(description)},{&raw_view,sizeof(raw_view)}};
-    struct iovec remote[2]={{(void *)resource_desc,sizeof(description)},{(void *)view_desc,sizeof(raw_view)}};
+    struct iovec local[2] = {{&description, sizeof(description)}, {&raw_view, sizeof(raw_view)}};
+    struct iovec remote[2] = {{(void *)resource_desc, sizeof(description)}, {(void *)view_desc, sizeof(raw_view)}};
     if (!resource_desc || !view_desc ||
-        (uintptr_t)resource_desc>UINTPTR_MAX-sizeof(description) ||
-        (uintptr_t)view_desc>UINTPTR_MAX-sizeof(raw_view) ||
-        process_vm_readv(getpid(),local,2,remote,2,0)!=(ssize_t)(sizeof(description)+sizeof(raw_view)))
+        (uintptr_t)resource_desc > UINTPTR_MAX - sizeof(description) ||
+        (uintptr_t)view_desc > UINTPTR_MAX - sizeof(raw_view) ||
+        process_vm_readv(getpid(), local, 2, remote, 2, 0) != (ssize_t)(sizeof(description) + sizeof(raw_view)))
         goto rejected;
 
     if (!((description.dimension == 1 && raw_view.view.dimension == 1) ||
@@ -9781,7 +10419,8 @@ static int32_t create_committed_storage(struct xbox_device *device,
     resource->owned_size = info.size;
     resource->release_display_memory = hooks != NULL ? hooks->release : NULL;
     resource->base.destroy = committed_resource_destroy;
-    if (!hooks) owned_host_register(mapping,length);
+    if (!hooks)
+        owned_host_register(mapping, length);
     log_info("D3D12 committed resource %p, format %u, %llu estimated bytes, backing %p (%s)",
              *out,
              desc->format,
@@ -10433,9 +11072,9 @@ static bool shader_dump_gfx10_buffer_view(const uint8_t *data,
 }
 
 static struct xbox_resource *shader_dump_pin_buffer_resource(struct xbox_device *device,
-                                                               uint64_t address,
-                                                               uint64_t span,
-                                                               uint64_t *offset_out)
+                                                             uint64_t address,
+                                                             uint64_t span,
+                                                             uint64_t *offset_out)
 {
     struct xbox_resource *found = NULL;
 
@@ -10531,7 +11170,7 @@ static void shader_dump_mesh_scan_table(struct xbox_device *device,
 
         bool duplicate = false;
 
-        for (unsigned i = 0; i < scan->captured_count; ++i) {
+        for (unsigned i = 0; i < scan->captured_count && i < SHADER_DUMP_MESH_INPUT_VIEW_LIMIT; ++i) {
             if (scan->captured_bases[i] == view.base) {
                 duplicate = true;
                 break;
@@ -10556,8 +11195,7 @@ static void shader_dump_mesh_scan_table(struct xbox_device *device,
             continue;
         }
 
-        size_t capture_size = view.span < SHADER_DUMP_MESH_INPUT_VIEW_SIZE ?
-            (size_t)view.span : SHADER_DUMP_MESH_INPUT_VIEW_SIZE;
+        size_t capture_size = view.span < SHADER_DUMP_MESH_INPUT_VIEW_SIZE ? (size_t)view.span : SHADER_DUMP_MESH_INPUT_VIEW_SIZE;
 
         if (capture_size > scan->input_remaining)
             capture_size = scan->input_remaining;
@@ -10740,8 +11378,7 @@ static void shader_dump_mesh_root_table(const struct xbox_command_list *list,
 
         size_t offset = (size_t)(address - heap_base);
         size_t available = heap_bytes - offset;
-        size_t capture_size = available < SHADER_DUMP_MESH_TABLE_LIMIT ?
-            available : SHADER_DUMP_MESH_TABLE_LIMIT;
+        size_t capture_size = available < SHADER_DUMP_MESH_TABLE_LIMIT ? available : SHADER_DUMP_MESH_TABLE_LIMIT;
         uint64_t descriptor_end = UINT64_MAX;
         bool span_verified = shader_dump_mesh_root_table_span(list->graphics_root_signature,
                                                               root_index,
@@ -10908,9 +11545,9 @@ static void shader_dump_mesh_dispatch(const struct xbox_command_list *list,
         return;
 
     size_t remaining = SHADER_DUMP_MESH_DISPATCH_BUDGET;
-    struct shader_dump_mesh_scan scan = {
-        .input_remaining = SHADER_DUMP_MESH_INPUT_BUDGET,
-    };
+    struct shader_dump_mesh_scan scan;
+    memset(&scan, 0, sizeof(scan));
+    scan.input_remaining = SHADER_DUMP_MESH_INPUT_BUDGET;
     const struct com_object *pipeline = list->pipeline_state;
     struct xbox_device *device = (struct xbox_device *)list->base.parent;
     const struct xbox_root_signature *signature = list->graphics_root_signature;
@@ -12364,7 +13001,7 @@ static bool find_texture_resource(struct xbox_device *device, uint64_t address,
         /* RTs/depth had persistent native backing before this change. A plain
          * opaque texture needs an actual translated producer or upload. */
         *image = resource_image_locked(selected, (selected->desc.flags & 1u) != 0 &&
-                                       selected->desc.layout == 0);
+                                                     selected->desc.layout == 0);
         if (*image && !(selected->desc.flags & 1u) &&
             !atomic_load_explicit(&(*image)->copy_recorded, memory_order_acquire)) {
             image_backing_release(*image);
@@ -12390,7 +13027,7 @@ static void native_skip(unsigned shader, const char *why)
         shader = 0;
     unsigned n = atomic_fetch_add_explicit(&counts[shader], 1, memory_order_relaxed) + 1;
     if (n <= 4 || !(n & (n - 1)))
-        fprintf(stderr, "[native] unsupported draw shader=%u: %s (%u)\n", shader, why, n);
+        log_dbg("[native] unsupported draw shader=%u: %s (%u)", shader, why, n);
 }
 static bool
 native_cb_desc(struct xbox_device *dev, uint64_t table, unsigned offset, uint64_t *va, size_t *size)
@@ -12775,8 +13412,9 @@ static bool detile_guest_level(struct xbox_device *device, uint64_t base,
         for (unsigned y = 0; y < height && ok; ++y) {
             for (unsigned x = 0; x < width; ++x) {
                 size_t position = ((size_t)(y / level->tile_height) * level->tile_columns +
-                    x / level->tile_width) * level->tile_bytes +
-                    ui_tile_offset(mode, bytes, true, x, y);
+                                   x / level->tile_width) *
+                                      level->tile_bytes +
+                                  ui_tile_offset(mode, bytes, true, x, y);
                 if (position > level->footprint - bytes) {
                     ok = false;
                     break;
@@ -12873,9 +13511,10 @@ static bool copy_texture_from_guest(struct vulkan_command_segment *segment,
             return false;
         unsigned padded_pitch = (((unsigned)description->width * bytes + 255u) & ~255u) / bytes;
         if (!guest_texture_level_layout((unsigned)description->width, description->height,
-            description->mip_levels, source->data.subresource, mode, bytes, compressed,
-            padded_pitch, &layout) || (limit && (layout.offset > limit ||
-            layout.footprint > limit - layout.offset)))
+                                        description->mip_levels, source->data.subresource, mode, bytes, compressed,
+                                        padded_pitch, &layout) ||
+            (limit && (layout.offset > limit ||
+                       layout.footprint > limit - layout.offset)))
             return false;
         source_width = layout.width;
         source_height = layout.height;
@@ -12894,8 +13533,8 @@ static bool copy_texture_from_guest(struct vulkan_command_segment *segment,
             layout.footprint > UINT64_MAX - address - layout.offset)
             return false;
         if (!command_segment_upload_image_region(segment, destination, destination_mip,
-                dx, dy, width, height, NULL, row_bytes, device, native_guest_read,
-                address + layout.offset))
+                                                 dx, dy, width, height, NULL, row_bytes, device, native_guest_read,
+                                                 address + layout.offset))
             return false;
         struct pending_read *read = segment->reads;
         read->tile_mode = mode;
@@ -12918,7 +13557,7 @@ static bool copy_texture_from_guest(struct vulkan_command_segment *segment,
         (limit && (offset > limit || span > limit - offset)))
         return false;
     return command_segment_upload_image_region(segment, destination, destination_mip,
-        dx, dy, width, height, NULL, pitch, device, native_guest_read, address + offset);
+                                               dx, dy, width, height, NULL, pitch, device, native_guest_read, address + offset);
 }
 
 static struct vulkan_image_backing *resource_get_copy_source(struct xbox_resource *resource)
@@ -12957,10 +13596,12 @@ static bool list_copy_texture_resource(struct xbox_command_list *list,
         struct xbox_device *device = (void *)list->base.parent;
         for (unsigned mip = 0; mip < destination->desc.mip_levels && ok; ++mip) {
             struct xbox_texture_copy_location location = {
-                .resource = source, .type = 0, .data.subresource = mip,
+                .resource = source,
+                .type = 0,
+                .data.subresource = mip,
             };
             ok = copy_texture_from_guest(segment, device, dst, mip, 0, 0, &location, 0, 0,
-                image_mip_extent(dst->desc.width, mip), image_mip_extent(dst->desc.height, mip));
+                                         image_mip_extent(dst->desc.width, mip), image_mip_extent(dst->desc.height, mip));
         }
     }
     image_backing_release(dst);
@@ -12969,7 +13610,7 @@ static bool list_copy_texture_resource(struct xbox_command_list *list,
 }
 
 static struct xbox_resource *device_acquire_copy_resource(struct xbox_device *device,
-                                                         struct xbox_resource *pointer)
+                                                          struct xbox_resource *pointer)
 {
     struct xbox_resource *result = NULL;
     pthread_mutex_lock(&device->resource_lock);
@@ -12980,7 +13621,7 @@ static struct xbox_resource *device_acquire_copy_resource(struct xbox_device *de
         unsigned refs = atomic_load_explicit(&resource->base.refs, memory_order_relaxed);
         while (refs && refs != UINT_MAX) {
             if (atomic_compare_exchange_weak_explicit(&resource->base.refs, &refs, refs + 1,
-                    memory_order_acquire, memory_order_relaxed)) {
+                                                      memory_order_acquire, memory_order_relaxed)) {
                 result = resource;
                 break;
             }
@@ -12992,8 +13633,8 @@ static struct xbox_resource *device_acquire_copy_resource(struct xbox_device *de
 }
 
 static void PE_MS_ABI list_copy_texture_region(struct xbox_command_list *list,
-    const struct xbox_texture_copy_location *destination, uint32_t dx, uint32_t dy, uint32_t dz,
-    const struct xbox_texture_copy_location *source, const struct xbox_texture_copy_box *box)
+                                               const struct xbox_texture_copy_location *destination, uint32_t dx, uint32_t dy, uint32_t dz,
+                                               const struct xbox_texture_copy_location *source, const struct xbox_texture_copy_box *box)
 {
     /* Slots 0..27 follow the standard D3D12 layout. Validate guest copy
      * location pointers before using this newly implemented slot. */
@@ -13009,9 +13650,10 @@ static void PE_MS_ABI list_copy_texture_region(struct xbox_command_list *list,
     source = &source_copy;
     if (box)
         box = &box_copy;
-    fc_aux(list,"copy-texture-destination",destination,sizeof(*destination),dx,dy,dz);
-    fc_aux(list,"copy-texture-source",source,sizeof(*source),0,0,0);
-    if (box) fc_aux(list,"copy-texture-box",box,sizeof(*box),0,0,0);
+    fc_aux(list, "copy-texture-destination", destination, sizeof(*destination), dx, dy, dz);
+    fc_aux(list, "copy-texture-source", source, sizeof(*source), 0, 0, 0);
+    if (box)
+        fc_aux(list, "copy-texture-box", box, sizeof(*box), 0, 0, 0);
     destination_reference = device_acquire_copy_resource(device, destination->resource);
     source_reference = device_acquire_copy_resource(device, source->resource);
     if (!destination_reference || !source_reference || dz ||
@@ -13045,8 +13687,7 @@ static void PE_MS_ABI list_copy_texture_region(struct xbox_command_list *list,
         right > source_width || bottom > source_height)
         goto unsupported;
     unsigned width = right - sx, height = bottom - sy;
-    struct vulkan_image_backing *src = source->type == 0 ?
-        resource_get_copy_source(source_resource) : NULL;
+    struct vulkan_image_backing *src = source->type == 0 ? resource_get_copy_source(source_resource) : NULL;
     if (!src && source->type == 0 && !source_resource->desc.layout)
         goto unsupported;
     struct vulkan_command_segment *segment = command_list_get_vulkan_segment(list);
@@ -13054,10 +13695,10 @@ static void PE_MS_ABI list_copy_texture_region(struct xbox_command_list *list,
     bool ok = false;
     if (dst && src) {
         ok = command_segment_copy_image_region(segment, dst, destination->data.subresource,
-            dx, dy, src, source->data.subresource, sx, sy, width, height);
+                                               dx, dy, src, source->data.subresource, sx, sy, width, height);
     } else if (dst) {
         ok = copy_texture_from_guest(segment, (void *)list->base.parent, dst,
-            destination->data.subresource, dx, dy, source, sx, sy, width, height);
+                                     destination->data.subresource, dx, dy, source, sx, sy, width, height);
     }
     image_backing_release(dst);
     image_backing_release(src);
@@ -13097,8 +13738,7 @@ static void native_texture_rejected(unsigned offset, const uint32_t d[8], const 
         seen[used].c = c;
         seen[used].offset = offset;
         seen[used++].why = why;
-        fprintf(stderr,
-                "[native-texture] table+%#x %s format=%u%s layout=%u mip=%u..%u size=%ux%u words:",
+        log_dbg("[native-texture] table+%#x %s format=%u%s layout=%u mip=%u..%u size=%ux%u words: %08x %08x %08x %08x %08x %08x %08x %08x",
                 offset,
                 why,
                 d[7] == NATIVE_RT_SRV_TAG ? d[4] & 0xffffu : (d[1] >> 20) & 511u,
@@ -13107,10 +13747,8 @@ static void native_texture_rejected(unsigned offset, const uint32_t d[8], const 
                 (d[3] >> 12) & 15,
                 (d[3] >> 16) & 15,
                 (((d[2] & 0x3fff) << 2) | (d[1] >> 30)) + 1,
-                ((d[2] >> 14) & 0x3fff) + 1);
-        for (unsigned j = 0; j < 8; j++)
-            fprintf(stderr, " %08x", d[j]);
-        fputc('\n', stderr);
+                ((d[2] >> 14) & 0x3fff) + 1,
+                d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
     }
     pthread_mutex_unlock(&lock);
 }
@@ -13184,7 +13822,8 @@ static struct vulkan_sampled_image native_texture(struct vulkan_command_segment 
         /* Reconstruct the verified CPU layout using the typed view format.
          * BGRA has the same storage geometry as RGBA, but keeps its own
          * VkFormat and original component mapping at upload time. */
-        unsigned storage_format = private_format == 87 ? 28 : private_format == 91 ? 29 : private_format;
+        unsigned storage_format = private_format == 87 ? 28 : private_format == 91 ? 29
+                                                                                   : private_format;
         struct d3d12_srv_desc view = {
             .format = storage_format,
             .dimension = 4,
@@ -13399,9 +14038,8 @@ static void native_unknown_shader(const struct xbox_command_list *l)
     if (i == used && used < 128) {
         seen[used].ps = ps;
         seen[used++].vs = vs;
-        fprintf(stderr,
-                "[native-shader] untranslated PS=%016llx/%zu VS=%016llx/%zu topology=%u stride=%u "
-                "RTVs=%u viewport=%gx%g\n",
+        log_dbg("[native-shader] untranslated PS=%016llx/%zu VS=%016llx/%zu topology=%u stride=%u "
+                "RTVs=%u viewport=%gx%g",
                 (unsigned long long)ps,
                 p->parts[2].size,
                 (unsigned long long)vs,
@@ -13428,7 +14066,7 @@ static void initialize_video_gamma(void)
     char *end;
     float gamma = strtof(value, &end);
     if (*end || !isfinite(gamma) || gamma < 0.1f || gamma > 4.0f) {
-        fprintf(stderr, "[video] invalid LOADER_VIDEO_GAMMA; using 1.0\n");
+        log_warn("[video] invalid LOADER_VIDEO_GAMMA; using 1.0");
         return;
     }
     video_gamma = gamma;
@@ -13535,9 +14173,9 @@ static void command_list_record_guest_draw(struct xbox_command_list *list,
         goto out;
     failure_reason = "native command recording";
     bool scene_ui = geometry_debug_mode() && shader != UI_CPU_BINK &&
-        shader != UI_CPU_STREAM_CLEAR && shader != UI_CPU_STREAM_CALIBRATION &&
-        (atomic_load_explicit(&draw.target->present_seen, memory_order_acquire) ||
-         (draw.target->desc.width >= 1280 && draw.target->desc.height >= 720));
+                    shader != UI_CPU_STREAM_CLEAR && shader != UI_CPU_STREAM_CALIBRATION &&
+                    (atomic_load_explicit(&draw.target->present_seen, memory_order_acquire) ||
+                     (draw.target->desc.width >= 1280 && draw.target->desc.height >= 720));
     struct vulkan_command_segment *segment = command_list_get_ui_segment(list, draw.target, scene_ui);
     if (!segment)
         goto out;
@@ -13652,8 +14290,8 @@ static void command_list_record_guest_draw(struct xbox_command_list *list,
                            shader == UI_CPU_ALPHA_MASKED_BATCHED ||
                            shader == UI_CPU_ALPHA_BATCHED;
             bool two_textures = rgba_masked || alpha_masked;
-            size_t record_size = rgba_masked ? 128 :
-                                 shader == UI_CPU_ALPHA_BATCHED ? 64 : 96;
+            size_t record_size = rgba_masked ? 128 : shader == UI_CPU_ALPHA_BATCHED ? 64
+                                                                                    : 96;
             unsigned constant_offset = two_textures ? 64 : 32;
             failure_reason = "settings UI constant descriptor";
             if (!native_cb_desc(device, table, constant_offset,
@@ -13670,8 +14308,7 @@ static void command_list_record_guest_draw(struct xbox_command_list *list,
             draw.constants = command_segment_upload_guest(
                 segment, device, native_guest_read, constant_address, constant_size);
             draw.cb_bytes = (unsigned)constant_size;
-            failure_reason = vector_single ? "settings vector mask SRV" :
-                                             "settings UI source SRV";
+            failure_reason = vector_single ? "settings vector mask SRV" : "settings UI source SRV";
             draw.textures[0] = native_texture(segment, device, table, 0, false);
             if (!draw.textures[0].image)
                 goto out;
@@ -13700,10 +14337,9 @@ static void command_list_record_guest_draw(struct xbox_command_list *list,
                 draw.video_gamma = video_gamma_exponent();
                 static atomic_bool logged;
                 if (!atomic_exchange(&logged, true))
-                    fprintf(stderr,
-                            "[video] gamma exponent=%.3f, linearize=%d\n",
-                            draw.video_gamma,
-                            draw.video_linearize);
+                    log_info("[video] gamma exponent=%.3f, linearize=%d",
+                             draw.video_gamma,
+                             draw.video_linearize);
             }
             if (video) { /* Locate the table used by the three known Bink planes. */
                 bool found = false;
@@ -13805,8 +14441,7 @@ static void command_list_record_guest_draw(struct xbox_command_list *list,
     static atomic_uint draws;
     unsigned n = atomic_fetch_add(&draws, 1) + 1;
     if (n <= 8 || !(n & (n - 1)))
-        fprintf(stderr,
-                "[native] recorded guest draw shader=%u indexed=%d count=%u (%u total)\n",
+        log_dbg("[native] recorded guest draw shader=%u indexed=%d count=%u (%u total)",
                 shader,
                 indexed,
                 count,
@@ -13828,53 +14463,81 @@ struct geometry_debug_binding {
     uint32_t encoding, stride, count;
 };
 
-struct native_read_range { uint64_t va; void *dst; size_t bytes; };
+struct native_read_range {
+    uint64_t va;
+    void *dst;
+    size_t bytes;
+};
 /* Read only requested ranges. One shared map lock and a bounded gather syscall
  * per group, including noncontiguous palettes. No reads into Vulkan mappings. */
-static bool native_guest_gather(struct xbox_device *dev,const struct native_read_range *ranges,size_t count)
+static bool native_guest_gather(struct xbox_device *dev, const struct native_read_range *ranges, size_t count)
 {
-    enum { BATCH=256 };
+    enum { BATCH = 256 };
     struct iovec local[BATCH], remote[BATCH];
-    unsigned n=0;size_t total=0;bool ok=false;
-    if(!dev) return false;
+    unsigned n = 0;
+    size_t total = 0;
+    bool ok = false;
+    if (!dev)
+        return false;
     pthread_rwlock_rdlock(&page_mapping_lock);
-    for(size_t i=0;i<count;i++) {
-        uint64_t va=ranges[i].va;unsigned char *dst=ranges[i].dst;size_t left=ranges[i].bytes;
-        if(!va || left>UINT64_MAX-va) goto done;
-        while(left) {
-            uint64_t page=va&~(XBOX_GPU_PAGE_SIZE-1),off=va-page,host=va;
-            size_t chunk=(size_t)(XBOX_GPU_PAGE_SIZE-off);if(chunk>left) chunk=left;
-            if(dev->mapping_capacity) {
-                size_t slot=page_mapping_slot(dev->mappings,dev->mapping_capacity,page);
-                const struct xbox_page_mapping *e=&dev->mappings[slot];
-                if(e->destination==page) { if(!e->source || e->source>UINT64_MAX-off) goto done; host=e->source+off; }
-            }
-            if(chunk>UINT64_MAX-host) goto done;
-            if(!owned_host_read(host,dst,chunk)) {
-                if(n && (uintptr_t)local[n-1].iov_base+local[n-1].iov_len==(uintptr_t)dst &&
-                   (uintptr_t)remote[n-1].iov_base+remote[n-1].iov_len==host) {
-                    local[n-1].iov_len+=chunk;remote[n-1].iov_len+=chunk;
-                } else {local[n]=(struct iovec){dst,chunk};remote[n]=(struct iovec){(void *)(uintptr_t)host,chunk};++n;}
-                total+=chunk;
-                if(n==BATCH) {
-                    if(process_vm_readv(getpid(),local,n,remote,n,0)!=(ssize_t)total) goto done;
-                    n=0;total=0;
+    for (size_t i = 0; i < count; i++) {
+        uint64_t va = ranges[i].va;
+        unsigned char *dst = ranges[i].dst;
+        size_t left = ranges[i].bytes;
+        if (!va || left > UINT64_MAX - va)
+            goto done;
+        while (left) {
+            uint64_t page = va & ~(XBOX_GPU_PAGE_SIZE - 1), off = va - page, host = va;
+            size_t chunk = (size_t)(XBOX_GPU_PAGE_SIZE - off);
+            if (chunk > left)
+                chunk = left;
+            if (dev->mapping_capacity) {
+                size_t slot = page_mapping_slot(dev->mappings, dev->mapping_capacity, page);
+                const struct xbox_page_mapping *e = &dev->mappings[slot];
+                if (e->destination == page) {
+                    if (!e->source || e->source > UINT64_MAX - off)
+                        goto done;
+                    host = e->source + off;
                 }
             }
-            va+=chunk;dst+=chunk;left-=chunk;
+            if (chunk > UINT64_MAX - host)
+                goto done;
+            if (!owned_host_read(host, dst, chunk)) {
+                if (n && (uintptr_t)local[n - 1].iov_base + local[n - 1].iov_len == (uintptr_t)dst &&
+                    (uintptr_t)remote[n - 1].iov_base + remote[n - 1].iov_len == host) {
+                    local[n - 1].iov_len += chunk;
+                    remote[n - 1].iov_len += chunk;
+                } else {
+                    local[n] = (struct iovec){dst, chunk};
+                    remote[n] = (struct iovec){(void *)(uintptr_t)host, chunk};
+                    ++n;
+                }
+                total += chunk;
+                if (n == BATCH) {
+                    if (process_vm_readv(getpid(), local, n, remote, n, 0) != (ssize_t)total)
+                        goto done;
+                    n = 0;
+                    total = 0;
+                }
+            }
+            va += chunk;
+            dst += chunk;
+            left -= chunk;
         }
     }
-    ok=!n || process_vm_readv(getpid(),local,n,remote,n,0)==(ssize_t)total;
+    ok = !n || process_vm_readv(getpid(), local, n, remote, n, 0) == (ssize_t)total;
 done:
     pthread_rwlock_unlock(&page_mapping_lock);
     return ok;
 }
-static void geometry_debug_decode_binding(const uint32_t words[8],struct geometry_debug_binding *out)
+static void geometry_debug_decode_binding(const uint32_t words[8], struct geometry_debug_binding *out)
 {
-    out->va=words[0]|((uint64_t)(words[1]&0xffffu)<<32);
-    unsigned stride=(words[1]>>16)&0x3fffu;
-    out->bytes=(size_t)words[2]*(stride?stride:1u);
-    out->encoding=words[3];out->stride=stride;out->count=words[2];
+    out->va = words[0] | ((uint64_t)(words[1] & 0xffffu) << 32);
+    unsigned stride = (words[1] >> 16) & 0x3fffu;
+    out->bytes = (size_t)words[2] * (stride ? stride : 1u);
+    out->encoding = words[3];
+    out->stride = stride;
+    out->count = words[2];
 }
 static bool geometry_debug_read_binding(struct xbox_device *dev, uint64_t table,
                                         unsigned slot, struct geometry_debug_binding *out)
@@ -13885,7 +14548,7 @@ static bool geometry_debug_read_binding(struct xbox_device *dev, uint64_t table,
         (!page_mapping_read(words, table + offset, sizeof(words)) &&
          !native_guest_read(dev, table + offset, words, sizeof(words))))
         return false;
-    geometry_debug_decode_binding(words,out);
+    geometry_debug_decode_binding(words, out);
     return true;
 }
 
@@ -13895,7 +14558,7 @@ static bool geometry_debug_matrices_valid(const float m[16], const float camera[
         if (!isfinite(m[i]))
             return false;
     for (unsigned i = 0; i < 16; ++i)
-        if (!isfinite(camera[i]) || !isfinite(camera[16+i]) || !isfinite(camera[88+i]))
+        if (!isfinite(camera[i]) || !isfinite(camera[16 + i]) || !isfinite(camera[88 + i]))
             return false;
     if (fabsf(m[3]) > 0.0001f || fabsf(m[7]) > 0.0001f ||
         fabsf(m[11]) > 0.0001f || fabsf(m[15] - 1.0f) > 0.0001f)
@@ -13910,8 +14573,8 @@ static bool geometry_debug_matrices_valid(const float m[16], const float camera[
         for (unsigned j = 0; j < 4; ++j) {
             float value = 0;
             for (unsigned k = 0; k < 4; ++k)
-                value += v[i*4+k] * p[k*4+j];
-            if (fabsf(value - vp[i*4+j]) > 0.002f * (1.0f + fabsf(value)))
+                value += v[i * 4 + k] * p[k * 4 + j];
+            if (fabsf(value - vp[i * 4 + j]) > 0.002f * (1.0f + fabsf(value)))
                 return false;
         }
     }
@@ -13927,33 +14590,36 @@ static bool geometry_debug_instance_matrix(const float record[16],
                                            const float camera[120], float model[16])
 {
     for (unsigned i = 0; i < 12; ++i)
-        if (!isfinite(record[i])) return false;
+        if (!isfinite(record[i]))
+            return false;
     float length_sq[3];
     for (unsigned i = 0; i < 3; ++i) {
-        if (!isfinite(camera[48+i])) return false;
+        if (!isfinite(camera[48 + i]))
+            return false;
         length_sq[i] = 0;
         for (unsigned k = 0; k < 3; ++k)
-            length_sq[i] += record[i*4+k] * record[i*4+k];
+            length_sq[i] += record[i * 4 + k] * record[i * 4 + k];
         if (!(length_sq[i] > 0.0001f && length_sq[i] < 10000.0f))
             return false;
     }
     /* Observed records have orthonormal rotations. Permit bounded scale,
      * but reject degenerate or substantially nonorthogonal data. */
     for (unsigned i = 0; i < 3; ++i) {
-        for (unsigned j = i+1; j < 3; ++j) {
+        for (unsigned j = i + 1; j < 3; ++j) {
             float dot = 0;
             for (unsigned k = 0; k < 3; ++k)
-                dot += record[i*4+k] * record[j*4+k];
+                dot += record[i * 4 + k] * record[j * 4 + k];
             if (!isfinite(dot) || fabsf(dot) > 0.02f * sqrtf(length_sq[i] * length_sq[j]))
                 return false;
         }
     }
     for (unsigned i = 0; i < 3; ++i) {
         for (unsigned j = 0; j < 3; ++j)
-            model[i*4+j] = record[j*4+i];
-        model[i*4+3] = 0;
-        model[12+i] = record[i*4+3] + camera[48+i];
-        if (!isfinite(model[12+i])) return false;
+            model[i * 4 + j] = record[j * 4 + i];
+        model[i * 4 + 3] = 0;
+        model[12 + i] = record[i * 4 + 3] + camera[48 + i];
+        if (!isfinite(model[12 + i]))
+            return false;
     }
     model[15] = 1;
     return true;
@@ -13964,12 +14630,13 @@ static bool geometry_debug_instance_matrix(const float record[16],
 static const struct geometry_debug_binding *geometry_debug_instance_binding(
     const struct geometry_debug_binding *d, unsigned j)
 {
-    if (j < 3) return NULL;
-    const struct geometry_debug_binding *r = &d[j-1];
+    if (j < 3)
+        return NULL;
+    const struct geometry_debug_binding *r = &d[j - 1];
     if (r->encoding != 0x01016facu || r->stride != 64 || !r->va ||
         !r->count || r->count > GEOMETRY_DEBUG_MAX_INSTANCES)
         return NULL;
-    for (unsigned i = 0; i+1 < j; ++i)
+    for (unsigned i = 0; i + 1 < j; ++i)
         if (d[i].encoding == r->encoding && d[i].va == r->va &&
             d[i].stride == r->stride && d[i].count == r->count)
             return r;
@@ -13977,21 +14644,22 @@ static const struct geometry_debug_binding *geometry_debug_instance_binding(
 }
 
 static float *geometry_debug_instance_models(struct xbox_device *dev,
-    const struct geometry_debug_binding *r, const float camera[120])
+                                             const struct geometry_debug_binding *r, const float camera[120])
 {
     float *models = malloc(r->bytes);
-    if (!models) return NULL;
+    if (!models)
+        return NULL;
     if (!native_guest_read(dev, r->va, models, r->bytes)) {
         free(models);
         return NULL;
     }
     for (unsigned i = 0; i < r->count; ++i) {
         float m[16];
-        if (!geometry_debug_instance_matrix(models + i*16, camera, m)) {
+        if (!geometry_debug_instance_matrix(models + i * 16, camera, m)) {
             free(models);
             return NULL;
         }
-        memcpy(models + i*16, m, sizeof(m));
+        memcpy(models + i * 16, m, sizeof(m));
     }
     return models;
 }
@@ -14003,7 +14671,7 @@ static void geometry_debug_skip(enum hud_reject_kind kind)
     atomic_store_explicit(&hud_last_reject, reason, memory_order_relaxed);
     uint64_t n = atomic_fetch_add_explicit(&hud_rejected, 1, memory_order_relaxed) + 1;
     if (n <= 12 || !(n & (n - 1)))
-        fprintf(stderr, "[geometry] skipped mesh: %s (%llu)\n", reason, (unsigned long long)n);
+        log_dbg("[geometry] skipped mesh: %s (%llu)", reason, (unsigned long long)n);
 }
 
 /* The captured Xbox compact tables may contain more entries than the RTS0
@@ -14011,16 +14679,23 @@ static void geometry_debug_skip(enum hud_reject_kind kind)
  * backing heap and any subsequent bound root table. This is a heuristic,
  * not a general Xbox root-signature parser. */
 #define GEOMETRY_DEBUG_SCAN_SLOTS 16u
-static void geometry_debug_read_table(struct xbox_device *dev,uint64_t table,unsigned slots,
-                                      struct geometry_debug_binding *out,bool *valid)
+static void geometry_debug_read_table(struct xbox_device *dev, uint64_t table, unsigned slots,
+                                      struct geometry_debug_binding *out, bool *valid)
 {
     uint32_t words[GEOMETRY_DEBUG_SCAN_SLOTS][8];
-    if(slots>GEOMETRY_DEBUG_SCAN_SLOTS) slots=GEOMETRY_DEBUG_SCAN_SLOTS;
-    if(!slots) return;
-    size_t bytes=slots*sizeof(words[0]);
-    if(table && page_mapping_read(words,table,bytes)) {
-        for(unsigned i=0;i<slots;i++) {geometry_debug_decode_binding(words[i],out+i);valid[i]=true;}
-    } else for(unsigned i=0;i<slots;i++) valid[i]=geometry_debug_read_binding(dev,table,i,out+i);
+    if (slots > GEOMETRY_DEBUG_SCAN_SLOTS)
+        slots = GEOMETRY_DEBUG_SCAN_SLOTS;
+    if (!slots)
+        return;
+    size_t bytes = slots * sizeof(words[0]);
+    if (table && page_mapping_read(words, table, bytes)) {
+        for (unsigned i = 0; i < slots; i++) {
+            geometry_debug_decode_binding(words[i], out + i);
+            valid[i] = true;
+        }
+    } else
+        for (unsigned i = 0; i < slots; i++)
+            valid[i] = geometry_debug_read_binding(dev, table, i, out + i);
 }
 static unsigned geometry_debug_table_slots(const struct xbox_command_list *list, uint64_t table)
 {
@@ -14032,8 +14707,7 @@ static unsigned geometry_debug_table_slots(const struct xbox_command_list *list,
         if (table < base || table - base >= heap->memory_size || (table - base) % 32)
             continue;
         size_t available = (heap->memory_size - (size_t)(table - base)) / 32u;
-        unsigned slots = available < GEOMETRY_DEBUG_SCAN_SLOTS ?
-                         (unsigned)available : GEOMETRY_DEBUG_SCAN_SLOTS;
+        unsigned slots = available < GEOMETRY_DEBUG_SCAN_SLOTS ? (unsigned)available : GEOMETRY_DEBUG_SCAN_SLOTS;
         for (unsigned j = 0; j < DISCOVERY_ROOT_SLOTS; ++j) {
             const struct discovery_root_binding *r = &list->graphics.graphics[j];
             if (r->kind == DISCOVERY_ROOT_TABLE && r->address > table &&
@@ -14050,20 +14724,23 @@ static unsigned geometry_debug_table_slots(const struct xbox_command_list *list,
  * per-mesh metadata record or first camera CBV, even if it is null/invalid.
  * The caller still validates topology, dimensions (when present), and matrices. */
 static bool geometry_debug_relaxed_layout(const struct geometry_debug_binding *d,
-    unsigned slots, unsigned j, unsigned *params, unsigned *camera)
+                                          unsigned slots, unsigned j, unsigned *params, unsigned *camera)
 {
     *params = slots;
     *camera = slots;
-    for (unsigned i = j+1; i < slots; ++i) {
+    for (unsigned i = j + 1; i < slots; ++i) {
         if (d[i].encoding == 0x0002403cu && d[i].bytes == 480) {
             *camera = i;
             return true;
         }
-        if (d[i].encoding != 0x31016facu) continue;
+        if (d[i].encoding != 0x31016facu)
+            continue;
         /* The observed 68-byte metadata begins the next mesh's group. */
-        if (d[i].bytes == 68) return false;
+        if (d[i].bytes == 68)
+            return false;
         if (d[i].bytes == 288) {
-            if (*params != slots) return false;
+            if (*params != slots)
+                return false;
             *params = i;
         }
     }
@@ -14134,8 +14811,8 @@ static bool skin_permissive(void)
 static void skin_notice(atomic_uint *counter, const char *what, uint64_t hash, unsigned nvert)
 {
     unsigned n = atomic_fetch_add_explicit(counter, 1, memory_order_relaxed) + 1;
-    if (n <= 8 || !(n & (n-1)))
-        fprintf(stderr, "[skinning] %s shader=%016llx vertices=%u total=%u\n",
+    if (n <= 8 || !(n & (n - 1)))
+        log_dbg("[skinning] %s shader=%016llx vertices=%u total=%u",
                 what, (unsigned long long)hash, nvert, n);
 }
 static bool skin_create_pipeline(void)
@@ -14143,69 +14820,86 @@ static bool skin_create_pipeline(void)
     pthread_mutex_lock(&skin_pipeline_lock);
     if (!skin_pipeline && !skin_pipeline_failed) {
         VkDescriptorSetLayoutBinding b[2] = {
-            {0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,NULL},
-            {1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,NULL}};
-        VkDescriptorSetLayoutCreateInfo sl = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount=2,.pBindings=b};
-        VkPipelineLayoutCreateInfo pl = {.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            .setLayoutCount=1,.pSetLayouts=&skin_set_layout};
-        VkShaderModule module=VK_NULL_HANDLE;
-        VkShaderModuleCreateInfo sm = {.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            .codeSize=sizeof(replacement_cs),.pCode=replacement_cs};
-        if (VK(vkCreateDescriptorSetLayout(vulkan.device,&sl,NULL,&skin_set_layout)) &&
-            VK(vkCreatePipelineLayout(vulkan.device,&pl,NULL,&skin_pipeline_layout)) &&
-            VK(vkCreateShaderModule(vulkan.device,&sm,NULL,&module))) {
-            VkComputePipelineCreateInfo ci = {.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-                .stage={.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                        .stage=VK_SHADER_STAGE_COMPUTE_BIT,.module=module,.pName="main"},
-                .layout=skin_pipeline_layout};
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
+        VkDescriptorSetLayoutCreateInfo sl = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                              .bindingCount = 2,
+                                              .pBindings = b};
+        VkPipelineLayoutCreateInfo pl = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                         .setLayoutCount = 1,
+                                         .pSetLayouts = &skin_set_layout};
+        VkShaderModule module = VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo sm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                       .codeSize = sizeof(replacement_cs),
+                                       .pCode = replacement_cs};
+        if (VK(vkCreateDescriptorSetLayout(vulkan.device, &sl, NULL, &skin_set_layout)) &&
+            VK(vkCreatePipelineLayout(vulkan.device, &pl, NULL, &skin_pipeline_layout)) &&
+            VK(vkCreateShaderModule(vulkan.device, &sm, NULL, &module))) {
+            VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                                              .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                        .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                                                        .module = module,
+                                                        .pName = "main"},
+                                              .layout = skin_pipeline_layout};
             /* Avoid sharing the externally synchronized graphics pipeline cache. */
-            if (!VK(vkCreateComputePipelines(vulkan.device,VK_NULL_HANDLE,1,&ci,NULL,&skin_pipeline)))
-                skin_pipeline=VK_NULL_HANDLE;
+            if (!VK(vkCreateComputePipelines(vulkan.device, VK_NULL_HANDLE, 1, &ci, NULL, &skin_pipeline)))
+                skin_pipeline = VK_NULL_HANDLE;
         }
-        if (module) vkDestroyShaderModule(vulkan.device,module,NULL);
+        if (module)
+            vkDestroyShaderModule(vulkan.device, module, NULL);
         if (!skin_pipeline) {
-            if (skin_pipeline_layout) vkDestroyPipelineLayout(vulkan.device,skin_pipeline_layout,NULL);
-            if (skin_set_layout) vkDestroyDescriptorSetLayout(vulkan.device,skin_set_layout,NULL);
-            skin_pipeline_layout=VK_NULL_HANDLE; skin_set_layout=VK_NULL_HANDLE;
-            skin_pipeline_failed=true;
+            if (skin_pipeline_layout)
+                vkDestroyPipelineLayout(vulkan.device, skin_pipeline_layout, NULL);
+            if (skin_set_layout)
+                vkDestroyDescriptorSetLayout(vulkan.device, skin_set_layout, NULL);
+            skin_pipeline_layout = VK_NULL_HANDLE;
+            skin_set_layout = VK_NULL_HANDLE;
+            skin_pipeline_failed = true;
         }
     }
-    bool ok=skin_pipeline!=VK_NULL_HANDLE;
+    bool ok = skin_pipeline != VK_NULL_HANDLE;
     pthread_mutex_unlock(&skin_pipeline_lock);
     return ok;
 }
 static bool skin_bindless(struct xbox_command_list *list, uint32_t index,
                           struct geometry_debug_binding *out)
 {
-    for (unsigned i=0;i<list->descriptor_heap_count && i<2;i++) {
-        const struct xbox_descriptor_heap *h=list->descriptor_heaps[i];
-        if (!h || h->desc.type!=0 || h->increment_size!=32 || !h->memory ||
-            index>=h->desc.num_descriptors || (uint64_t)index*32u+32u>h->memory_size) continue;
-        return geometry_debug_read_binding((void *)list->base.parent,(uintptr_t)h->memory,index,out);
+    for (unsigned i = 0; i < list->descriptor_heap_count && i < 2; i++) {
+        const struct xbox_descriptor_heap *h = list->descriptor_heaps[i];
+        if (!h || h->desc.type != 0 || h->increment_size != 32 || !h->memory ||
+            index >= h->desc.num_descriptors || (uint64_t)index * 32u + 32u > h->memory_size)
+            continue;
+        return geometry_debug_read_binding((void *)list->base.parent, (uintptr_t)h->memory, index, out);
     }
     return false;
 }
 static bool skin_stream_valid(uint32_t p, uint32_t stride, uint32_t count, uint32_t bytes,
                               uint32_t min_offset)
 {
-    return stride && (p&255u)==stride && !((p>>8)&3u) && (p>>8)>=min_offset &&
-           (uint64_t)(p>>8)+(uint64_t)stride*count<=bytes;
+    return stride && (p & 255u) == stride && !((p >> 8) & 3u) && (p >> 8) >= min_offset &&
+           (uint64_t)(p >> 8) + (uint64_t)stride * count <= bytes;
 }
 /* Captured job records establish a nine-bit format and a DWORD offset.
  * Bit 9 is the low offset bit, not part of the stream format. */
-static uint32_t skin_header_format(uint32_t word) { return word & 0x1ffu; }
-static uint32_t skin_header_offset(uint32_t word) { return (word >> 9u) * 4u; }
+static uint32_t skin_header_format(uint32_t word)
+{
+    return word & 0x1ffu;
+}
+static uint32_t skin_header_offset(uint32_t word)
+{
+    return (word >> 9u) * 4u;
+}
 /* Header format 0x42 is the captured packed 8-byte position; 0x63 is
  * the float3 position format already used by the geometry preview. */
 static bool skin_position_valid(const uint32_t h[32], uint32_t p, uint32_t count,
                                 uint32_t bytes, bool permissive)
 {
-    uint32_t fmt=skin_header_format(h[0]), stride=p&255u;
-    uint32_t min_offset=permissive && fmt==0x63u?96u:128u;
-    if (skin_header_offset(h[0]) != p>>8 || !skin_stream_valid(p,stride,count,bytes,min_offset)) return false;
-    return (fmt==0x42u && stride==8 && h[27]<=2u) ||
-           (permissive && fmt==0x63u && stride==12);
+    uint32_t fmt = skin_header_format(h[0]), stride = p & 255u;
+    uint32_t min_offset = permissive && fmt == 0x63u ? 96u : 128u;
+    if (skin_header_offset(h[0]) != p >> 8 || !skin_stream_valid(p, stride, count, bytes, min_offset))
+        return false;
+    return (fmt == 0x42u && stride == 8 && h[27] <= 2u) ||
+           (permissive && fmt == 0x63u && stride == 12);
 }
 /* The 8-byte index layout is an experimental 4xuint16 interpretation. Only
  * admit it when the vertex header encodes an 8-byte stride and the offsets
@@ -14213,20 +14907,28 @@ static bool skin_position_valid(const uint32_t h[32], uint32_t p, uint32_t count
 static bool skin_pair_valid(const uint32_t h[32], const uint32_t v[7], unsigned set,
                             uint32_t count, uint32_t bytes, bool permissive)
 {
-    uint32_t wp=v[4+2*set],ip=v[3+2*set],is=ip&255u;
-    uint32_t wh=h[6+set],ih=h[8+set],fmt=skin_header_format(ih);
-    uint32_t min_offset=permissive && (skin_header_format(h[0]))==0x63u?96u:128u;
-    if (skin_header_format(wh)!=0x26u || skin_header_offset(wh)!=(wp>>8) || skin_header_offset(ih)!=(ip>>8) ||
-        !skin_stream_valid(wp,4,count,bytes,min_offset) ||
-        !skin_stream_valid(ip,is,count,bytes,min_offset)) return false;
-    return (is==4 && fmt==0x25u) || (is==16 && fmt==0x8cu) ||
-           (permissive && is==8 && ((fmt>>3)&60u)==8u);
+    uint32_t wp = v[4 + 2 * set], ip = v[3 + 2 * set], is = ip & 255u;
+    uint32_t wh = h[6 + set], ih = h[8 + set], fmt = skin_header_format(ih);
+    uint32_t min_offset = permissive && (skin_header_format(h[0])) == 0x63u ? 96u : 128u;
+    if (skin_header_format(wh) != 0x26u || skin_header_offset(wh) != (wp >> 8) || skin_header_offset(ih) != (ip >> 8) ||
+        !skin_stream_valid(wp, 4, count, bytes, min_offset) ||
+        !skin_stream_valid(ip, is, count, bytes, min_offset))
+        return false;
+    return (is == 4 && fmt == 0x25u) || (is == 16 && fmt == 0x8cu) ||
+           (permissive && is == 8 && ((fmt >> 3) & 60u) == 8u);
 }
 static uint32_t skin_bone_index(const unsigned char *src, unsigned stride, unsigned lane)
 {
-    if (stride==4) return src[lane];
-    if (stride==8) { uint16_t b; memcpy(&b,src+lane*2u,2); return b&4095u; }
-    uint32_t b; memcpy(&b,src+lane*4u,4); return b&4095u;
+    if (stride == 4)
+        return src[lane];
+    if (stride == 8) {
+        uint16_t b;
+        memcpy(&b, src + lane * 2u, 2);
+        return b & 4095u;
+    }
+    uint32_t b;
+    memcpy(&b, src + lane * 4u, 4);
+    return b & 4095u;
 }
 /* Family B, original ISA 0x64..0xd0: scan 176-byte records selected
  * by root constants 0/1. This decoder handles the bit-1-clear position
@@ -14238,48 +14940,54 @@ static bool skin_b_decode_record(struct xbox_device *dev, const uint32_t w[44],
                                  const struct geometry_debug_binding *mat,
                                  const uint32_t h[32], struct skin_job *j)
 {
-    uint32_t n=w[17];
-    if(!n || n>SKIN_MAX_VERTICES || (uint64_t)w[16]+n>lanes ||
-       !src->va || src->encoding!=0x31016facu || src->bytes<128 ||
-       src->bytes>16u*1024u*1024u || src->va>UINT64_MAX-src->bytes ||
-       !mat->va || mat->stride!=48 || w[14]>=mat->count ||
-       mat->va>UINT64_MAX-mat->bytes) return false;
-    uint32_t stream[7]={0};
+    uint32_t n = w[17];
+    if (!n || n > SKIN_MAX_VERTICES || (uint64_t)w[16] + n > lanes ||
+        !src->va || src->encoding != 0x31016facu || src->bytes < 128 ||
+        src->bytes > 16u * 1024u * 1024u || src->va > UINT64_MAX - src->bytes ||
+        !mat->va || mat->stride != 48 || w[14] >= mat->count ||
+        mat->va > UINT64_MAX - mat->bytes)
+        return false;
+    uint32_t stream[7] = {0};
     /* Original record offsets: position +0, index0 +24, weight0 +32,
      * index1 +40, weight1 +48. Normal at +8 is not read by this preview. */
-    const unsigned field[5]={0,6,8,10,12}, dst[5]={0,3,4,5,6};
-    bool second=w[11]!=0;
-    if(!w[7] || w[9]!=4 || (second && w[13]!=4) ||
-       (!second && w[13]!=0)) return false;
-    for(unsigned k=0;k<(second?5u:3u);k++) {
-        unsigned f=field[k];
-        if(w[f]>0xffffffu || w[f+1]>255u) return false;
-        stream[dst[k]]=(w[f]<<8)|w[f+1];
+    const unsigned field[5] = {0, 6, 8, 10, 12}, dst[5] = {0, 3, 4, 5, 6};
+    bool second = w[11] != 0;
+    if (!w[7] || w[9] != 4 || (second && w[13] != 4) ||
+        (!second && w[13] != 0))
+        return false;
+    for (unsigned k = 0; k < (second ? 5u : 3u); k++) {
+        unsigned f = field[k];
+        if (w[f] > 0xffffffu || w[f + 1] > 255u)
+            return false;
+        stream[dst[k]] = (w[f] << 8) | w[f + 1];
     }
-    if(!skin_position_valid(h,stream[0],n,(uint32_t)src->bytes,true)) return false;
-    for(unsigned k=0;k<(second?2u:1u);k++)
-        if(!skin_pair_valid(h,stream,k,n,(uint32_t)src->bytes,true)) return false;
-    float bias;memcpy(&bias,w+29,4);
-    if(!isfinite(bias) || bias<0.0f || (double)bias>=4294967296.0) return false;
-    *j=(struct skin_job){.dev=dev,.hash=SKIN_FAMILY_B_HASH,.vertex=src->va,
-        .matrices=mat->va,.allocation=0,.palette={w[14],0},.remap_base=UINT32_MAX,
-        .count=n,.input_bytes=(uint32_t)src->bytes,.matrix_count=mat->count,
-        .influences=second?8u:4u,.bone_bias=(uint32_t)bias};
-    memcpy(j->stream,stream,sizeof(stream));
+    if (!skin_position_valid(h, stream[0], n, (uint32_t)src->bytes, true))
+        return false;
+    for (unsigned k = 0; k < (second ? 2u : 1u); k++)
+        if (!skin_pair_valid(h, stream, k, n, (uint32_t)src->bytes, true))
+            return false;
+    float bias;
+    memcpy(&bias, w + 29, 4);
+    if (!isfinite(bias) || bias < 0.0f || (double)bias >= 4294967296.0)
+        return false;
+    *j = (struct skin_job){.dev = dev, .hash = SKIN_FAMILY_B_HASH, .vertex = src->va, .matrices = mat->va, .allocation = 0, .palette = {w[14], 0}, .remap_base = UINT32_MAX, .count = n, .input_bytes = (uint32_t)src->bytes, .matrix_count = mat->count, .influences = second ? 8u : 4u, .bone_bias = (uint32_t)bias};
+    memcpy(j->stream, stream, sizeof(stream));
     return true;
 }
 static unsigned skin_job_slot(const struct skin_job *j)
 {
-    uint64_t h=(j->vertex>>4)^((uint64_t)j->allocation*UINT64_C(0x9e3779b97f4a7c15))^
-               ((uint64_t)j->palette[0]<<16)^j->palette[1]^
-               ((uint64_t)j->remap_base*UINT64_C(0xd6e8feb86659fd93))^(uintptr_t)j->dev;
-    h^=h>>33; h*=UINT64_C(0xff51afd7ed558ccd); h^=h>>33;
-    return (unsigned)h&(SKIN_CACHE_SIZE-1u);
+    uint64_t h = (j->vertex >> 4) ^ ((uint64_t)j->allocation * UINT64_C(0x9e3779b97f4a7c15)) ^
+                 ((uint64_t)j->palette[0] << 16) ^ j->palette[1] ^
+                 ((uint64_t)j->remap_base * UINT64_C(0xd6e8feb86659fd93)) ^ (uintptr_t)j->dev;
+    h ^= h >> 33;
+    h *= UINT64_C(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    return (unsigned)h & (SKIN_CACHE_SIZE - 1u);
 }
-static bool skin_same(const struct skin_job *a,const struct skin_job *b)
+static bool skin_same(const struct skin_job *a, const struct skin_job *b)
 {
-    return a->dev==b->dev && a->vertex==b->vertex && a->allocation==b->allocation &&
-           a->palette[0]==b->palette[0] && a->palette[1]==b->palette[1] && a->remap_base==b->remap_base;
+    return a->dev == b->dev && a->vertex == b->vertex && a->allocation == b->allocation &&
+           a->palette[0] == b->palette[0] && a->palette[1] == b->palette[1] && a->remap_base == b->remap_base;
 }
 /* Cache owns only output pages, never entire producer command lists. The
  * original draw key is still the verified preview association, not a decoded
@@ -14287,7 +14995,8 @@ static bool skin_same(const struct skin_job *a,const struct skin_job *b)
 static void skin_drop(unsigned i)
 {
     struct skin_result *r = &skin_jobs[i];
-    if (!r->page) return;
+    if (!r->page)
+        return;
     if (--r->page->skin_cache_refs == 0)
         skin_cache_bytes -= r->page->size;
     upload_put(r->page);
@@ -14297,7 +15006,8 @@ static void skin_forget_device(struct xbox_device *dev)
 {
     pthread_mutex_lock(&skin_jobs_lock);
     for (unsigned i = 0; i < SKIN_CACHE_SIZE; ++i)
-        if (skin_jobs[i].job.dev == dev) skin_drop(i);
+        if (skin_jobs[i].job.dev == dev)
+            skin_drop(i);
     pthread_mutex_unlock(&skin_jobs_lock);
 }
 static void skin_invalidate(const struct skin_job *job)
@@ -14305,8 +15015,9 @@ static void skin_invalidate(const struct skin_job *job)
     unsigned s = skin_job_slot(job);
     pthread_mutex_lock(&skin_jobs_lock);
     for (unsigned i = 0; i < 8; ++i) {
-        unsigned k = (s+i)&(SKIN_CACHE_SIZE-1u);
-        if (skin_jobs[k].page && skin_same(&skin_jobs[k].job,job)) skin_drop(k);
+        unsigned k = (s + i) & (SKIN_CACHE_SIZE - 1u);
+        if (skin_jobs[k].page && skin_same(&skin_jobs[k].job, job))
+            skin_drop(k);
     }
     pthread_mutex_unlock(&skin_jobs_lock);
 }
@@ -14318,189 +15029,259 @@ static void skin_remember(const struct skin_job *job, struct upload_page *page,
     /* Find an existing exact key before considering any empty/old slot. */
     bool exact = false;
     for (unsigned i = 0; i < 8; ++i) {
-        unsigned k = (s+i)&(SKIN_CACHE_SIZE-1u);
-        if (skin_jobs[k].page && skin_same(&skin_jobs[k].job,job)) {
-            if (!exact) { victim=k; exact=true; }
-            else skin_drop(k);
+        unsigned k = (s + i) & (SKIN_CACHE_SIZE - 1u);
+        if (skin_jobs[k].page && skin_same(&skin_jobs[k].job, job)) {
+            if (!exact) {
+                victim = k;
+                exact = true;
+            } else
+                skin_drop(k);
         }
     }
-    if (!exact) for (unsigned i = 0; i < 8; ++i) {
-        unsigned k = (s+i)&(SKIN_CACHE_SIZE-1u);
-        if (!skin_jobs[k].page) { victim=k; break; }
-        if (skin_jobs[k].generation < skin_jobs[victim].generation) victim=k;
-    }
+    if (!exact)
+        for (unsigned i = 0; i < 8; ++i) {
+            unsigned k = (s + i) & (SKIN_CACHE_SIZE - 1u);
+            if (!skin_jobs[k].page) {
+                victim = k;
+                break;
+            }
+            if (skin_jobs[k].generation < skin_jobs[victim].generation)
+                victim = k;
+        }
     skin_drop(victim);
     while (!page->skin_cache_refs && page->size > SKIN_CACHE_BYTES - skin_cache_bytes) {
         unsigned oldest = SKIN_CACHE_SIZE;
         for (unsigned i = 0; i < SKIN_CACHE_SIZE; ++i)
             if (skin_jobs[i].page && (oldest == SKIN_CACHE_SIZE ||
-                skin_jobs[i].generation < skin_jobs[oldest].generation)) oldest=i;
-        if (oldest == SKIN_CACHE_SIZE) break;
+                                      skin_jobs[i].generation < skin_jobs[oldest].generation))
+                oldest = i;
+        if (oldest == SKIN_CACHE_SIZE)
+            break;
         skin_drop(oldest);
     }
     if (page->skin_cache_refs || page->size <= SKIN_CACHE_BYTES - skin_cache_bytes) {
         upload_retain(page);
-        if (page->skin_cache_refs++ == 0) skin_cache_bytes += page->size;
-        skin_jobs[victim] = (struct skin_result){.job=*job,.page=page,.offset=offset,
-            .bytes=bytes,.generation=++skin_generation};
+        if (page->skin_cache_refs++ == 0)
+            skin_cache_bytes += page->size;
+        skin_jobs[victim] = (struct skin_result){.job = *job, .page = page, .offset = offset, .bytes = bytes, .generation = ++skin_generation};
     }
     pthread_mutex_unlock(&skin_jobs_lock);
 }
 static bool skin_lookup(const struct skin_job *key, struct skin_result *out)
 {
-    unsigned s=skin_job_slot(key);
-    bool found=false;
+    unsigned s = skin_job_slot(key);
+    bool found = false;
     pthread_mutex_lock(&skin_jobs_lock);
-    for (unsigned i=0;i<8;i++) {
-        const struct skin_result *r=&skin_jobs[(s+i)&(SKIN_CACHE_SIZE-1u)];
-        if (r->page && skin_same(&r->job,key) && r->job.count >= key->count &&
+    for (unsigned i = 0; i < 8; i++) {
+        const struct skin_result *r = &skin_jobs[(s + i) & (SKIN_CACHE_SIZE - 1u)];
+        if (r->page && skin_same(&r->job, key) && r->job.count >= key->count &&
             (!found || r->generation > out->generation)) {
-            *out=*r;found=true;
+            *out = *r;
+            found = true;
         }
     }
-    if (found) upload_retain(out->page);
+    if (found)
+        upload_retain(out->page);
     pthread_mutex_unlock(&skin_jobs_lock);
     return found;
 }
 static void skin_append_action(struct vulkan_command_segment *segment, struct skin_action *a)
 {
-    if (segment->skin_tail) segment->skin_tail->next=a;
-    else segment->skin_head=a;
-    segment->skin_tail=a;
-    segment->work=true;
+    if (segment->skin_tail)
+        segment->skin_tail->next = a;
+    else
+        segment->skin_head = a;
+    segment->skin_tail = a;
+    segment->work = true;
 }
 static void skin_release_segment(struct vulkan_command_segment *segment)
 {
     while (segment->skin_head) {
-        struct skin_action *a=segment->skin_head;
-        segment->skin_head=a->next;
+        struct skin_action *a = segment->skin_head;
+        segment->skin_head = a->next;
         free(a);
     }
     while (segment->skin_page_refs) {
-        struct skin_page_ref *r=segment->skin_page_refs;
-        segment->skin_page_refs=r->next;
+        struct skin_page_ref *r = segment->skin_page_refs;
+        segment->skin_page_refs = r->next;
         upload_put(r->page);
         free(r);
     }
 }
 /* Direct dispatches supply the actual stream parameters, not guessed header
  * offsets. Validate every descriptor and stream before staging data. */
-static bool skin_decode_job(struct xbox_command_list *list,uint32_t x,uint32_t y,uint32_t z,
+static bool skin_decode_job(struct xbox_command_list *list, uint32_t x, uint32_t y, uint32_t z,
                             struct skin_job *j)
 {
-    if (!skin_enabled() || list->closed || (list->desc.type!=0 && list->desc.type!=2) ||
-        y!=1 || z!=1 || !x || !list->pipeline_state) return false;
-    const struct com_object *obj=list->pipeline_state;
-    if (!obj->name || strcmp(obj->name,"ComputePipelineStateX")) return false;
-    const struct xbox_compute_pipeline_state *p=(const void *)obj;
-    if (!p->parts[2].data || !p->parts[2].size) return false;
-    const bool permissive=skin_permissive();
-    const size_t shader_size=p->parts[2].size;
-    bool known_size=false;
-    switch(shader_size) {case 6272:case 8768:case 9600:case 12608:case 15040:known_size=true;break;default:break;}
+    if (!skin_enabled() || list->closed || (list->desc.type != 0 && list->desc.type != 2) ||
+        y != 1 || z != 1 || !x || !list->pipeline_state)
+        return false;
+    const struct com_object *obj = list->pipeline_state;
+    if (!obj->name || strcmp(obj->name, "ComputePipelineStateX"))
+        return false;
+    const struct xbox_compute_pipeline_state *p = (const void *)obj;
+    if (!p->parts[2].data || !p->parts[2].size)
+        return false;
+    const bool permissive = skin_permissive();
+    const size_t shader_size = p->parts[2].size;
+    bool known_size = false;
+    switch (shader_size) {
+    case 6272:
+    case 8768:
+    case 9600:
+    case 12608:
+    case 15040:
+        known_size = true;
+        break;
+    default:
+        break;
+    }
     /* Try unknown direct-layout programs only in the experimental mode. The
      * actual descriptor and vertex stream signature must still match. */
-    if(!known_size && (!permissive || shader_size>65536u)) return false;
-    uint64_t hash=known_size?shader_blob_hash(p->parts[2].data,shader_size):0;
-    unsigned influences=0;
-    bool known=true;
-    switch(hash) {
-    case UINT64_C(0x4690a632f47c5160): influences=4;break;
-    case UINT64_C(0x8e2a7a0fbf1bae99): influences=8;break;
+    if (!known_size && (!permissive || shader_size > 65536u))
+        return false;
+    uint64_t hash = known_size ? shader_blob_hash(p->parts[2].data, shader_size) : 0;
+    unsigned influences = 0;
+    bool known = true;
+    switch (hash) {
+    case UINT64_C(0x4690a632f47c5160):
+        influences = 4;
+        break;
+    case UINT64_C(0x8e2a7a0fbf1bae99):
+        influences = 8;
+        break;
     case UINT64_C(0x4826f3608437e78e):
     case UINT64_C(0x6cc9e302914ef4c0):
-    case UINT64_C(0xaa20b54d7712cd51): break;
-    default:known=false;break;
+    case UINT64_C(0xaa20b54d7712cd51):
+        break;
+    default:
+        known = false;
+        break;
     }
-    if(!known && !permissive) return false;
-    const struct discovery_root_binding *r=list->graphics.compute;
-    if(r[0].kind!=DISCOVERY_ROOT_TABLE || r[1].kind!=DISCOVERY_ROOT_TABLE) return false;
-    struct xbox_device *dev=(void *)list->base.parent;
-    struct geometry_debug_binding cb,mat,src,remap;
+    if (!known && !permissive)
+        return false;
+    const struct discovery_root_binding *r = list->graphics.compute;
+    if (r[0].kind != DISCOVERY_ROOT_TABLE || r[1].kind != DISCOVERY_ROOT_TABLE)
+        return false;
+    struct xbox_device *dev = (void *)list->base.parent;
+    struct geometry_debug_binding cb, mat, src, remap;
     uint32_t v[24];
-    if(!geometry_debug_read_binding(dev,r[1].address,8,&cb) || cb.encoding!=0x0002403cu || cb.bytes<96 ||
-       !native_guest_read(dev,cb.va,v,sizeof(v)) || !v[14] || v[14]>SKIN_MAX_VERTICES ||
-       (uint64_t)x*32u<v[14] || (!known && x!=(v[14]+31u)/32u) || !v[13] ||
-       !geometry_debug_read_binding(dev,r[0].address,1,&mat) || mat.stride!=48 || !mat.count ||
-       !skin_bindless(list,v[16],&src) || !src.va || src.encoding!=0x31016facu || src.bytes>16u*1024u*1024u ||
-       src.va>UINT64_MAX-src.bytes ||
-       !skin_bindless(list,v[17],&remap) || !remap.va || remap.stride!=2 || !remap.count ||
-       !mat.va || mat.va>UINT64_MAX-mat.bytes || remap.va>UINT64_MAX-remap.bytes ||
-       v[12]>=remap.count || v[10]>=mat.count || v[11]>=mat.count) goto reject;
+    if (!geometry_debug_read_binding(dev, r[1].address, 8, &cb) || cb.encoding != 0x0002403cu || cb.bytes < 96 ||
+        !native_guest_read(dev, cb.va, v, sizeof(v)) || !v[14] || v[14] > SKIN_MAX_VERTICES ||
+        (uint64_t)x * 32u < v[14] || (!known && x != (v[14] + 31u) / 32u) || !v[13] ||
+        !geometry_debug_read_binding(dev, r[0].address, 1, &mat) || mat.stride != 48 || !mat.count ||
+        !skin_bindless(list, v[16], &src) || !src.va || src.encoding != 0x31016facu || src.bytes > 16u * 1024u * 1024u ||
+        src.va > UINT64_MAX - src.bytes ||
+        !skin_bindless(list, v[17], &remap) || !remap.va || remap.stride != 2 || !remap.count ||
+        !mat.va || mat.va > UINT64_MAX - mat.bytes || remap.va > UINT64_MAX - remap.bytes ||
+        v[12] >= remap.count || v[10] >= mat.count || v[11] >= mat.count)
+        goto reject;
     uint32_t h[32];
-    if(src.bytes<sizeof(h) || !native_guest_read(dev,src.va,h,sizeof(h)) ||
-       !skin_position_valid(h,v[0],v[14],(uint32_t)src.bytes,permissive)) goto reject;
-    if(!hash) hash=shader_blob_hash(p->parts[2].data,shader_size);
+    if (src.bytes < sizeof(h) || !native_guest_read(dev, src.va, h, sizeof(h)) ||
+        !skin_position_valid(h, v[0], v[14], (uint32_t)src.bytes, permissive))
+        goto reject;
+    if (!hash)
+        hash = shader_blob_hash(p->parts[2].data, shader_size);
     /* Family B uses a separate batched job ABI, not this direct CBV. */
-    if(hash==UINT64_C(0x40e0db31b37693c8)) return false;
-    if(hash==UINT64_C(0xaa20b54d7712cd51)) {
+    if (hash == UINT64_C(0x40e0db31b37693c8))
+        return false;
+    if (hash == UINT64_C(0xaa20b54d7712cd51)) {
         /* The observed four-weight branch is selected by bit zero being clear.
          * The other branch has unverified auxiliary/deformation semantics. */
-        if(v[23]&1u) goto reject;
-        influences=4;
+        if (v[23] & 1u)
+            goto reject;
+        influences = 4;
     }
-    if(!influences) {
-        bool second=v[5]&&v[6];
-        if(second && !skin_pair_valid(h,v,1,v[14],(uint32_t)src.bytes,permissive)) {
+    if (!influences) {
+        bool second = v[5] && v[6];
+        if (second && !skin_pair_valid(h, v, 1, v[14], (uint32_t)src.bytes, permissive)) {
             /* Auxiliary stream data is not a second influence set. This is
              * a position-only approximation; unknown programs must match both. */
-            if(!permissive || !known) goto reject;
-            second=false;
+            if (!permissive || !known)
+                goto reject;
+            second = false;
         }
-        influences=second?8u:4u;
+        influences = second ? 8u : 4u;
     }
-    for(unsigned set=0;set<influences/4;set++)
-        if(!skin_pair_valid(h,v,set,v[14],(uint32_t)src.bytes,permissive)) goto reject;
-    if(!known) skin_notice(&skin_inferred,"inferred direct layout",hash,v[14]);
-    *j=(struct skin_job){.dev=dev,.hash=hash,.vertex=src.va,.remap=remap.va,.matrices=mat.va,
-        .allocation=v[13],.palette={v[10],v[11]},.remap_base=v[12],.count=v[14],.input_bytes=(uint32_t)src.bytes,
-        .matrix_count=mat.count,.remap_count=remap.count,.influences=influences};
-    memcpy(j->stream,v,sizeof(j->stream));
+    for (unsigned set = 0; set < influences / 4; set++)
+        if (!skin_pair_valid(h, v, set, v[14], (uint32_t)src.bytes, permissive))
+            goto reject;
+    if (!known)
+        skin_notice(&skin_inferred, "inferred direct layout", hash, v[14]);
+    *j = (struct skin_job){.dev = dev, .hash = hash, .vertex = src.va, .remap = remap.va, .matrices = mat.va, .allocation = v[13], .palette = {v[10], v[11]}, .remap_base = v[12], .count = v[14], .input_bytes = (uint32_t)src.bytes, .matrix_count = mat.count, .remap_count = remap.count, .influences = influences};
+    memcpy(j->stream, v, sizeof(j->stream));
     return true;
 reject:
-    if(known) skin_notice(&skin_rejected,"unsupported bindings",hash,0);
+    if (known)
+        skin_notice(&skin_rejected, "unsupported bindings", hash, 0);
     return false;
 }
 /* Gather consecutive active palette indices once, then scatter them back to
  * the shader's unchanged compact layout. Duplicate remaps read only once;
  * unused gaps and unmapped pages are never touched. */
-static bool skin_read_palette(const struct skin_job *j,const bool used[4096],unsigned max_bone,
-                              const uint16_t remap[4096],float *palette)
+static bool skin_read_palette(const struct skin_job *j, const bool used[4096], unsigned max_bone,
+                              const uint16_t remap[4096], float *palette)
 {
-    const bool family_b=j->hash==SKIN_FAMILY_B_HASH;
-    unsigned palettes=family_b?1u:2u,unique=0;
-    bool wanted[4096]={false};uint16_t indices[4096],compact[4096];
-    if(max_bone>=4096 || j->palette[0]>=j->matrix_count ||
-       (!family_b && j->palette[1]>=j->matrix_count)) return false;
-    for(unsigned b=0;b<=max_bone;b++) if(used[b]) {
-        unsigned r=family_b?(b+j->bone_bias)&4095u:remap[b]&4095u;
-        for(unsigned t=0;t<palettes;t++) if(r>=j->matrix_count-j->palette[t]) return false;
-        indices[b]=(uint16_t)r;
-        if(!wanted[r]) {wanted[r]=true;++unique;}
-    }
-    if(!unique) return true;
-    float *scratch=malloc((size_t)unique*palettes*48u);
-    struct native_read_range *reads=malloc((size_t)unique*palettes*sizeof(*reads));
-    if(!scratch || !reads) {free(scratch);free(reads);return false;}
-    unsigned cursor=0,nreads=0;
-    for(unsigned r=0;r<4096;) {
-        if(!wanted[r]) {++r;continue;}
-        unsigned first=r,off=cursor;
-        do {compact[r++]=(uint16_t)cursor++;} while(r<4096 && wanted[r]);
-        for(unsigned t=0;t<palettes;t++)
-            reads[nreads++]=(struct native_read_range){j->matrices+((uint64_t)j->palette[t]+first)*48u,
-                 scratch+((size_t)t*unique+off)*12u,(size_t)(r-first)*48u};
-    }
-    bool ok=native_guest_gather(j->dev,reads,nreads);
-    if(ok) for(unsigned b=0;b<=max_bone;b++) if(used[b]) {
-        for(unsigned t=0;t<palettes;t++) {
-            float *m=scratch+((size_t)t*unique+compact[indices[b]])*12u;
-            for(unsigned k=0;k<12;k++) if(!isfinite(m[k])||fabsf(m[k])>1.0e5f) {ok=false;goto done;}
-            memcpy(palette+b*24u+t*12u,m,48);
+    const bool family_b = j->hash == SKIN_FAMILY_B_HASH;
+    unsigned palettes = family_b ? 1u : 2u, unique = 0;
+    bool wanted[4096] = {false};
+    uint16_t indices[4096], compact[4096];
+    if (max_bone >= 4096 || j->palette[0] >= j->matrix_count ||
+        (!family_b && j->palette[1] >= j->matrix_count))
+        return false;
+    for (unsigned b = 0; b <= max_bone; b++)
+        if (used[b]) {
+            unsigned r = family_b ? (b + j->bone_bias) & 4095u : remap[b] & 4095u;
+            for (unsigned t = 0; t < palettes; t++)
+                if (r >= j->matrix_count - j->palette[t])
+                    return false;
+            indices[b] = (uint16_t)r;
+            if (!wanted[r]) {
+                wanted[r] = true;
+                ++unique;
+            }
         }
+    if (!unique)
+        return true;
+    float *scratch = malloc((size_t)unique * palettes * 48u);
+    struct native_read_range *reads = malloc((size_t)unique * palettes * sizeof(*reads));
+    if (!scratch || !reads) {
+        free(scratch);
+        free(reads);
+        return false;
     }
+    unsigned cursor = 0, nreads = 0;
+    for (unsigned r = 0; r < 4096;) {
+        if (!wanted[r]) {
+            ++r;
+            continue;
+        }
+        unsigned first = r, off = cursor;
+        do {
+            compact[r++] = (uint16_t)cursor++;
+        } while (r < 4096 && wanted[r]);
+        for (unsigned t = 0; t < palettes; t++)
+            reads[nreads++] = (struct native_read_range){j->matrices + ((uint64_t)j->palette[t] + first) * 48u,
+                                                         scratch + ((size_t)t * unique + off) * 12u, (size_t)(r - first) * 48u};
+    }
+    bool ok = native_guest_gather(j->dev, reads, nreads);
+    if (ok)
+        for (unsigned b = 0; b <= max_bone; b++)
+            if (used[b]) {
+                for (unsigned t = 0; t < palettes; t++) {
+                    float *m = scratch + ((size_t)t * unique + compact[indices[b]]) * 12u;
+                    for (unsigned k = 0; k < 12; k++)
+                        if (!isfinite(m[k]) || fabsf(m[k]) > 1.0e5f) {
+                            ok = false;
+                            goto done;
+                        }
+                    memcpy(palette + b * 24u + t * 12u, m, 48);
+                }
+            }
 done:
-    free(reads);free(scratch);return ok;
+    free(reads);
+    free(scratch);
+    return ok;
 }
 /* Stage only the active local bone entries. The compute shader looks up the
  * compact table using the original packed vertex bone indices. No CPU vertex
@@ -14508,223 +15289,284 @@ done:
 static struct vulkan_upload_slice skin_record_job(struct vulkan_command_segment *segment,
                                                   const struct skin_job *j)
 {
-    struct vulkan_upload_slice fail={0};
-    if(!segment || segment->closed || !skin_create_pipeline()) return fail;
+    struct vulkan_upload_slice fail = {0};
+    if (!segment || segment->closed || !skin_create_pipeline())
+        return fail;
     uint32_t header[32];
-    unsigned char *src=NULL;
-    float *palette=NULL;
-    uint32_t n=j->count, max_bone=0;
-    bool used[4096]={false};
-    const bool family_b=j->hash==SKIN_FAMILY_B_HASH;
-    const bool permissive=family_b || skin_permissive();
-    if(!n || n>SKIN_MAX_VERTICES || (j->influences!=4 && j->influences!=8) ||
-       (!family_b && (j->remap_base>=j->remap_count || j->palette[1]>=j->matrix_count)) ||
-       j->palette[0]>=j->matrix_count ||
-       j->input_bytes<sizeof(header) || j->vertex>UINT64_MAX-j->input_bytes ||
-       !native_guest_read(j->dev,j->vertex,header,sizeof(header)) ||
-       !skin_position_valid(header,j->stream[0],n,j->input_bytes,permissive)) goto out;
-    uint32_t position_stride=j->stream[0]&255u;
-    for(unsigned k=0;position_stride==8 && k<3;k++) {
-        float b,scale;
-        memcpy(&b,header+24+k,4);memcpy(&scale,header+28+k,4);
-        if(!isfinite(b)||!isfinite(scale)||scale<0.0f) goto out;
+    unsigned char *src = NULL;
+    float *palette = NULL;
+    uint32_t n = j->count, max_bone = 0;
+    bool used[4096] = {false};
+    const bool family_b = j->hash == SKIN_FAMILY_B_HASH;
+    const bool permissive = family_b || skin_permissive();
+    if (!n || n > SKIN_MAX_VERTICES || (j->influences != 4 && j->influences != 8) ||
+        (!family_b && (j->remap_base >= j->remap_count || j->palette[1] >= j->matrix_count)) ||
+        j->palette[0] >= j->matrix_count ||
+        j->input_bytes < sizeof(header) || j->vertex > UINT64_MAX - j->input_bytes ||
+        !native_guest_read(j->dev, j->vertex, header, sizeof(header)) ||
+        !skin_position_valid(header, j->stream[0], n, j->input_bytes, permissive))
+        goto out;
+    uint32_t position_stride = j->stream[0] & 255u;
+    for (unsigned k = 0; position_stride == 8 && k < 3; k++) {
+        float b, scale;
+        memcpy(&b, header + 24 + k, 4);
+        memcpy(&scale, header + 28 + k, 4);
+        if (!isfinite(b) || !isfinite(scale) || scale < 0.0f)
+            goto out;
     }
     /* Stage only the streams actually read by the position shader. */
-    uint32_t off[7]={0};
-    size_t raw_bytes=(size_t)n*position_stride;
-    for(unsigned set=0;set<j->influences/4;set++) {
-        uint32_t is=j->stream[3+2*set]&255u;
-        if(!skin_pair_valid(header,j->stream,set,n,j->input_bytes,permissive)) goto out;
-        off[4+2*set]=(uint32_t)raw_bytes;raw_bytes+=(size_t)n*4u;
-        off[3+2*set]=(uint32_t)raw_bytes;raw_bytes+=(size_t)n*is;
+    uint32_t off[7] = {0};
+    size_t raw_bytes = (size_t)n * position_stride;
+    for (unsigned set = 0; set < j->influences / 4; set++) {
+        uint32_t is = j->stream[3 + 2 * set] & 255u;
+        if (!skin_pair_valid(header, j->stream, set, n, j->input_bytes, permissive))
+            goto out;
+        off[4 + 2 * set] = (uint32_t)raw_bytes;
+        raw_bytes += (size_t)n * 4u;
+        off[3 + 2 * set] = (uint32_t)raw_bytes;
+        raw_bytes += (size_t)n * is;
     }
-    src=malloc(raw_bytes);
-    if(!src) goto out;
-    struct native_read_range streams[5]={{j->vertex+(j->stream[0]>>8),src,(size_t)n*position_stride}};
-    unsigned nstreams=1;
-    for(unsigned set=0;set<j->influences/4;set++) {
-        streams[nstreams++]=(struct native_read_range){j->vertex+(j->stream[4+2*set]>>8),src+off[4+2*set],(size_t)n*4u};
-        streams[nstreams++]=(struct native_read_range){j->vertex+(j->stream[3+2*set]>>8),src+off[3+2*set],(size_t)n*(j->stream[3+2*set]&255u)};
+    src = malloc(raw_bytes);
+    if (!src)
+        goto out;
+    struct native_read_range streams[5] = {{j->vertex + (j->stream[0] >> 8), src, (size_t)n * position_stride}};
+    unsigned nstreams = 1;
+    for (unsigned set = 0; set < j->influences / 4; set++) {
+        streams[nstreams++] = (struct native_read_range){j->vertex + (j->stream[4 + 2 * set] >> 8), src + off[4 + 2 * set], (size_t)n * 4u};
+        streams[nstreams++] = (struct native_read_range){j->vertex + (j->stream[3 + 2 * set] >> 8), src + off[3 + 2 * set], (size_t)n * (j->stream[3 + 2 * set] & 255u)};
     }
-    if(!native_guest_gather(j->dev,streams,nstreams)) goto out;
-    if(position_stride==12) {
-        for(size_t k=0;k<(size_t)n*3u;k++) {
-            float f; memcpy(&f,src+k*4u,4);
-            if(!isfinite(f)||fabsf(f)>1.0e6f) goto out;
+    if (!native_guest_gather(j->dev, streams, nstreams))
+        goto out;
+    if (position_stride == 12) {
+        for (size_t k = 0; k < (size_t)n * 3u; k++) {
+            float f;
+            memcpy(&f, src + k * 4u, 4);
+            if (!isfinite(f) || fabsf(f) > 1.0e6f)
+                goto out;
         }
     }
-    for(unsigned set=0;set<j->influences/4;set++) {
-        uint32_t w=off[4+2*set],ix=off[3+2*set],is=j->stream[3+2*set]&255u;
-        if(!family_b) for(uint32_t i=0;i<n;i++) for(unsigned k=0;k<4;k++) {
-            if(!src[w+i*4u+k]) continue;
-            uint32_t b=skin_bone_index(src+ix+(size_t)i*is,is,k);
-            if(b>=j->remap_count-j->remap_base) goto out;
-            used[b]=true;if(b>max_bone) max_bone=b;
-        }
+    for (unsigned set = 0; set < j->influences / 4; set++) {
+        uint32_t w = off[4 + 2 * set], ix = off[3 + 2 * set], is = j->stream[3 + 2 * set] & 255u;
+        if (!family_b)
+            for (uint32_t i = 0; i < n; i++)
+                for (unsigned k = 0; k < 4; k++) {
+                    if (!src[w + i * 4u + k])
+                        continue;
+                    uint32_t b = skin_bone_index(src + ix + (size_t)i * is, is, k);
+                    if (b >= j->remap_count - j->remap_base)
+                        goto out;
+                    used[b] = true;
+                    if (b > max_bone)
+                        max_bone = b;
+                }
     }
     /* Family B loads the first index even for a zero first weight; a zero
      * later weight terminates the nested ISA branches. Do not fetch matrices
      * for the unexecuted tail of the influence chain. */
-    if(family_b) for(uint32_t i=0;i<n;i++) for(unsigned k=0;k<j->influences;k++) {
-        unsigned set=k/4u,lane=k%4u,is=j->stream[3+2*set]&255u;
-        if(k && !src[off[4+2*set]+i*4u+lane]) break;
-        uint32_t b=skin_bone_index(src+off[3+2*set]+(size_t)i*is,is,lane);
-        used[b]=true;if(b>max_bone) max_bone=b;
-    }
-    size_t matrix_words=(size_t)(max_bone+1u)*24u;
-    palette=calloc(matrix_words,sizeof(float));
-    if(!palette) goto out;
+    if (family_b)
+        for (uint32_t i = 0; i < n; i++)
+            for (unsigned k = 0; k < j->influences; k++) {
+                unsigned set = k / 4u, lane = k % 4u, is = j->stream[3 + 2 * set] & 255u;
+                if (k && !src[off[4 + 2 * set] + i * 4u + lane])
+                    break;
+                uint32_t b = skin_bone_index(src + off[3 + 2 * set] + (size_t)i * is, is, lane);
+                used[b] = true;
+                if (b > max_bone)
+                    max_bone = b;
+            }
+    size_t matrix_words = (size_t)(max_bone + 1u) * 24u;
+    palette = calloc(matrix_words, sizeof(float));
+    if (!palette)
+        goto out;
     uint16_t remap[4096];
-    if(!family_b && !native_guest_read(j->dev,j->remap+(uint64_t)j->remap_base*2u,remap,(max_bone+1u)*2u)) goto out;
-    if(!skin_read_palette(j,used,max_bone,remap,palette)) goto out;
+    if (!family_b && !native_guest_read(j->dev, j->remap + (uint64_t)j->remap_base * 2u, remap, (max_bone + 1u) * 2u))
+        goto out;
+    if (!skin_read_palette(j, used, max_bone, remap, palette))
+        goto out;
     /* One input SSBO and one output SSBO fit the existing descriptor allocator.
      * Raw source and compact matrices are independent aligned word ranges. */
-    size_t raw_words=raw_bytes/4u, prefix=20u;
-    struct vulkan_upload_slice input=command_segment_upload(segment,(prefix+raw_words+matrix_words)*4u);
-    struct vulkan_upload_slice output=command_segment_upload_from(segment,&segment->skin_uploads,(size_t)n*(family_b?12u:24u));
-    if(!input.va || !output.va) goto out;
-    uint32_t *h=input.cpu;
-    h[0]=n;h[1]=j->influences;h[2]=prefix;h[3]=position_stride/4u;
-    h[9]=0;h[11]=family_b?1u:0u;
-    for(unsigned s=0;s<j->influences/4;s++) {
-        h[4+2*s]=prefix+off[4+2*s]/4u;
-        h[5+2*s]=prefix+off[3+2*s]/4u;
-        h[9]|=((j->stream[3+2*s]&255u)/4u)<<(8u*s);
+    size_t raw_words = raw_bytes / 4u, prefix = 20u;
+    struct vulkan_upload_slice input = command_segment_upload(segment, (prefix + raw_words + matrix_words) * 4u);
+    struct vulkan_upload_slice output = command_segment_upload_from(segment, &segment->skin_uploads, (size_t)n * (family_b ? 12u : 24u));
+    if (!input.va || !output.va)
+        goto out;
+    uint32_t *h = input.cpu;
+    h[0] = n;
+    h[1] = j->influences;
+    h[2] = prefix;
+    h[3] = position_stride / 4u;
+    h[9] = 0;
+    h[11] = family_b ? 1u : 0u;
+    for (unsigned s = 0; s < j->influences / 4; s++) {
+        h[4 + 2 * s] = prefix + off[4 + 2 * s] / 4u;
+        h[5 + 2 * s] = prefix + off[3 + 2 * s] / 4u;
+        h[9] |= ((j->stream[3 + 2 * s] & 255u) / 4u) << (8u * s);
     }
-    h[8]=(uint32_t)(prefix+raw_words);h[10]=position_stride==8?header[27]:2u;
-    if(position_stride==8) {
-        memcpy(h+12,header+24,12);memcpy(h+15,header+28,12);
+    h[8] = (uint32_t)(prefix + raw_words);
+    h[10] = position_stride == 8 ? header[27] : 2u;
+    if (position_stride == 8) {
+        memcpy(h + 12, header + 24, 12);
+        memcpy(h + 15, header + 28, 12);
     }
-    memcpy(h+prefix,src,raw_bytes);memcpy(h+h[8],palette,matrix_words*4u);
+    memcpy(h + prefix, src, raw_bytes);
+    memcpy(h + h[8], palette, matrix_words * 4u);
     VkDescriptorBufferInfo bi[2];
-    if(!buffer_info(segment,input,bi)||!buffer_info(segment,output,bi+1)) goto out;
-    struct descriptor_page *page=segment->descriptors;
-    if(!page || page->used>=SETS) {
-        page=descriptor_get();if(!page) goto out;
-        page->next=segment->descriptors;segment->descriptors=page;
+    if (!buffer_info(segment, input, bi) || !buffer_info(segment, output, bi + 1))
+        goto out;
+    struct descriptor_page *page = segment->descriptors;
+    if (!page || page->used >= SETS) {
+        page = descriptor_get();
+        if (!page)
+            goto out;
+        page->next = segment->descriptors;
+        segment->descriptors = page;
     }
-    VkDescriptorSetAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool=page->pool,.descriptorSetCount=1,.pSetLayouts=&skin_set_layout};
+    VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                      .descriptorPool = page->pool,
+                                      .descriptorSetCount = 1,
+                                      .pSetLayouts = &skin_set_layout};
     VkDescriptorSet set;
-    if(!VK(vkAllocateDescriptorSets(vulkan.device,&ai,&set))) goto out;
+    if (!VK(vkAllocateDescriptorSets(vulkan.device, &ai, &set)))
+        goto out;
     page->used++;
-    VkWriteDescriptorSet wr[2]={0};
-    for(unsigned i=0;i<2;i++) wr[i]=(VkWriteDescriptorSet){.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .dstSet=set,.dstBinding=i,.descriptorCount=1,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.pBufferInfo=bi+i};
-    vkUpdateDescriptorSets(vulkan.device,2,wr,0,NULL);
+    VkWriteDescriptorSet wr[2] = {0};
+    for (unsigned i = 0; i < 2; i++)
+        wr[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                       .dstSet = set,
+                                       .dstBinding = i,
+                                       .descriptorCount = 1,
+                                       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                       .pBufferInfo = bi + i};
+    vkUpdateDescriptorSets(vulkan.device, 2, wr, 0, NULL);
     command_segment_end_rendering(segment);
-    vkCmdBindPipeline(segment->command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,skin_pipeline);
-    vkCmdBindDescriptorSets(segment->command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,skin_pipeline_layout,0,1,&set,0,NULL);
-    vkCmdDispatch(segment->command_buffer,(n+31u)/32u,1,1);
-    VkBufferMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-        .srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT,.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT,
-        .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
-        .buffer=bi[1].buffer,.offset=bi[1].offset,.size=bi[1].range};
-    vkCmdPipelineBarrier(segment->command_buffer,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,1,&barrier,0,NULL);
-    segment->work=true;
-    free(src);free(palette);
-    skin_notice(&skin_recorded,"native compute",j->hash,n);
+    vkCmdBindPipeline(segment->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, skin_pipeline);
+    vkCmdBindDescriptorSets(segment->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, skin_pipeline_layout, 0, 1, &set, 0, NULL);
+    vkCmdDispatch(segment->command_buffer, (n + 31u) / 32u, 1, 1);
+    VkBufferMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                                     .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                                     .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                                     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                     .buffer = bi[1].buffer,
+                                     .offset = bi[1].offset,
+                                     .size = bi[1].range};
+    vkCmdPipelineBarrier(segment->command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &barrier, 0, NULL);
+    segment->work = true;
+    free(src);
+    free(palette);
+    skin_notice(&skin_recorded, "native compute", j->hash, n);
     return output;
 out:
-    free(src);free(palette);
-    skin_notice(&skin_rejected,"staging failed",j->hash,j->count);
+    free(src);
+    free(palette);
+    skin_notice(&skin_rejected, "staging failed", j->hash, j->count);
     return fail;
 }
 /* Capture validated producer metadata in command-list order, not globally in
  * CPU recording order. No native compute is recorded until queue submission. */
-static bool skin_record_producer(struct xbox_command_list *list,const struct skin_job *j)
+static bool skin_record_producer(struct xbox_command_list *list, const struct skin_job *j)
 {
     /* Keep producer-only runs separate from normal native commands. This
      * preserves their position relative to draws/copies and deferred writes. */
-    struct vulkan_command_segment *segment=NULL;
-    if(list->segment_count) {
-        struct native_segment *last=&list->segments[list->segment_count-1];
-        if(last->before==list->write_count && last->record->skin_producer_only)
-            segment=last->record;
+    struct vulkan_command_segment *segment = NULL;
+    if (list->segment_count) {
+        struct native_segment *last = &list->segments[list->segment_count - 1];
+        if (last->before == list->write_count && last->record->skin_producer_only)
+            segment = last->record;
     }
-    if(!segment) {
-        segment=command_list_get_vulkan_segment(list);
-        if(segment && (segment->work || segment->scene_target))
-            segment=command_list_get_vulkan_segment_impl(list,true);
+    if (!segment) {
+        segment = command_list_get_vulkan_segment(list);
+        if (segment && (segment->work || segment->scene_target))
+            segment = command_list_get_vulkan_segment_impl(list, true);
     }
-    if (!segment) return false;
-    struct skin_action *a=calloc(1,sizeof(*a));
-    if (!a) return false;
-    a->producer=true;
-    a->job=*j;
-    segment->skin_producer_only=true;
-    skin_append_action(segment,a);
+    if (!segment)
+        return false;
+    struct skin_action *a = calloc(1, sizeof(*a));
+    if (!a)
+        return false;
+    a->producer = true;
+    a->job = *j;
+    segment->skin_producer_only = true;
+    skin_append_action(segment, a);
     return true;
 }
 /* Root 0 slot 14 = structured job table (ISA 0x1c0), slot 1 =
  * 48-byte matrix table (ISA 0x20). Root 2 supplies start/count/flags.
  * Only the verified flags==1 path is enabled. Other flags may select the
  * remap/extra deformation branch and must not run this position shader. */
-static bool skin_record_family_b(struct xbox_command_list *list,uint32_t x,uint32_t y,uint32_t z)
+static bool skin_record_family_b(struct xbox_command_list *list, uint32_t x, uint32_t y, uint32_t z)
 {
-    const struct discovery_root_binding *r=list->graphics.compute;
-    struct xbox_device *dev=(void *)list->base.parent;
-    struct geometry_debug_binding table,mat;
-    uint32_t start=r[2].constants[0], count=r[2].constants[1];
-    if(!x || y!=1 || z!=1 || r[0].kind!=DISCOVERY_ROOT_TABLE ||
-       r[2].kind!=DISCOVERY_ROOT_CONSTANTS || (r[2].constant_mask&7u)!=7u ||
-       r[2].constants[2]!=1u || !count || count>SKIN_MAX_VERTICES ||
-       !geometry_debug_read_binding(dev,r[0].address,14,&table) || table.stride!=176 ||
-       !table.va || table.va>UINT64_MAX-table.bytes || start>=table.count || count>table.count-start ||
-       !geometry_debug_read_binding(dev,r[0].address,1,&mat) || mat.stride!=48) {
-        skin_notice(&skin_rejected,"Family B unsupported dispatch",SKIN_FAMILY_B_HASH,0);return false;
+    const struct discovery_root_binding *r = list->graphics.compute;
+    struct xbox_device *dev = (void *)list->base.parent;
+    struct geometry_debug_binding table, mat;
+    uint32_t start = r[2].constants[0], count = r[2].constants[1];
+    if (!x || y != 1 || z != 1 || r[0].kind != DISCOVERY_ROOT_TABLE ||
+        r[2].kind != DISCOVERY_ROOT_CONSTANTS || (r[2].constant_mask & 7u) != 7u ||
+        r[2].constants[2] != 1u || !count || count > SKIN_MAX_VERTICES ||
+        !geometry_debug_read_binding(dev, r[0].address, 14, &table) || table.stride != 176 ||
+        !table.va || table.va > UINT64_MAX - table.bytes || start >= table.count || count > table.count - start ||
+        !geometry_debug_read_binding(dev, r[0].address, 1, &mat) || mat.stride != 48) {
+        skin_notice(&skin_rejected, "Family B unsupported dispatch", SKIN_FAMILY_B_HASH, 0);
+        return false;
     }
-    uint64_t lanes=(uint64_t)x*32u, end=0;
-    bool recorded=false;
+    uint64_t lanes = (uint64_t)x * 32u, end = 0;
+    bool recorded = false;
     /* A record corresponds to one complete mesh. The original dispatch may
      * end in spare lanes; those lanes are ignored (ISA 0xcc). */
-    for(uint32_t i=0;i<count;i++) {
-        uint32_t w[44],h[32];struct geometry_debug_binding src;struct skin_job j;
-        if(!native_guest_read(dev,table.va+(uint64_t)(start+i)*176u,w,sizeof(w))) break;
-        if(w[16]<end || (uint64_t)w[16]+w[17]>lanes) break;
-        end=(uint64_t)w[16]+w[17];
-        if(!skin_bindless(list,w[18],&src) || !src.va || src.bytes<sizeof(h) ||
-           !native_guest_read(dev,src.va,h,sizeof(h)) ||
-           !skin_b_decode_record(dev,w,lanes,&src,&mat,h,&j)) {
-            skin_notice(&skin_rejected,"Family B unsupported job",SKIN_FAMILY_B_HASH,w[17]);continue;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t w[44], h[32];
+        struct geometry_debug_binding src;
+        struct skin_job j;
+        if (!native_guest_read(dev, table.va + (uint64_t)(start + i) * 176u, w, sizeof(w)))
+            break;
+        if (w[16] < end || (uint64_t)w[16] + w[17] > lanes)
+            break;
+        end = (uint64_t)w[16] + w[17];
+        if (!skin_bindless(list, w[18], &src) || !src.va || src.bytes < sizeof(h) ||
+            !native_guest_read(dev, src.va, h, sizeof(h)) ||
+            !skin_b_decode_record(dev, w, lanes, &src, &mat, h, &j)) {
+            skin_notice(&skin_rejected, "Family B unsupported job", SKIN_FAMILY_B_HASH, w[17]);
+            continue;
         }
-        if(skin_record_producer(list,&j)) recorded=true;
+        if (skin_record_producer(list, &j))
+            recorded = true;
     }
     return recorded;
 }
-static bool command_list_record_skin_compute(struct xbox_command_list *list,uint32_t x,uint32_t y,uint32_t z)
+static bool command_list_record_skin_compute(struct xbox_command_list *list, uint32_t x, uint32_t y, uint32_t z)
 {
-    const struct com_object *obj=list->pipeline_state;
-    if(skin_enabled() && !list->closed && (list->desc.type==0 || list->desc.type==2) &&
-       obj && obj->name && !strcmp(obj->name,"ComputePipelineStateX")) {
-        const struct xbox_compute_pipeline_state *p=(const void *)list->pipeline_state;
-        if(p->parts[2].data && p->parts[2].size==7488 &&
-           shader_blob_hash(p->parts[2].data,7488)==SKIN_FAMILY_B_HASH)
-            return skin_record_family_b(list,x,y,z);
+    const struct com_object *obj = list->pipeline_state;
+    if (skin_enabled() && !list->closed && (list->desc.type == 0 || list->desc.type == 2) &&
+        obj && obj->name && !strcmp(obj->name, "ComputePipelineStateX")) {
+        const struct xbox_compute_pipeline_state *p = (const void *)list->pipeline_state;
+        if (p->parts[2].data && p->parts[2].size == 7488 &&
+            shader_blob_hash(p->parts[2].data, 7488) == SKIN_FAMILY_B_HASH)
+            return skin_record_family_b(list, x, y, z);
     }
     struct skin_job j;
-    return skin_decode_job(list,x,y,z,&j) && skin_record_producer(list,&j);
+    return skin_decode_job(list, x, y, z, &j) && skin_record_producer(list, &j);
 }
 /* The vertex header is the source of the weight/index stream declaration.
  * Do not turn a rejected skinned draw into a static rest-pose draw. */
 static bool skin_weighted_mesh(const unsigned char header[128])
 {
-    uint32_t w=rage_debug_u32(header+6u*4u);
-    uint32_t i=rage_debug_u32(header+8u*4u);
-    return skin_header_format(w)==0x26u && skin_header_offset(w)!=0 &&
-           skin_header_offset(i)!=0;
+    uint32_t w = rage_debug_u32(header + 6u * 4u);
+    uint32_t i = rage_debug_u32(header + 8u * 4u);
+    return skin_header_format(w) == 0x26u && skin_header_offset(w) != 0 &&
+           skin_header_offset(i) != 0;
 }
 static void skin_missing_notice(const struct skin_action *a, const char *why)
 {
-    unsigned n=atomic_fetch_add_explicit(&skin_missing,1,memory_order_relaxed)+1;
-    if(n<=24 || !(n&(n-1))) {
-        const struct skin_draw_key *k=&a->keys[0];
-        fprintf(stderr,"[skinning] %s vertex=%#llx model=%#llx metadata=%#llx "
-            "keys=%u allocation=%#x palettes=%u/%u remap=%u/%u vertices=%u total=%u\n",why,
-            (unsigned long long)a->job.vertex,(unsigned long long)a->model_va,
-            (unsigned long long)k->descriptor,a->key_count,k->allocation,k->palette[0],
-            k->palette[1],k->remap[0],k->remap[1],a->job.count,n);
+    unsigned n = atomic_fetch_add_explicit(&skin_missing, 1, memory_order_relaxed) + 1;
+    if (n <= 24 || !(n & (n - 1))) {
+        const struct skin_draw_key *k = &a->keys[0];
+        log_dbg("[skinning] %s vertex=%#llx model=%#llx metadata=%#llx "
+                "keys=%u allocation=%#x palettes=%u/%u remap=%u/%u vertices=%u total=%u",
+                why,
+                (unsigned long long)a->job.vertex, (unsigned long long)a->model_va,
+                (unsigned long long)k->descriptor, a->key_count, k->allocation, k->palette[0],
+                k->palette[1], k->remap[0], k->remap[1], a->job.count, n);
     }
 }
 /* Matrix records and skinning metadata can be distinct 128-byte descriptors.
@@ -14733,301 +15575,420 @@ static void skin_missing_notice(const struct skin_action *a, const char *why)
  * captured for this draw, and resolve them uniquely in submission order. */
 static bool skin_b_draw_metadata(const uint32_t p[32])
 {
-    return !p[21] && p[29]==UINT32_MAX && p[30]==UINT32_MAX &&
-           p[22]==1u && p[23]==5u && p[26]==4u;
+    return !p[21] && p[29] == UINT32_MAX && p[30] == UINT32_MAX &&
+           p[22] == 1u && p[23] == 5u && p[26] == 4u;
 }
 static struct skin_action *skin_mesh_consumer(struct xbox_command_list *list,
-                                               struct vulkan_command_segment *segment,
-                                               uint64_t vertex,uint64_t model_va,
-                                               const struct geometry_debug_binding *bindings,const bool *valid,unsigned slots,
-                                               uint32_t count,
-                                               struct vulkan_draw_parameters *draw)
+                                              struct vulkan_command_segment *segment,
+                                              uint64_t vertex, uint64_t model_va,
+                                              const struct geometry_debug_binding *bindings, const bool *valid, unsigned slots,
+                                              uint32_t count,
+                                              struct vulkan_draw_parameters *draw)
 {
-    struct skin_action *a=calloc(1,sizeof(*a));
-    if(!a) return NULL;
-    a->job=(struct skin_job){.dev=(void *)list->base.parent,.vertex=vertex,.count=count};
-    a->model_va=model_va;
-    if(!count || count>SKIN_MAX_VERTICES || draw->instances!=1) {
-        skin_missing_notice(a,"unsupported weighted draw binding");free(a);return NULL;
+    struct skin_action *a = calloc(1, sizeof(*a));
+    if (!a)
+        return NULL;
+    a->job = (struct skin_job){.dev = (void *)list->base.parent, .vertex = vertex, .count = count};
+    a->model_va = model_va;
+    if (!count || count > SKIN_MAX_VERTICES || draw->instances != 1) {
+        skin_missing_notice(a, "unsupported weighted draw binding");
+        free(a);
+        return NULL;
     }
-    if(slots>GEOMETRY_DEBUG_SCAN_SLOTS) slots=GEOMETRY_DEBUG_SCAN_SLOTS;
-    for(unsigned i=0;i<slots;i++) {
-        struct geometry_debug_binding d=bindings[i];
+    if (slots > GEOMETRY_DEBUG_SCAN_SLOTS)
+        slots = GEOMETRY_DEBUG_SCAN_SLOTS;
+    for (unsigned i = 0; i < slots; i++) {
+        struct geometry_debug_binding d = bindings[i];
         uint32_t p[32];
-        if(!valid[i] ||
-            d.encoding!=0x31016facu || d.bytes!=sizeof(p) || !d.va ||
-            !native_guest_read(a->job.dev,d.va,p,sizeof(p))) continue;
+        if (!valid[i] ||
+            d.encoding != 0x31016facu || d.bytes != sizeof(p) || !d.va ||
+            !native_guest_read(a->job.dev, d.va, p, sizeof(p)))
+            continue;
         /* All six captured Family B consumers use the current palette at
          * word 12, allocation zero, and both remap sentinels. B writes only
          * current positions, so the prior palette is not part of its key.
          * A producers require a nonzero allocation: these keys cannot alias. */
-        if(!p[21]) {
-            if(!skin_b_draw_metadata(p)) continue;
-            a->keys[a->key_count++]=(struct skin_draw_key){.descriptor=d.va,
-                .allocation=0,.palette={p[12],0},.remap={UINT32_MAX,UINT32_MAX}};
-        } else a->keys[a->key_count++]=(struct skin_draw_key){.descriptor=d.va,
-            .allocation=p[21],.palette={p[12],p[13]},.remap={p[29],p[30]}};
+        if (!p[21]) {
+            if (!skin_b_draw_metadata(p))
+                continue;
+            a->keys[a->key_count++] = (struct skin_draw_key){.descriptor = d.va,
+                                                             .allocation = 0,
+                                                             .palette = {p[12], 0},
+                                                             .remap = {UINT32_MAX, UINT32_MAX}};
+        } else
+            a->keys[a->key_count++] = (struct skin_draw_key){.descriptor = d.va,
+                                                             .allocation = p[21],
+                                                             .palette = {p[12], p[13]},
+                                                             .remap = {p[29], p[30]}};
     }
-    if(!a->key_count) {
-        skin_missing_notice(a,"no skin metadata in bound table");free(a);return NULL;
+    if (!a->key_count) {
+        skin_missing_notice(a, "no skin metadata in bound table");
+        free(a);
+        return NULL;
     }
-    a->output=command_segment_upload(segment,(size_t)count*12u);
-    a->indirect=command_segment_upload(segment,sizeof(a->draw));
-    if(!a->output.va || !a->indirect.va) {free(a);return NULL;}
+    a->output = command_segment_upload(segment, (size_t)count * 12u);
+    a->indirect = command_segment_upload(segment, sizeof(a->draw));
+    if (!a->output.va || !a->indirect.va) {
+        free(a);
+        return NULL;
+    }
     /* Indirect arguments are initially zero, and only enabled once a real
      * producer output has been selected and a copy has been recorded. */
-    a->draw=(VkDrawIndexedIndirectCommand){.indexCount=draw->count,
-        .instanceCount=draw->instances,.firstIndex=draw->first,
-        .vertexOffset=draw->base,.firstInstance=draw->first_instance};
-    a->triangles=(uint64_t)(draw->count/(draw->topology==2?6u:3u))*draw->instances;
-    draw->vb=a->output;draw->indirect=a->indirect;draw->stride=12;
+    a->draw = (VkDrawIndexedIndirectCommand){.indexCount = draw->count,
+                                             .instanceCount = draw->instances,
+                                             .firstIndex = draw->first,
+                                             .vertexOffset = draw->base,
+                                             .firstInstance = draw->first_instance};
+    a->triangles = (uint64_t)(draw->count / (draw->topology == 2 ? 6u : 3u)) * draw->instances;
+    draw->vb = a->output;
+    draw->indirect = a->indirect;
+    draw->stride = 12;
     return a;
 }
 /* A candidate must match every producer key field and cover the draw's
  * complete vertex range. Multiple aliases of the SAME result are harmless;
  * competing distinct outputs are ambiguous and cannot be selected safely. */
-static bool skin_resolve_consumer(const struct skin_action *a,struct skin_result *out)
+static bool skin_resolve_consumer(const struct skin_action *a, struct skin_result *out)
 {
-    bool found=false;
-    for(unsigned i=0;i<a->key_count;i++) {
-        const struct skin_draw_key *k=&a->keys[i];
-        if(k->remap[0]!=k->remap[1] && !skin_permissive()) continue;
-        struct skin_job key=a->job;
-        key.allocation=k->allocation;
-        key.palette[0]=k->palette[0];key.palette[1]=k->palette[1];
-        unsigned remaps=k->remap[0]==k->remap[1]?1u:2u;
-        for(unsigned j=0;j<remaps;j++) {
-            key.remap_base=k->remap[j];
-            struct skin_result candidate={0};
-            if(!skin_lookup(&key,&candidate)) continue;
-            if(found) {
-                bool same=out->generation==candidate.generation;
+    bool found = false;
+    for (unsigned i = 0; i < a->key_count; i++) {
+        const struct skin_draw_key *k = &a->keys[i];
+        if (k->remap[0] != k->remap[1] && !skin_permissive())
+            continue;
+        struct skin_job key = a->job;
+        key.allocation = k->allocation;
+        key.palette[0] = k->palette[0];
+        key.palette[1] = k->palette[1];
+        unsigned remaps = k->remap[0] == k->remap[1] ? 1u : 2u;
+        for (unsigned j = 0; j < remaps; j++) {
+            key.remap_base = k->remap[j];
+            struct skin_result candidate = {0};
+            if (!skin_lookup(&key, &candidate))
+                continue;
+            if (found) {
+                bool same = out->generation == candidate.generation;
                 upload_put(candidate.page);
-                if(!same) {
-                    upload_put(out->page);memset(out,0,sizeof(*out));
-                    skin_missing_notice(a,"ambiguous exact producer");return false;
+                if (!same) {
+                    upload_put(out->page);
+                    memset(out, 0, sizeof(*out));
+                    skin_missing_notice(a, "ambiguous exact producer");
+                    return false;
                 }
-            } else {*out=candidate;found=true;}
+            } else {
+                *out = candidate;
+                found = true;
+            }
         }
     }
-    if(!found) skin_missing_notice(a,"no submitted producer");
+    if (!found)
+        skin_missing_notice(a, "no submitted producer");
     return found;
 }
 /* Take ownership of the lookup's page reference until the submission fence
  * signals. It remains valid even when another producer replaces the cache key. */
-static bool skin_hold_page(struct vulkan_command_segment *segment,struct upload_page *page)
+static bool skin_hold_page(struct vulkan_command_segment *segment, struct upload_page *page)
 {
-    for(struct skin_page_ref *r=segment->skin_page_refs;r;r=r->next)
-        if(r->page==page) {upload_put(page);return true;}
-    struct skin_page_ref *r=malloc(sizeof(*r));
-    if(!r) {upload_put(page);return false;}
-    *r=(struct skin_page_ref){.next=segment->skin_page_refs,.page=page};
-    segment->skin_page_refs=r;
+    for (struct skin_page_ref *r = segment->skin_page_refs; r; r = r->next)
+        if (r->page == page) {
+            upload_put(page);
+            return true;
+        }
+    struct skin_page_ref *r = malloc(sizeof(*r));
+    if (!r) {
+        upload_put(page);
+        return false;
+    }
+    *r = (struct skin_page_ref){.next = segment->skin_page_refs, .page = page};
+    segment->skin_page_refs = r;
     return true;
 }
 static bool skin_prepare_segment(struct vulkan_command_segment *segment)
 {
-    if(!segment->skin_head) return true;
-    if(segment->skin_preamble) return false;
-    struct vulkan_command_segment *pre=command_segment_create(segment->type);
-    if(!pre) return false;
-    for(struct skin_action *a=segment->skin_head;a;a=a->next) {
-        if(a->producer) {
+    if (!segment->skin_head)
+        return true;
+    if (segment->skin_preamble)
+        return false;
+    struct vulkan_command_segment *pre = command_segment_create(segment->type);
+    if (!pre)
+        return false;
+    for (struct skin_action *a = segment->skin_head; a; a = a->next) {
+        if (a->producer) {
             /* Supersede any older result even if the new staging fails. */
             skin_invalidate(&a->job);
-            struct vulkan_upload_slice out=skin_record_job(pre,&a->job);
-            size_t offset=0;
-            struct upload_page *page=out.va?upload_owner(pre,out.cpu,&offset):NULL;
-            if(page) skin_remember(&a->job,page,offset,out.size);
+            struct vulkan_upload_slice out = skin_record_job(pre, &a->job);
+            size_t offset = 0;
+            struct upload_page *page = out.va ? upload_owner(pre, out.cpu, &offset) : NULL;
+            if (page)
+                skin_remember(&a->job, page, offset, out.size);
             continue;
         }
-        struct skin_result r={0};
-        if(!skin_resolve_consumer(a,&r)) continue;
-        size_t dest_off=0;
-        struct upload_page *dest=upload_owner(segment,a->output.cpu,&dest_off);
-        VkDeviceSize bytes=(VkDeviceSize)a->job.count*12u;
-        if(!dest || bytes>a->output.size || bytes>dest->size-dest_off ||
-            bytes>r.bytes || r.offset>r.page->size || bytes>r.page->size-r.offset) {
-            upload_put(r.page);skin_missing_notice(a,"invalid native output range");continue;
+        struct skin_result r = {0};
+        if (!skin_resolve_consumer(a, &r))
+            continue;
+        size_t dest_off = 0;
+        struct upload_page *dest = upload_owner(segment, a->output.cpu, &dest_off);
+        VkDeviceSize bytes = (VkDeviceSize)a->job.count * 12u;
+        if (!dest || bytes > a->output.size || bytes > dest->size - dest_off ||
+            bytes > r.bytes || r.offset > r.page->size || bytes > r.page->size - r.offset) {
+            upload_put(r.page);
+            skin_missing_notice(a, "invalid native output range");
+            continue;
         }
-        if(!skin_hold_page(pre,r.page)) {
-            skin_missing_notice(a,"output lifetime allocation failed");continue;
+        if (!skin_hold_page(pre, r.page)) {
+            skin_missing_notice(a, "output lifetime allocation failed");
+            continue;
         }
         /* Producer's shader-write -> transfer-read barrier and this copy's
          * transfer-write -> vertex-read barrier cover both prior submissions
          * and earlier actions in this preamble on the shared native queue. */
-        VkBufferCopy copy={.srcOffset=r.offset,.dstOffset=dest_off,.size=bytes};
-        vkCmdCopyBuffer(pre->command_buffer,r.page->buffer,dest->buffer,1,&copy);
-        VkBufferMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-            .srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.dstAccessMask=VK_ACCESS_SHADER_READ_BIT,
-            .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
-            .buffer=dest->buffer,.offset=dest_off,.size=bytes};
-        vkCmdPipelineBarrier(pre->command_buffer,VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,0,0,NULL,1,&barrier,0,NULL);
-        memcpy(a->indirect.cpu,&a->draw,sizeof(a->draw));
-        pre->work=true;
+        VkBufferCopy copy = {.srcOffset = r.offset, .dstOffset = dest_off, .size = bytes};
+        vkCmdCopyBuffer(pre->command_buffer, r.page->buffer, dest->buffer, 1, &copy);
+        VkBufferMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                                         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                                         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                         .buffer = dest->buffer,
+                                         .offset = dest_off,
+                                         .size = bytes};
+        vkCmdPipelineBarrier(pre->command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 0, NULL, 1, &barrier, 0, NULL);
+        memcpy(a->indirect.cpu, &a->draw, sizeof(a->draw));
+        pre->work = true;
         ++segment->debug_mesh_draws;
-        segment->debug_mesh_triangles+=a->triangles;
-        skin_notice(&skin_matched,"submitted mesh consumer",r.job.hash,a->job.count);
+        segment->debug_mesh_triangles += a->triangles;
+        skin_notice(&skin_matched, "submitted mesh consumer", r.job.hash, a->job.count);
     }
-    if(!pre->work) {command_segment_release(pre);return true;}
-    if(!command_segment_close(pre)) {command_segment_release(pre);return false;}
+    if (!pre->work) {
+        command_segment_release(pre);
+        return true;
+    }
+    if (!command_segment_close(pre)) {
+        command_segment_release(pre);
+        return false;
+    }
     /* Submit both command buffers together under the same fence. The draw
      * segment owns the preamble and all its retained buffers until retirement. */
-    segment->skin_preamble=pre;
+    segment->skin_preamble = pre;
     return true;
 }
 
 /* The preview has no immutable-resource contract. Always read original bytes;
  * cached topology is reused only after an exact content comparison. */
 #define GEO_TOPO_SLOTS 1024u
-#define GEO_TOPO_BUDGET (32u*1024u*1024u)
+#define GEO_TOPO_BUDGET (32u * 1024u * 1024u)
 struct geo_topo_entry {
-    uint64_t va,stamp;size_t bytes;
-    uint32_t groups,vertex_count,index_count;
-    unsigned char *raw;uint32_t *indices;
+    uint64_t va, stamp;
+    size_t bytes;
+    uint32_t groups, vertex_count, index_count;
+    unsigned char *raw;
+    uint32_t *indices;
 };
 static struct geo_topo_entry geo_topo[GEO_TOPO_SLOTS];
 static size_t geo_topo_bytes;
 static uint64_t geo_topo_clock;
-static pthread_mutex_t geo_topo_lock=PTHREAD_MUTEX_INITIALIZER;
-static unsigned geo_cache_slot(uint64_t va,size_t bytes,unsigned kind,unsigned mask)
+static pthread_mutex_t geo_topo_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned geo_cache_slot(uint64_t va, size_t bytes, unsigned kind, unsigned mask)
 {
-    uint64_t h=va^((uint64_t)bytes<<17)^((uint64_t)kind<<39);
-    h^=h>>33;h*=UINT64_C(0xff51afd7ed558ccd);h^=h>>33;
-    return (unsigned)h&mask;
+    uint64_t h = va ^ ((uint64_t)bytes << 17) ^ ((uint64_t)kind << 39);
+    h ^= h >> 33;
+    h *= UINT64_C(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    return (unsigned)h & mask;
 }
 static void geo_topo_drop(struct geo_topo_entry *e)
 {
-    if(!e->raw) return;
-    geo_topo_bytes-=e->bytes+(size_t)e->index_count*4u;
-    free(e->raw);free(e->indices);memset(e,0,sizeof(*e));
+    if (!e->raw)
+        return;
+    geo_topo_bytes -= e->bytes + (size_t)e->index_count * 4u;
+    free(e->raw);
+    free(e->indices);
+    memset(e, 0, sizeof(*e));
 }
-static bool geo_topology(uint64_t va,const unsigned char *raw,size_t bytes,uint32_t groups,struct rage_debug_mesh *mesh)
+static bool geo_topology(uint64_t va, const unsigned char *raw, size_t bytes, uint32_t groups, struct rage_debug_mesh *mesh)
 {
-    unsigned slot=geo_cache_slot(va,bytes,groups,GEO_TOPO_SLOTS-1u),victim=slot;
+    unsigned slot = geo_cache_slot(va, bytes, groups, GEO_TOPO_SLOTS - 1u), victim = slot;
     pthread_mutex_lock(&geo_topo_lock);
-    for(unsigned i=0;i<4;i++) {
-        unsigned k=(slot+i)&(GEO_TOPO_SLOTS-1u);struct geo_topo_entry *e=&geo_topo[k];
-        if(e->raw && e->va==va && e->bytes==bytes && e->groups==groups && !memcmp(e->raw,raw,bytes)) {
-            uint32_t *indices=malloc((size_t)e->index_count*4u);
-            if(indices) {
-                memcpy(indices,e->indices,(size_t)e->index_count*4u);
-                mesh->indices=indices;mesh->index_count=e->index_count;mesh->vertex_count=e->vertex_count;
-                e->stamp=++geo_topo_clock;
-                pthread_mutex_unlock(&geo_topo_lock);return true;
+    for (unsigned i = 0; i < 4; i++) {
+        unsigned k = (slot + i) & (GEO_TOPO_SLOTS - 1u);
+        struct geo_topo_entry *e = &geo_topo[k];
+        if (e->raw && e->va == va && e->bytes == bytes && e->groups == groups && !memcmp(e->raw, raw, bytes)) {
+            uint32_t *indices = malloc((size_t)e->index_count * 4u);
+            if (indices) {
+                memcpy(indices, e->indices, (size_t)e->index_count * 4u);
+                mesh->indices = indices;
+                mesh->index_count = e->index_count;
+                mesh->vertex_count = e->vertex_count;
+                e->stamp = ++geo_topo_clock;
+                pthread_mutex_unlock(&geo_topo_lock);
+                return true;
             }
             break;
         }
     }
     pthread_mutex_unlock(&geo_topo_lock);
-    if(!rage_debug_topology(raw,bytes,groups,mesh)) return false;
-    size_t ib=(size_t)mesh->index_count*4u,cost=bytes+ib;
-    if(cost>GEO_TOPO_BUDGET) return true;
-    unsigned char *copy=malloc(bytes);uint32_t *indices=malloc(ib);
-    if(!copy||!indices) {free(copy);free(indices);return true;}
-    memcpy(copy,raw,bytes);memcpy(indices,mesh->indices,ib);
+    if (!rage_debug_topology(raw, bytes, groups, mesh))
+        return false;
+    size_t ib = (size_t)mesh->index_count * 4u, cost = bytes + ib;
+    if (cost > GEO_TOPO_BUDGET)
+        return true;
+    unsigned char *copy = malloc(bytes);
+    uint32_t *indices = malloc(ib);
+    if (!copy || !indices) {
+        free(copy);
+        free(indices);
+        return true;
+    }
+    memcpy(copy, raw, bytes);
+    memcpy(indices, mesh->indices, ib);
     pthread_mutex_lock(&geo_topo_lock);
-    for(unsigned i=0;i<4;i++) {
-        unsigned k=(slot+i)&(GEO_TOPO_SLOTS-1u);
-        if(!geo_topo[k].raw || geo_topo[k].stamp<geo_topo[victim].stamp) victim=k;
-        if(!geo_topo[k].raw) break;
+    for (unsigned i = 0; i < 4; i++) {
+        unsigned k = (slot + i) & (GEO_TOPO_SLOTS - 1u);
+        if (!geo_topo[k].raw || geo_topo[k].stamp < geo_topo[victim].stamp)
+            victim = k;
+        if (!geo_topo[k].raw)
+            break;
     }
     geo_topo_drop(&geo_topo[victim]);
-    while(cost>GEO_TOPO_BUDGET-geo_topo_bytes) {
-        unsigned oldest=GEO_TOPO_SLOTS;
-        for(unsigned i=0;i<GEO_TOPO_SLOTS;i++) if(geo_topo[i].raw &&
-            (oldest==GEO_TOPO_SLOTS || geo_topo[i].stamp<geo_topo[oldest].stamp)) oldest=i;
-        if(oldest==GEO_TOPO_SLOTS) break;
+    while (cost > GEO_TOPO_BUDGET - geo_topo_bytes) {
+        unsigned oldest = GEO_TOPO_SLOTS;
+        for (unsigned i = 0; i < GEO_TOPO_SLOTS; i++)
+            if (geo_topo[i].raw &&
+                (oldest == GEO_TOPO_SLOTS || geo_topo[i].stamp < geo_topo[oldest].stamp))
+                oldest = i;
+        if (oldest == GEO_TOPO_SLOTS)
+            break;
         geo_topo_drop(&geo_topo[oldest]);
     }
-    geo_topo[victim]=(struct geo_topo_entry){va,++geo_topo_clock,bytes,groups,mesh->vertex_count,mesh->index_count,copy,indices};
-    geo_topo_bytes+=cost;
+    geo_topo[victim] = (struct geo_topo_entry){va, ++geo_topo_clock, bytes, groups, mesh->vertex_count, mesh->index_count, copy, indices};
+    geo_topo_bytes += cost;
     pthread_mutex_unlock(&geo_topo_lock);
     return true;
 }
 /* Content-validated reusable Vulkan buffers. Cache references and segment
  * references are separate; eviction never overwrites an in-flight slice. */
 #define GEO_GPU_SLOTS 4096u
-#define GEO_GPU_BUDGET (64u*1024u*1024u)
-#define GEO_GPU_HOST_BUDGET (32u*1024u*1024u)
+#define GEO_GPU_BUDGET (64u * 1024u * 1024u)
+#define GEO_GPU_HOST_BUDGET (32u * 1024u * 1024u)
 struct geo_gpu_entry {
-    uint64_t key,stamp;unsigned kind;size_t bytes;
-    unsigned char *copy;struct upload_page *page;size_t offset;
+    uint64_t key, stamp;
+    unsigned kind;
+    size_t bytes;
+    unsigned char *copy;
+    struct upload_page *page;
+    size_t offset;
 };
 static struct geo_gpu_entry geo_gpu[GEO_GPU_SLOTS];
-static pthread_mutex_t geo_gpu_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t geo_gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct upload_page *geo_gpu_arena;
-static size_t geo_gpu_bytes,geo_gpu_host_bytes;
+static size_t geo_gpu_bytes, geo_gpu_host_bytes;
 static uint64_t geo_gpu_clock;
 static void geo_gpu_ref(struct upload_page *p)
 {
-    if(!p->geometry_cache_refs++) geo_gpu_bytes+=p->size;
+    if (!p->geometry_cache_refs++)
+        geo_gpu_bytes += p->size;
     upload_retain(p);
 }
 static void geo_gpu_unref(struct upload_page *p)
 {
-    if(!--p->geometry_cache_refs) geo_gpu_bytes-=p->size;
+    if (!--p->geometry_cache_refs)
+        geo_gpu_bytes -= p->size;
     upload_put(p);
 }
 static void geo_gpu_drop(struct geo_gpu_entry *e)
 {
-    if(!e->page) return;
-    geo_gpu_host_bytes-=e->bytes;free(e->copy);geo_gpu_unref(e->page);memset(e,0,sizeof(*e));
+    if (!e->page)
+        return;
+    geo_gpu_host_bytes -= e->bytes;
+    free(e->copy);
+    geo_gpu_unref(e->page);
+    memset(e, 0, sizeof(*e));
 }
 static bool geo_gpu_evict(void)
 {
-    unsigned oldest=GEO_GPU_SLOTS;
-    for(unsigned i=0;i<GEO_GPU_SLOTS;i++) if(geo_gpu[i].page &&
-        (oldest==GEO_GPU_SLOTS || geo_gpu[i].stamp<geo_gpu[oldest].stamp)) oldest=i;
-    if(oldest==GEO_GPU_SLOTS) return false;
-    geo_gpu_drop(&geo_gpu[oldest]);return true;
+    unsigned oldest = GEO_GPU_SLOTS;
+    for (unsigned i = 0; i < GEO_GPU_SLOTS; i++)
+        if (geo_gpu[i].page &&
+            (oldest == GEO_GPU_SLOTS || geo_gpu[i].stamp < geo_gpu[oldest].stamp))
+            oldest = i;
+    if (oldest == GEO_GPU_SLOTS)
+        return false;
+    geo_gpu_drop(&geo_gpu[oldest]);
+    return true;
 }
 static struct vulkan_upload_slice geo_cached_upload(struct vulkan_command_segment *segment,
-    uint64_t key,unsigned kind,const void *data,size_t bytes)
+                                                    uint64_t key, unsigned kind, const void *data, size_t bytes)
 {
-    struct vulkan_upload_slice result={0};
-    if(!segment || segment->closed || !bytes || bytes>MAX_IMAGE_BYTES ||
-       bytes>vulkan.physical_properties.limits.maxStorageBufferRange) return result;
-    size_t a=vulkan.physical_properties.limits.minStorageBufferOffsetAlignment;if(a<512) a=512;
-    size_t aligned=(bytes+a-1)&~(a-1);
-    unsigned slot=geo_cache_slot(key,bytes,kind,GEO_GPU_SLOTS-1u),victim=slot;
+    struct vulkan_upload_slice result = {0};
+    if (!segment || segment->closed || !bytes || bytes > MAX_IMAGE_BYTES ||
+        bytes > vulkan.physical_properties.limits.maxStorageBufferRange)
+        return result;
+    size_t a = vulkan.physical_properties.limits.minStorageBufferOffsetAlignment;
+    if (a < 512)
+        a = 512;
+    size_t aligned = (bytes + a - 1) & ~(a - 1);
+    unsigned slot = geo_cache_slot(key, bytes, kind, GEO_GPU_SLOTS - 1u), victim = slot;
     pthread_mutex_lock(&geo_gpu_lock);
-    for(unsigned i=0;i<8;i++) {
-        unsigned k=(slot+i)&(GEO_GPU_SLOTS-1u);struct geo_gpu_entry *e=&geo_gpu[k];
-        if(e->page && e->key==key && e->kind==kind && e->bytes==bytes && !memcmp(e->copy,data,bytes)) {
+    for (unsigned i = 0; i < 8; i++) {
+        unsigned k = (slot + i) & (GEO_GPU_SLOTS - 1u);
+        struct geo_gpu_entry *e = &geo_gpu[k];
+        if (e->page && e->key == key && e->kind == kind && e->bytes == bytes && !memcmp(e->copy, data, bytes)) {
             upload_retain(e->page);
-            if(skin_hold_page(segment,e->page)) {
-                result=(struct vulkan_upload_slice){(uintptr_t)(e->page->cpu+e->offset),(uint32_t)bytes,e->page->cpu+e->offset};
-                e->stamp=++geo_gpu_clock;
+            if (skin_hold_page(segment, e->page)) {
+                result = (struct vulkan_upload_slice){(uintptr_t)(e->page->cpu + e->offset), (uint32_t)bytes, e->page->cpu + e->offset};
+                e->stamp = ++geo_gpu_clock;
             }
             goto done;
         }
-        if(!e->page || (geo_gpu[victim].page && e->stamp<geo_gpu[victim].stamp)) victim=k;
+        if (!e->page || (geo_gpu[victim].page && e->stamp < geo_gpu[victim].stamp))
+            victim = k;
     }
-    if(bytes>GEO_GPU_HOST_BUDGET || aligned>GEO_GPU_BUDGET) goto done;
+    if (bytes > GEO_GPU_HOST_BUDGET || aligned > GEO_GPU_BUDGET)
+        goto done;
     geo_gpu_drop(&geo_gpu[victim]);
-    while(bytes>GEO_GPU_HOST_BUDGET-geo_gpu_host_bytes) if(!geo_gpu_evict()) goto done;
-    if(!geo_gpu_arena || aligned>geo_gpu_arena->size-geo_gpu_arena->used) {
-        if(geo_gpu_arena) {geo_gpu_unref(geo_gpu_arena);geo_gpu_arena=NULL;}
-        size_t page_bytes=aligned>UPLOAD_CHUNK?aligned:UPLOAD_CHUNK;
-        while(page_bytes>GEO_GPU_BUDGET-geo_gpu_bytes) if(!geo_gpu_evict()) goto done;
-        struct upload_page *p=upload_new_kind(page_bytes,true);if(!p) goto done;
-        geo_gpu_ref(p);upload_put(p);geo_gpu_arena=p;
+    while (bytes > GEO_GPU_HOST_BUDGET - geo_gpu_host_bytes)
+        if (!geo_gpu_evict())
+            goto done;
+    if (!geo_gpu_arena || aligned > geo_gpu_arena->size - geo_gpu_arena->used) {
+        if (geo_gpu_arena) {
+            geo_gpu_unref(geo_gpu_arena);
+            geo_gpu_arena = NULL;
+        }
+        size_t page_bytes = aligned > UPLOAD_CHUNK ? aligned : UPLOAD_CHUNK;
+        while (page_bytes > GEO_GPU_BUDGET - geo_gpu_bytes)
+            if (!geo_gpu_evict())
+                goto done;
+        struct upload_page *p = upload_new_kind(page_bytes, true);
+        if (!p)
+            goto done;
+        geo_gpu_ref(p);
+        upload_put(p);
+        geo_gpu_arena = p;
     }
-    unsigned char *copy=malloc(bytes);if(!copy) goto done;
-    memcpy(copy,data,bytes);
-    struct upload_page *p=geo_gpu_arena;size_t off=p->used;
-    memcpy(p->cpu+off,data,bytes);memset(p->cpu+off+bytes,0,aligned-bytes);p->used+=aligned;
-    geo_gpu_ref(p);geo_gpu[victim]=(struct geo_gpu_entry){key,++geo_gpu_clock,kind,bytes,copy,p,off};
-    geo_gpu_host_bytes+=bytes;
+    unsigned char *copy = malloc(bytes);
+    if (!copy)
+        goto done;
+    memcpy(copy, data, bytes);
+    struct upload_page *p = geo_gpu_arena;
+    size_t off = p->used;
+    memcpy(p->cpu + off, data, bytes);
+    memset(p->cpu + off + bytes, 0, aligned - bytes);
+    p->used += aligned;
+    geo_gpu_ref(p);
+    geo_gpu[victim] = (struct geo_gpu_entry){key, ++geo_gpu_clock, kind, bytes, copy, p, off};
+    geo_gpu_host_bytes += bytes;
     upload_retain(p);
-    if(skin_hold_page(segment,p)) result=(struct vulkan_upload_slice){(uintptr_t)(p->cpu+off),(uint32_t)bytes,p->cpu+off};
+    if (skin_hold_page(segment, p))
+        result = (struct vulkan_upload_slice){(uintptr_t)(p->cpu + off), (uint32_t)bytes, p->cpu + off};
 done:
     pthread_mutex_unlock(&geo_gpu_lock);
     /* A cache allocation failure is not a new rendering path: use the same
      * transient allocation the preview used before this optimization. */
-    if(!result.va) {result=command_segment_upload(segment,bytes);if(result.va) memcpy(result.cpu,data,bytes);}
+    if (!result.va) {
+        result = command_segment_upload(segment, bytes);
+        if (result.va)
+            memcpy(result.cpu, data, bytes);
+    }
     return result;
 }
 /* Entries are content-keyed rather than tied to a device address-space.
@@ -15036,25 +15997,33 @@ done:
 static void geo_clear_cache(void)
 {
     pthread_mutex_lock(&geo_topo_lock);
-    for(unsigned i=0;i<GEO_TOPO_SLOTS;i++) geo_topo_drop(&geo_topo[i]);
+    for (unsigned i = 0; i < GEO_TOPO_SLOTS; i++)
+        geo_topo_drop(&geo_topo[i]);
     pthread_mutex_unlock(&geo_topo_lock);
     pthread_mutex_lock(&geo_gpu_lock);
-    for(unsigned i=0;i<GEO_GPU_SLOTS;i++) geo_gpu_drop(&geo_gpu[i]);
-    if(geo_gpu_arena) {geo_gpu_unref(geo_gpu_arena);geo_gpu_arena=NULL;}
+    for (unsigned i = 0; i < GEO_GPU_SLOTS; i++)
+        geo_gpu_drop(&geo_gpu[i]);
+    if (geo_gpu_arena) {
+        geo_gpu_unref(geo_gpu_arena);
+        geo_gpu_arena = NULL;
+    }
     pthread_mutex_unlock(&geo_gpu_lock);
 }
 static void command_list_record_debug_mesh(struct xbox_command_list *list,
-                                            uint32_t x, uint32_t y, uint32_t z, bool indirect)
+                                           uint32_t x, uint32_t y, uint32_t z, bool indirect)
 {
     unsigned mode = geometry_debug_mode();
     const struct discovery_graphics_state *g = &list->graphics;
-    if (!mode || mode > 5) return;
+    if (!mode || mode > 5)
+        return;
     enum hud_filter_kind filter = HUD_F_COUNT;
     const struct discovery_viewport *viewport = &g->viewports[0];
     if ((!indirect && (!x || x > RAGE_DEBUG_MAX_MESHLETS)) || y != 1 || z != 1)
         filter = HUD_F_GROUPS;
-    else if (list->closed || list->desc.type != 0) filter = HUD_F_STATE;
-    else if (g->render_target_count != 6 || !g->depth_target) filter = HUD_F_PASS;
+    else if (list->closed || list->desc.type != 0)
+        filter = HUD_F_STATE;
+    else if (g->render_target_count != 6 || !g->depth_target)
+        filter = HUD_F_PASS;
     else if (!g->viewport_count || viewport->width != (float)GEOMETRY_WIDTH ||
              viewport->height != (float)GEOMETRY_HEIGHT || viewport->x != 0 || viewport->y != 0)
         filter = HUD_F_VIEW;
@@ -15069,29 +16038,36 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
     struct xbox_device *dev = (void *)list->base.parent;
     struct rage_debug_mesh mesh = {0};
     float model[16], camera[120];
-    uint64_t model_va=0, topology_va=0;
-    struct skin_action *skin_consumer=NULL;
+    uint64_t model_va = 0, topology_va = 0;
+    struct skin_action *skin_consumer = NULL;
     float *instance_models = NULL;
     unsigned instance_count = 1;
-    unsigned char *topology = NULL, *raw = NULL, *raw_storage=NULL;
-    uint32_t *line_indices=NULL;
+    unsigned char *topology = NULL, *raw = NULL, *raw_storage = NULL;
+    uint32_t *line_indices = NULL;
     enum hud_reject_kind reason = HUD_R_LAYOUT;
     bool bindings = false;
     uint64_t table = g->graphics[1].address, vertex = g->graphics[3].address;
 
     unsigned slots = geometry_debug_table_slots(list, table);
-    struct geometry_debug_binding d[GEOMETRY_DEBUG_SCAN_SLOTS]={0};
-    bool valid[GEOMETRY_DEBUG_SCAN_SLOTS]={0};
-    geometry_debug_read_table(dev,table,slots,d,valid);
+    struct geometry_debug_binding d[GEOMETRY_DEBUG_SCAN_SLOTS] = {0};
+    bool valid[GEOMETRY_DEBUG_SCAN_SLOTS] = {0};
+    geometry_debug_read_table(dev, table, slots, d, valid);
     /* Preserve the already working compact direct layout as a fast path. */
     for (unsigned j = 1; !indirect && j <= 2; ++j) {
         struct geometry_debug_binding t, params, model_desc, camera_desc;
         /* The compact direct path historically reads these four slots even
          * when the relaxed scan bound is smaller. Preserve that behavior. */
-        bool direct_ok=true;
-        for(unsigned k=j;k<=j+3;k++) if(!valid[k]) valid[k]=geometry_debug_read_binding(dev,table,k,d+k);
-        for(unsigned k=j;k<=j+3;k++) if(!valid[k]) direct_ok=false;
-        t=d[j];params=d[j+1];model_desc=d[j+2];camera_desc=d[j+3];
+        bool direct_ok = true;
+        for (unsigned k = j; k <= j + 3; k++)
+            if (!valid[k])
+                valid[k] = geometry_debug_read_binding(dev, table, k, d + k);
+        for (unsigned k = j; k <= j + 3; k++)
+            if (!valid[k])
+                direct_ok = false;
+        t = d[j];
+        params = d[j + 1];
+        model_desc = d[j + 2];
+        camera_desc = d[j + 3];
         if (!direct_ok ||
             !t.va || t.bytes < 12 || t.bytes > RAGE_DEBUG_MAX_TOPOLOGY ||
             t.encoding != 0x31016facu || params.encoding != 0x31016facu ||
@@ -15103,8 +16079,8 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
         if (!native_guest_read(dev, t.va, header, sizeof(header)) ||
             !(header[0] & 0x80000000u) || (header[0] & 0x7fffu) != x)
             continue;
-        const struct native_read_range matrices[]={{model_desc.va,model,sizeof(model)},{camera_desc.va,camera,sizeof(camera)}};
-        if (!native_guest_gather(dev,matrices,2) ||
+        const struct native_read_range matrices[] = {{model_desc.va, model, sizeof(model)}, {camera_desc.va, camera, sizeof(camera)}};
+        if (!native_guest_gather(dev, matrices, 2) ||
             !geometry_debug_matrices_valid(model, camera))
             continue;
         float dimensions[2];
@@ -15113,14 +16089,18 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
             dimensions[0] != viewport->width || dimensions[1] != viewport->height)
             continue;
         topology = malloc(t.bytes);
-        if (!topology) { reason = HUD_R_TOPOLOGY_ALLOC; goto out; }
+        if (!topology) {
+            reason = HUD_R_TOPOLOGY_ALLOC;
+            goto out;
+        }
         if (!native_guest_read(dev, t.va, topology, t.bytes) ||
-            !geo_topology(t.va,topology,t.bytes,x,&mesh)) {
+            !geo_topology(t.va, topology, t.bytes, x, &mesh)) {
             free(topology);
             topology = NULL;
             continue;
         }
-        model_va=model_desc.va;topology_va=t.va;
+        model_va = model_desc.va;
+        topology_va = t.va;
         bindings = true;
         break;
     }
@@ -15133,19 +16113,21 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
                 if (t->encoding != 0x31016facu || !t->va || t->bytes < 12 ||
                     t->bytes > RAGE_DEBUG_MAX_TOPOLOGY)
                     continue;
-                unsigned p = j+1, c = slots;
+                unsigned p = j + 1, c = slots;
                 if (relaxed) {
                     if (!geometry_debug_relaxed_layout(d, slots, j, &p, &c))
                         continue;
                 } else {
-                    for (; p < slots && d[p].encoding == 0x01016facu; ++p) {}
+                    for (; p < slots && d[p].encoding == 0x01016facu; ++p) {
+                    }
                     if (p >= slots || d[p].encoding != 0x31016facu || d[p].bytes != 288)
                         continue;
                 }
                 const struct geometry_debug_binding *params = p < slots ? &d[p] : NULL;
                 if (params && (!params->va || params->va > UINT64_MAX - 0x44))
                     continue;
-                if (reason < HUD_R_TOPOLOGY_HEADER) reason = HUD_R_TOPOLOGY_HEADER;
+                if (reason < HUD_R_TOPOLOGY_HEADER)
+                    reason = HUD_R_TOPOLOGY_HEADER;
                 uint32_t header[3];
                 if (!native_guest_read(dev, t->va, header, sizeof(header)))
                     continue;
@@ -15155,21 +16137,23 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
                     header[1] > groups * 128u || header[2] > groups * 128u ||
                     12u + 16u * groups + 4u * header[1] + 2u * header[2] > t->bytes)
                     continue;
-                if (reason < HUD_R_PARAMS) reason = HUD_R_PARAMS;
+                if (reason < HUD_R_PARAMS)
+                    reason = HUD_R_PARAMS;
                 float dimensions[2];
                 if (params &&
                     (!native_guest_read(dev, params->va + 0x44, dimensions, sizeof(dimensions)) ||
                      dimensions[0] != viewport->width || dimensions[1] != viewport->height))
                     continue;
-                if (reason < HUD_R_MODEL) reason = HUD_R_MODEL;
+                if (reason < HUD_R_MODEL)
+                    reason = HUD_R_MODEL;
                 const struct geometry_debug_binding *instances =
                     geometry_debug_instance_binding(d, j);
                 static const float identity[16] = {
-                    1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+                    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
                 /* Locate the first camera CBV following parameters. Stop at a
                  * plausible next table's metadata/parameters instead of borrowing
                  * unrelated transforms from later descriptor records. */
-                unsigned first_model = params ? p+1 : j+1;
+                unsigned first_model = params ? p + 1 : j + 1;
                 bool model_candidate = false;
                 if (!relaxed) {
                     c = first_model;
@@ -15177,8 +16161,12 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
                         if (d[c].encoding == 0x0002403cu && d[c].bytes == 480)
                             break;
                         if (d[c].encoding == 0x31016facu) {
-                            if (d[c].bytes != 128) { c = slots; break; }
-                            if (d[c].va) model_candidate = true;
+                            if (d[c].bytes != 128) {
+                                c = slots;
+                                break;
+                            }
+                            if (d[c].va)
+                                model_candidate = true;
                         } else if (d[c].encoding != 0x01016facu &&
                                    d[c].encoding != 0x0002403cu) {
                             c = slots;
@@ -15197,7 +16185,7 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
                     !geometry_debug_matrices_valid(identity, camera))
                     continue;
                 bool matrices = false;
-                uint64_t candidate_va=0;
+                uint64_t candidate_va = 0;
                 /* Preserve the selected model transform; skin metadata is
                  * resolved separately against exact submitted producer keys. */
                 for (unsigned k = c; k > first_model;) {
@@ -15206,7 +16194,7 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
                         native_guest_read(dev, d[k].va, model, sizeof(model)) &&
                         geometry_debug_matrices_valid(model, camera)) {
                         matrices = true;
-                        candidate_va=d[k].va;
+                        candidate_va = d[k].va;
                         break;
                     }
                 }
@@ -15216,30 +16204,40 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
                     if (matrices) {
                         offset_only = true;
                         for (unsigned i = 0; i < 12; ++i)
-                            if (fabsf(model[i] - identity[i]) > 0.001f) offset_only = false;
+                            if (fabsf(model[i] - identity[i]) > 0.001f)
+                                offset_only = false;
                         for (unsigned i = 0; i < 3; ++i)
-                            if (!isfinite(camera[48+i]) ||
-                                fabsf(model[12+i] - camera[48+i]) > 0.05f) offset_only = false;
+                            if (!isfinite(camera[48 + i]) ||
+                                fabsf(model[12 + i] - camera[48 + i]) > 0.05f)
+                                offset_only = false;
                     }
                     if (offset_only)
                         candidate_models = geometry_debug_instance_models(dev, instances, camera);
                 }
                 if (!matrices && !candidate_models)
                     continue;
-                if (reason < HUD_R_TOPOLOGY_DATA) reason = HUD_R_TOPOLOGY_DATA;
+                if (reason < HUD_R_TOPOLOGY_DATA)
+                    reason = HUD_R_TOPOLOGY_DATA;
                 topology = malloc(t->bytes);
-                if (!topology) { free(candidate_models); reason = HUD_R_TOPOLOGY_ALLOC; goto out; }
+                if (!topology) {
+                    free(candidate_models);
+                    reason = HUD_R_TOPOLOGY_ALLOC;
+                    goto out;
+                }
                 if (!native_guest_read(dev, t->va, topology, t->bytes) ||
-                    !geo_topology(t->va,topology,t->bytes,groups,&mesh)) {
+                    !geo_topology(t->va, topology, t->bytes, groups, &mesh)) {
                     free(topology);
                     free(candidate_models);
                     topology = NULL;
                     continue;
                 }
                 instance_models = candidate_models;
-                if (candidate_models) instance_count = instances->count;
-                if (matrices && !candidate_models) model_va=candidate_va;
-                x = groups;topology_va=t->va;
+                if (candidate_models)
+                    instance_count = instances->count;
+                if (matrices && !candidate_models)
+                    model_va = candidate_va;
+                x = groups;
+                topology_va = t->va;
                 bindings = true;
             }
         }
@@ -15274,11 +16272,13 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
     }
     size_t raw_bytes = (size_t)mesh.vertex_count * pos.stride;
     reason = HUD_R_POSITION_DECODE;
-    raw_storage = malloc(raw_bytes+32u);
-    if (!raw_storage) goto out;
-    raw=raw_storage+32u;
+    raw_storage = malloc(raw_bytes + 32u);
+    if (!raw_storage)
+        goto out;
+    raw = raw_storage + 32u;
     reason = HUD_R_POSITION_READ;
-    if (!native_guest_read(dev, vertex + pos.offset, raw, raw_bytes)) goto out;
+    if (!native_guest_read(dev, vertex + pos.offset, raw, raw_bytes))
+        goto out;
 
     /* Read guest memory into normal host memory, as in the working renderer.
      * Do not pass Vulkan mapped memory to process_vm_readv. */
@@ -15286,7 +16286,10 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
     unsigned permutation = 0u | (1u << 2) | (2u << 4);
     if (pos.format == 0x42u) {
         const unsigned char *p = rage_debug_axis_permutation(pos.axis, pos.permutation_config);
-        if (!p) { reason = HUD_R_AXIS; goto out; }
+        if (!p) {
+            reason = HUD_R_AXIS;
+            goto out;
+        }
         permutation = p[0] | ((unsigned)p[1] << 2) | ((unsigned)p[2] << 4);
     }
     /* Optional diagnostic switch; default is GPU decoding. Both paths use
@@ -15297,15 +16300,17 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
     unsigned vertex_stride = pos.stride;
     if (!packed) {
         reason = HUD_R_POSITION_DECODE;
-        if (!rage_debug_positions(raw, raw_bytes, &pos, &mesh)) goto out;
+        if (!rage_debug_positions(raw, raw_bytes, &pos, &mesh))
+            goto out;
         rage_debug_remove_degenerate(&mesh);
         vertex_data = mesh.positions;
         vertex_stride = 12;
     } else {
         uint32_t count = 0;
         for (uint32_t i = 0; i < mesh.index_count; i += 3) {
-            uint32_t a = mesh.indices[i], b = mesh.indices[i+1], c = mesh.indices[i+2];
-            if (a == b || a == c || b == c) continue;
+            uint32_t a = mesh.indices[i], b = mesh.indices[i + 1], c = mesh.indices[i + 2];
+            if (a == b || a == c || b == c)
+                continue;
             mesh.indices[count++] = a;
             mesh.indices[count++] = b;
             mesh.indices[count++] = c;
@@ -15313,7 +16318,8 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
         mesh.index_count = count;
     }
     reason = HUD_R_DEGENERATE;
-    if (!mesh.index_count) goto out;
+    if (!mesh.index_count)
+        goto out;
 
     /* Preserve the original shader ABI for the first instance:
      * model0 at 0, VP at 64; extend with bias/scale at 128/144,
@@ -15321,53 +16327,70 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
      * The legacy float3 path can use exactly the old first 128 bytes. */
     struct vulkan_draw_parameters draw = {
         .mode = mode == 5 ? (pos.format == 0x42u ? 24u + pos.axis : 27u) : 19u + mode,
-        .blend = 2, .topology = mode == 2 ? 2 : 4,
-        .stride = vertex_stride, .indexed = true, .index_format = 42,
-        .instances = instance_count, .position_offset = permutation,
+        .blend = 2,
+        .topology = mode == 2 ? 2 : 4,
+        .stride = vertex_stride,
+        .indexed = true,
+        .index_format = 42,
+        .instances = instance_count,
+        .position_offset = permutation,
         .count = mode == 2 ? mesh.index_count * 2u : mesh.index_count,
         .cb_bytes = 160u + 64u * (instance_count - 1u),
         .viewport = {0, 0, (float)GEOMETRY_WIDTH, (float)GEOMETRY_HEIGHT, 0, 1},
         .scissor = {0, 0, GEOMETRY_WIDTH, GEOMETRY_HEIGHT}};
     reason = HUD_R_TARGET;
-    if (!geometry_debug_targets(&draw.target, &draw.depth)) goto out;
+    if (!geometry_debug_targets(&draw.target, &draw.depth))
+        goto out;
     reason = HUD_R_UPLOAD;
     struct vulkan_command_segment *segment = command_list_get_vulkan_segment(list);
     if (segment && segment->scene_target)
         segment = command_list_get_vulkan_segment_impl(list, true);
-    if (!segment) goto out;
+    if (!segment)
+        goto out;
     size_t vertex_bytes = (size_t)mesh.vertex_count * vertex_stride;
     /* The packed stream is self-contained: 32-byte header, then 8-byte
      * vertices. Keep decode metadata out of the matrix SSBO and push
      * constants; the float3 path retains its original layout. */
     size_t packed_header_bytes = packed ? 32u : 0u;
-    bool weighted=skin_enabled() && skin_weighted_mesh(vertex_header);
+    bool weighted = skin_enabled() && skin_weighted_mesh(vertex_header);
     if (weighted) {
-        skin_consumer=skin_mesh_consumer(list,segment,vertex,model_va,d,valid,slots,
-                                         mesh.vertex_count,&draw);
-        if (!skin_consumer) goto out;
+        skin_consumer = skin_mesh_consumer(list, segment, vertex, model_va, d, valid, slots,
+                                           mesh.vertex_count, &draw);
+        if (!skin_consumer)
+            goto out;
     } else {
-        const void *payload=vertex_data;
-        if(packed) {
-            const uint32_t magic=0x52414745u;
-            memcpy(raw_storage,pos.bias,12);memcpy(raw_storage+12,&permutation,4);
-            memcpy(raw_storage+16,pos.scale,12);memcpy(raw_storage+28,&magic,4);
-            payload=raw_storage;
+        const void *payload = vertex_data;
+        if (packed) {
+            const uint32_t magic = 0x52414745u;
+            memcpy(raw_storage, pos.bias, 12);
+            memcpy(raw_storage + 12, &permutation, 4);
+            memcpy(raw_storage + 16, pos.scale, 12);
+            memcpy(raw_storage + 28, &magic, 4);
+            payload = raw_storage;
         }
-        draw.vb=geo_cached_upload(segment,vertex,packed?1u:2u,payload,packed_header_bytes+vertex_bytes);
+        draw.vb = geo_cached_upload(segment, vertex, packed ? 1u : 2u, payload, packed_header_bytes + vertex_bytes);
     }
-    const uint32_t *index_payload=mesh.indices;
-    if(mode==2) {
-        line_indices=malloc((size_t)draw.count*4u);if(!line_indices) goto out;
-        uint32_t *dst=line_indices;
-        for(uint32_t i=0;i<mesh.index_count;i+=3) {
-            uint32_t a=mesh.indices[i],b=mesh.indices[i+1],c=mesh.indices[i+2];
-            *dst++=a;*dst++=b;*dst++=b;*dst++=c;*dst++=c;*dst++=a;
+    const uint32_t *index_payload = mesh.indices;
+    if (mode == 2) {
+        line_indices = malloc((size_t)draw.count * 4u);
+        if (!line_indices)
+            goto out;
+        uint32_t *dst = line_indices;
+        for (uint32_t i = 0; i < mesh.index_count; i += 3) {
+            uint32_t a = mesh.indices[i], b = mesh.indices[i + 1], c = mesh.indices[i + 2];
+            *dst++ = a;
+            *dst++ = b;
+            *dst++ = b;
+            *dst++ = c;
+            *dst++ = c;
+            *dst++ = a;
         }
-        index_payload=line_indices;
+        index_payload = line_indices;
     }
-    draw.ib=geo_cached_upload(segment,topology_va,mode==2?4u:3u,index_payload,(size_t)draw.count*4u);
-    draw.constants=command_segment_upload(segment,draw.cb_bytes);
-    if(!draw.vb.va || !draw.ib.va || !draw.constants.va) goto out;
+    draw.ib = geo_cached_upload(segment, topology_va, mode == 2 ? 4u : 3u, index_payload, (size_t)draw.count * 4u);
+    draw.constants = command_segment_upload(segment, draw.cb_bytes);
+    if (!draw.vb.va || !draw.ib.va || !draw.constants.va)
+        goto out;
     unsigned char *constants = draw.constants.cpu;
     const float *models = instance_models ? instance_models : model;
     memcpy(constants, models, 64);
@@ -15379,10 +16402,11 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
     /* One actual indexed Vulkan draw per mesh, with the original instance
      * count. gl_InstanceIndex selects a matrix in the same SSBO. */
     reason = HUD_R_DRAW;
-    if (!vulkan_record_draw(segment, &draw)) goto out;
+    if (!vulkan_record_draw(segment, &draw))
+        goto out;
     if (skin_consumer) {
-        skin_append_action(segment,skin_consumer);
-        skin_consumer=NULL;
+        skin_append_action(segment, skin_consumer);
+        skin_consumer = NULL;
     }
     if (!weighted) {
         ++segment->debug_mesh_draws;
@@ -15394,8 +16418,8 @@ static void command_list_record_debug_mesh(struct xbox_command_list *list,
     static atomic_uint recorded;
     unsigned n = atomic_fetch_add_explicit(&recorded, 1, memory_order_relaxed) + 1;
     if (n <= 12 || !(n & (n - 1)))
-        fprintf(stderr, "[geometry] draw=%u meshlets=%u vertices=%u triangles=%u format=%#x axis=%u mode=%u\n",
-                n, x, mesh.vertex_count, mesh.index_count/3, pos.format, pos.axis, mode);
+        log_dbg("[geometry] draw=%u meshlets=%u vertices=%u triangles=%u format=%#x axis=%u mode=%u",
+                n, x, mesh.vertex_count, mesh.index_count / 3, pos.format, pos.axis, mode);
 out:
     if (reason != HUD_R_COUNT)
         geometry_debug_skip(reason);
@@ -15562,16 +16586,21 @@ static struct xbox_command_queue *fc_present_queue;
 static unsigned fc_phase;
 static uint64_t fc_serial, fc_list_serial, fc_bytes, fc_pending, fc_skips;
 static char fc_dir[256];
-struct fc_cache_entry { uint64_t a, b, c, id; };
+struct fc_cache_entry {
+    uint64_t a, b, c, id;
+};
 static struct fc_cache_entry *fc_blob_cache, *fc_range_cache, *fc_object_cache;
 
 static struct fc_cache_entry *fc_cache_find(struct fc_cache_entry *table,
-                                           uint64_t a, uint64_t b, uint64_t c)
+                                            uint64_t a, uint64_t b, uint64_t c)
 {
-    if (!table) return NULL;
+    if (!table)
+        return NULL;
     uint64_t h = (a ^ (b * UINT64_C(0x9e3779b97f4a7c15)) ^
                   (c * UINT64_C(0xbf58476d1ce4e5b9)));
-    h ^= h >> 30; h *= UINT64_C(0xbf58476d1ce4e5b9); h ^= h >> 27;
+    h ^= h >> 30;
+    h *= UINT64_C(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
     size_t i = (size_t)h & (FC_CACHE_SIZE - 1);
     for (unsigned n = 0; n < 128; ++n, i = (i + 1) & (FC_CACHE_SIZE - 1))
         if (!table[i].id || (table[i].a == a && table[i].b == b && table[i].c == c))
@@ -15581,7 +16610,8 @@ static struct fc_cache_entry *fc_cache_find(struct fc_cache_entry *table,
 static void fc_cache_set(struct fc_cache_entry *e, uint64_t a, uint64_t b,
                          uint64_t c, uint64_t id)
 {
-    if (e) *e = (struct fc_cache_entry){a,b,c,id};
+    if (e)
+        *e = (struct fc_cache_entry){a, b, c, id};
 }
 static void fc_skip(uint64_t event, const char *role, uint64_t va, uint64_t size,
                     const char *why)
@@ -15596,37 +16626,46 @@ static void fc_skip(uint64_t event, const char *role, uint64_t va, uint64_t size
 static uint64_t fc_store(uint64_t event, const char *role, uint64_t va,
                          uint64_t requested, const void *p, size_t n)
 {
-    if (!p || !n) { fc_skip(event,role,va,requested,"empty"); return 0; }
-    uint64_t hash = shader_blob_hash(p,n);
-    struct fc_cache_entry *e = fc_cache_find(fc_blob_cache,hash,n,0);
+    if (!p || !n) {
+        fc_skip(event, role, va, requested, "empty");
+        return 0;
+    }
+    uint64_t hash = shader_blob_hash(p, n);
+    struct fc_cache_entry *e = fc_cache_find(fc_blob_cache, hash, n, 0);
     uint64_t id = e ? e->id : 0;
     if (!id) {
         if (n > FC_TOTAL_LIMIT - fc_bytes) {
-            fc_skip(event,role,va,requested,"capture-budget"); return 0;
+            fc_skip(event, role, va, requested, "capture-budget");
+            return 0;
         }
         id = fc_bytes + 1;
-        if (fwrite(p,1,n,fc_blobs) != n) {
+        if (fwrite(p, 1, n, fc_blobs) != n) {
             /* Subsequent blobs cannot be assigned reliable offsets. */
             fc_bytes = FC_TOTAL_LIMIT;
-            fc_skip(event,role,va,requested,"blob-write-failed"); return 0;
+            fc_skip(event, role, va, requested, "blob-write-failed");
+            return 0;
         }
         fc_bytes += n;
-        fc_cache_set(e,hash,n,0,id);
-        fprintf(fc_index,"%llu\t%llu\t%zu\t%016llx\n",
-                (unsigned long long)id,(unsigned long long)(id-1),n,
+        fc_cache_set(e, hash, n, 0, id);
+        fprintf(fc_index, "%llu\t%llu\t%zu\t%016llx\n",
+                (unsigned long long)id, (unsigned long long)(id - 1), n,
                 (unsigned long long)hash);
     }
-    fprintf(fc_refs,"%llu\t%s\t%#llx\t%llu\t%zu\t%llu\t%s\n",
-            (unsigned long long)event,role,(unsigned long long)va,
-            (unsigned long long)requested,n,(unsigned long long)id,
+    fprintf(fc_refs, "%llu\t%s\t%#llx\t%llu\t%zu\t%llu\t%s\n",
+            (unsigned long long)event, role, (unsigned long long)va,
+            (unsigned long long)requested, n, (unsigned long long)id,
             n == requested ? "snapshot" : "prefix");
     return id;
 }
 static uint64_t fc_host_blob(uint64_t event, const char *role, const void *p, size_t n)
 {
-    if (!n) return 0;
-    if (n > FC_BLOB_LIMIT) { fc_skip(event,role,(uintptr_t)p,n,"host-blob-limit"); return 0; }
-    return fc_store(event,role,(uintptr_t)p,n,p,n);
+    if (!n)
+        return 0;
+    if (n > FC_BLOB_LIMIT) {
+        fc_skip(event, role, (uintptr_t)p, n, "host-blob-limit");
+        return 0;
+    }
+    return fc_store(event, role, (uintptr_t)p, n, p, n);
 }
 /* For bulk geometry, record the first observed version, not a fictional
  * execution-time snapshot. Small constants and root tables are versioned. */
@@ -15634,133 +16673,167 @@ static uint64_t fc_memory(uint64_t event, const char *role, struct xbox_device *
                           uint64_t va, uint64_t requested, size_t limit,
                           bool host, bool first_only, void *inspect, size_t inspect_size)
 {
-    if (!va || !requested || requested > UINT64_MAX-va) {
-        fc_skip(event,role,va,requested,"invalid-range"); return 0;
+    if (!va || !requested || requested > UINT64_MAX - va) {
+        fc_skip(event, role, va, requested, "invalid-range");
+        return 0;
     }
     size_t n = requested < limit ? (size_t)requested : limit;
-    uint64_t key = (uintptr_t)dev ^ (host ? 1u : 0u) ^ ((uint64_t)fc_phase<<56);
-    struct fc_cache_entry *e = first_only ? fc_cache_find(fc_range_cache,va,n,key) : NULL;
+    uint64_t key = (uintptr_t)dev ^ (host ? 1u : 0u) ^ ((uint64_t)fc_phase << 56);
+    struct fc_cache_entry *e = first_only ? fc_cache_find(fc_range_cache, va, n, key) : NULL;
     if (e && e->id && !inspect) {
-        fprintf(fc_refs,"%llu\t%s\t%#llx\t%llu\t%zu\t%llu\tfirst-version-reused\n",
-                (unsigned long long)event,role,(unsigned long long)va,
-                (unsigned long long)requested,n,(unsigned long long)e->id);
+        fprintf(fc_refs, "%llu\t%s\t%#llx\t%llu\t%zu\t%llu\tfirst-version-reused\n",
+                (unsigned long long)event, role, (unsigned long long)va,
+                (unsigned long long)requested, n, (unsigned long long)e->id);
         return e->id;
     }
-    if (fc_bytes >= FC_TOTAL_LIMIT || (n>65536 && fc_bytes>=FC_BULK_LIMIT)) {
-        fc_skip(event,role,va,requested,"capture-budget"); return 0;
+    if (fc_bytes >= FC_TOTAL_LIMIT || (n > 65536 && fc_bytes >= FC_BULK_LIMIT)) {
+        fc_skip(event, role, va, requested, "capture-budget");
+        return 0;
     }
     void *p = malloc(n);
-    if (!p) { fc_skip(event,role,va,requested,"allocation-failed"); return 0; }
-    bool ok = host ? page_mapping_read(p,va,n) : native_guest_read(dev,va,p,n);
+    if (!p) {
+        fc_skip(event, role, va, requested, "allocation-failed");
+        return 0;
+    }
+    bool ok = host ? page_mapping_read(p, va, n) : native_guest_read(dev, va, p, n);
     uint64_t id = 0;
     if (ok) {
-        if (inspect && inspect_size <= n) memcpy(inspect,p,inspect_size);
-        id = fc_store(event,role,va,requested,p,n);
-        if (id) fc_cache_set(e,va,n,key,id);
-    } else fc_skip(event,role,va,requested,"unreadable");
+        if (inspect && inspect_size <= n)
+            memcpy(inspect, p, inspect_size);
+        id = fc_store(event, role, va, requested, p, n);
+        if (id)
+            fc_cache_set(e, va, n, key, id);
+    } else
+        fc_skip(event, role, va, requested, "unreadable");
     free(p);
     return id;
 }
 static void fc_root(uint64_t event, const char *role, const struct xbox_root_signature *r)
 {
-    if (r) fc_host_blob(event,role,r->bytes,r->size);
+    if (r)
+        fc_host_blob(event, role, r->bytes, r->size);
 }
 static void fc_pipeline(uint64_t event, const void *p)
 {
-    for (unsigned depth=0; p && depth<16; ++depth) {
+    for (unsigned depth = 0; p && depth < 16; ++depth) {
         const struct com_object *o = p;
-        if (!o->name) { fc_skip(event,"pipeline",(uintptr_t)p,0,"unnamed"); return; }
-        fprintf(fc_events,"%llu\tpipeline\t%p\t%s\t%u\n",
-                (unsigned long long)event,p,o->name,depth);
-        if (!strcmp(o->name,"DerivedPipelineStateX")) {
+        if (!o->name) {
+            fc_skip(event, "pipeline", (uintptr_t)p, 0, "unnamed");
+            return;
+        }
+        fprintf(fc_events, "%llu\tpipeline\t%p\t%s\t%u\n",
+                (unsigned long long)event, p, o->name, depth);
+        if (!strcmp(o->name, "DerivedPipelineStateX")) {
             const struct xbox_derived_pipeline_state *d = p;
-            fc_host_blob(event,"derived-records",d->records,
-                         (size_t)d->record_count*sizeof(*d->records));
+            fc_host_blob(event, "derived-records", d->records,
+                         (size_t)d->record_count * sizeof(*d->records));
             p = d->original;
             continue;
         }
         const struct compute_pipeline_part *parts = NULL;
         unsigned count = 0;
-        if (!strcmp(o->name,"ComputePipelineStateX")) {
+        if (!strcmp(o->name, "ComputePipelineStateX")) {
             const struct xbox_compute_pipeline_state *q = p;
-            parts=q->parts; count=4; fc_root(event,"pso-root",q->root_signature);
-        } else if (!strcmp(o->name,"GraphicsPipelineStateX")) {
+            parts = q->parts;
+            count = 4;
+            fc_root(event, "pso-root", q->root_signature);
+        } else if (!strcmp(o->name, "GraphicsPipelineStateX")) {
             const struct xbox_graphics_pipeline_state *q = p;
-            parts=q->parts; count=6; fc_root(event,"pso-root",q->root_signature);
+            parts = q->parts;
+            count = 6;
+            fc_root(event, "pso-root", q->root_signature);
         }
-        if (!parts) { fc_skip(event,"pipeline",(uintptr_t)p,0,"original-parts-not-retained"); return; }
-        for (unsigned i=0;i<count;++i) {
-            char role[32]; snprintf(role,sizeof(role),"pipeline-part-%u",i);
-            fc_host_blob(event,role,parts[i].data,parts[i].size);
+        if (!parts) {
+            fc_skip(event, "pipeline", (uintptr_t)p, 0, "original-parts-not-retained");
+            return;
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            char role[32];
+            snprintf(role, sizeof(role), "pipeline-part-%u", i);
+            fc_host_blob(event, role, parts[i].data, parts[i].size);
         }
         return;
     }
 }
 static void fc_resource_manifest(uint64_t event, struct xbox_device *dev)
 {
-    uint64_t key=(uintptr_t)dev;
-    uint64_t version=1+((uint64_t)fc_phase<<56);
-    struct fc_cache_entry *e=fc_cache_find(fc_object_cache,key,0,version);
-    if (e && e->id) return;
-    fc_cache_set(e,key,0,version,1);
+    uint64_t key = (uintptr_t)dev;
+    uint64_t version = 1 + ((uint64_t)fc_phase << 56);
+    struct fc_cache_entry *e = fc_cache_find(fc_object_cache, key, 0, version);
+    if (e && e->id)
+        return;
+    fc_cache_set(e, key, 0, version, 1);
     pthread_rwlock_rdlock(&page_mapping_lock);
-    if (dev->mapping_capacity) fc_host_blob(event,"mapping-table-baseline",dev->mappings,
-                                            dev->mapping_capacity*sizeof(*dev->mappings));
+    if (dev->mapping_capacity)
+        fc_host_blob(event, "mapping-table-baseline", dev->mappings,
+                     dev->mapping_capacity * sizeof(*dev->mappings));
     pthread_rwlock_unlock(&page_mapping_lock);
     pthread_mutex_lock(&dev->resource_lock);
-    for (struct xbox_resource *r=dev->resources;r;r=r->resource_next)
-        fprintf(fc_events,"%llu\tresource\t%p\t%p\t%#llx\t%llu\t%u\t%llu\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\n",
-                (unsigned long long)event,(void *)dev,(void *)r,
-                (unsigned long long)r->gpu_address,(unsigned long long)r->owned_size,
-                r->desc.dimension,(unsigned long long)r->desc.width,r->desc.height,
-                (unsigned)r->desc.depth_or_array_size,(unsigned)r->desc.mip_levels,
-                r->desc.format,r->desc.sample_count,r->desc.layout,r->desc.flags,
-                r->initial_state,r->vulkan_image!=NULL);
+    for (struct xbox_resource *r = dev->resources; r; r = r->resource_next)
+        fprintf(fc_events, "%llu\tresource\t%p\t%p\t%#llx\t%llu\t%u\t%llu\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\n",
+                (unsigned long long)event, (void *)dev, (void *)r,
+                (unsigned long long)r->gpu_address, (unsigned long long)r->owned_size,
+                r->desc.dimension, (unsigned long long)r->desc.width, r->desc.height,
+                (unsigned)r->desc.depth_or_array_size, (unsigned)r->desc.mip_levels,
+                r->desc.format, r->desc.sample_count, r->desc.layout, r->desc.flags,
+                r->initial_state, r->vulkan_image != NULL);
     pthread_mutex_unlock(&dev->resource_lock);
 }
 static void fc_texture(uint64_t event, struct xbox_device *dev, const uint32_t w[8])
 {
-    uint64_t va=((uint64_t)(w[1]&255u)<<40)|((uint64_t)w[0]<<8);
-    if (!va) return;
+    uint64_t va = ((uint64_t)(w[1] & 255u) << 40) | ((uint64_t)w[0] << 8);
+    if (!va)
+        return;
     /* Raw CPU backing only if allocation size is known. Render target content
      * in VkImage is deliberately not represented as a guest-memory snapshot. */
-    uint64_t n=0; bool native=false, found=false;
+    uint64_t n = 0;
+    bool native = false, found = false;
     pthread_mutex_lock(&dev->resource_lock);
-    for (struct xbox_resource *r=dev->resources;r;r=r->resource_next)
-        if (r->gpu_address==va && r->desc.dimension!=1) {
-            n=r->owned_size; native=r->vulkan_image!=NULL; found=true; break;
+    for (struct xbox_resource *r = dev->resources; r; r = r->resource_next)
+        if (r->gpu_address == va && r->desc.dimension != 1) {
+            n = r->owned_size;
+            native = r->vulkan_image != NULL;
+            found = true;
+            break;
         }
     pthread_mutex_unlock(&dev->resource_lock);
-    if (native) { fc_skip(event,"texture-raw",va,n,"native-image-no-readback"); return; }
-    if (!n && w[7]!=NATIVE_RT_SRV_TAG && (w[2]&0x80000000u)) {
-        unsigned width=(((w[2]&0x3fffu)<<2)|(w[1]>>30))+1;
-        unsigned height=((w[2]>>14)&0x3fffu)+1;
-        unsigned mode=(w[3]>>20)&31u, levels=((w[5]>>4)&15u)+1;
-        unsigned dx=0,b=0,ch=0; bool bc=false;
-        struct guest_texture_level layout;
-        if (native_format((w[1]>>20)&511u,&dx,&b,&ch,&bc) &&
-            guest_texture_level_layout(width,height,levels,0,mode,b,bc,(w[4]&0x1fffu)+1,&layout))
-            n=layout.offset+layout.footprint;
+    if (native) {
+        fc_skip(event, "texture-raw", va, n, "native-image-no-readback");
+        return;
     }
-    if (n) fc_memory(event,"texture-raw",dev,va,n,FC_BLOB_LIMIT,false,true,NULL,0);
-    else fc_skip(event,"texture-raw",va,n,found?"unknown-allocation-size":"unregistered-or-unsupported-layout");
+    if (!n && w[7] != NATIVE_RT_SRV_TAG && (w[2] & 0x80000000u)) {
+        unsigned width = (((w[2] & 0x3fffu) << 2) | (w[1] >> 30)) + 1;
+        unsigned height = ((w[2] >> 14) & 0x3fffu) + 1;
+        unsigned mode = (w[3] >> 20) & 31u, levels = ((w[5] >> 4) & 15u) + 1;
+        unsigned dx = 0, b = 0, ch = 0;
+        bool bc = false;
+        struct guest_texture_level layout;
+        if (native_format((w[1] >> 20) & 511u, &dx, &b, &ch, &bc) &&
+            guest_texture_level_layout(width, height, levels, 0, mode, b, bc, (w[4] & 0x1fffu) + 1, &layout))
+            n = layout.offset + layout.footprint;
+    }
+    if (n)
+        fc_memory(event, "texture-raw", dev, va, n, FC_BLOB_LIMIT, false, true, NULL, 0);
+    else
+        fc_skip(event, "texture-raw", va, n, found ? "unknown-allocation-size" : "unregistered-or-unsupported-layout");
 }
 static void fc_descriptor(uint64_t event, const struct xbox_command_list *l,
                           uint64_t handle, const uint32_t w[8], bool follow);
 static void fc_bindless(uint64_t event, const struct xbox_command_list *l, uint32_t index)
 {
-    for (unsigned i=0;i<l->descriptor_heap_count && i<2;++i) {
-        const struct xbox_descriptor_heap *h=l->descriptor_heaps[i];
-        if (!h || h->desc.type!=0 || h->increment_size!=32 || index>=h->desc.num_descriptors ||
-            (uint64_t)index*32+32>h->memory_size) continue;
-        uint64_t handle=(uintptr_t)h->memory+(uint64_t)index*32;
+    for (unsigned i = 0; i < l->descriptor_heap_count && i < 2; ++i) {
+        const struct xbox_descriptor_heap *h = l->descriptor_heaps[i];
+        if (!h || h->desc.type != 0 || h->increment_size != 32 || index >= h->desc.num_descriptors ||
+            (uint64_t)index * 32 + 32 > h->memory_size)
+            continue;
+        uint64_t handle = (uintptr_t)h->memory + (uint64_t)index * 32;
         uint32_t w[8];
-        if (page_mapping_read(w,handle,sizeof(w))) {
+        if (page_mapping_read(w, handle, sizeof(w))) {
             /* Only follow observed buffer descriptors, not arbitrary integer
              * constants that happen to land on an occupied texture slot. */
-            if (w[3]==0x31016facu || w[3]==0x01016facu || w[3]==0x0002403cu) {
-                fc_store(event,"bindless-candidate",handle,sizeof(w),w,sizeof(w));
-                fc_descriptor(event,l,handle,w,false);
+            if (w[3] == 0x31016facu || w[3] == 0x01016facu || w[3] == 0x0002403cu) {
+                fc_store(event, "bindless-candidate", handle, sizeof(w), w, sizeof(w));
+                fc_descriptor(event, l, handle, w, false);
             }
         }
         return;
@@ -15769,348 +16842,433 @@ static void fc_bindless(uint64_t event, const struct xbox_command_list *l, uint3
 static void fc_descriptor(uint64_t event, const struct xbox_command_list *l,
                           uint64_t handle, const uint32_t w[8], bool follow)
 {
-    struct xbox_device *dev=(void *)l->base.parent;
-    if ((w[3]>>28)==9) { fc_texture(event,dev,w); return; }
-    uint64_t va=w[0]|((uint64_t)(w[1]&65535u)<<32), n=0;
-    unsigned stride=(w[1]>>16)&0x3fffu;
+    struct xbox_device *dev = (void *)l->base.parent;
+    if ((w[3] >> 28) == 9) {
+        fc_texture(event, dev, w);
+        return;
+    }
+    uint64_t va = w[0] | ((uint64_t)(w[1] & 65535u) << 32), n = 0;
+    unsigned stride = (w[1] >> 16) & 0x3fffu;
     struct shader_dump_buffer_view view;
-    if (w[3]==0x0002403cu) n=(uint64_t)w[2]*(stride?stride:1);
-    else if (w[3]==0x31016facu) n=(uint64_t)w[2]*(stride?stride:1);
-    else if (w[3]==0x01016facu && stride) n=(uint64_t)w[2]*stride;
-    else if (shader_dump_gfx10_buffer_view((const uint8_t *)w,32,&view)) n=view.span;
-    if (!va || !n) return;
-    fprintf(fc_events,"%llu\tview\t%#llx\t%#llx\t%llu\t%#x\t%u\t%u\n",
-            (unsigned long long)event,(unsigned long long)handle,(unsigned long long)va,
-            (unsigned long long)n,w[3],stride,w[2]);
+    if (w[3] == 0x0002403cu)
+        n = (uint64_t)w[2] * (stride ? stride : 1);
+    else if (w[3] == 0x31016facu)
+        n = (uint64_t)w[2] * (stride ? stride : 1);
+    else if (w[3] == 0x01016facu && stride)
+        n = (uint64_t)w[2] * stride;
+    else if (shader_dump_gfx10_buffer_view((const uint8_t *)w, 32, &view))
+        n = view.span;
+    if (!va || !n)
+        return;
+    fprintf(fc_events, "%llu\tview\t%#llx\t%#llx\t%llu\t%#x\t%u\t%u\n",
+            (unsigned long long)event, (unsigned long long)handle, (unsigned long long)va,
+            (unsigned long long)n, w[3], stride, w[2]);
     uint32_t cb[24];
-    bool cb_follow=follow && w[3]==0x0002403cu && n>=sizeof(cb) && n<=65536;
-    bool batch=follow && w[3]==0x01016facu && stride==176 && w[2]>=1 && w[2]<=6144;
+    bool cb_follow = follow && w[3] == 0x0002403cu && n >= sizeof(cb) && n <= 65536;
+    bool batch = follow && w[3] == 0x01016facu && stride == 176 && w[2] >= 1 && w[2] <= 6144;
     /* Batch records are copied separately so the candidate scan sees the same
      * bytes stored in the blob, rather than a later CPU update. */
     if (batch) {
-        uint64_t batch_key=2+((uint64_t)fc_phase<<56);
-        struct fc_cache_entry *e=fc_cache_find(fc_object_cache,va,(uintptr_t)dev,batch_key);
+        uint64_t batch_key = 2 + ((uint64_t)fc_phase << 56);
+        struct fc_cache_entry *e = fc_cache_find(fc_object_cache, va, (uintptr_t)dev, batch_key);
         if (e && e->id) {
-            fc_memory(event,"job-table",dev,va,n,FC_BLOB_LIMIT,false,true,NULL,0);
+            fc_memory(event, "job-table", dev, va, n, FC_BLOB_LIMIT, false, true, NULL, 0);
             return;
         }
-        if (fc_bytes>=FC_BULK_LIMIT) { fc_skip(event,"job-table",va,n,"capture-budget"); return; }
-        uint32_t *jobs=malloc((size_t)n);
-        if (jobs && native_guest_read(dev,va,jobs,(size_t)n)) {
-            uint64_t id=fc_store(event,"job-table",va,n,jobs,(size_t)n);
-            uint64_t range_key=(uintptr_t)dev ^ ((uint64_t)fc_phase<<56);
-            fc_cache_set(fc_cache_find(fc_range_cache,va,n,range_key),va,n,range_key,id);
-            fc_cache_set(e,va,(uintptr_t)dev,batch_key,id);
-            for (unsigned j=0;j<w[2];++j) {
-                const uint32_t *row=jobs+j*44;
-                if (row[17] && row[17]<1000000u) fc_bindless(event,l,row[18]);
+        if (fc_bytes >= FC_BULK_LIMIT) {
+            fc_skip(event, "job-table", va, n, "capture-budget");
+            return;
+        }
+        uint32_t *jobs = malloc((size_t)n);
+        if (jobs && native_guest_read(dev, va, jobs, (size_t)n)) {
+            uint64_t id = fc_store(event, "job-table", va, n, jobs, (size_t)n);
+            uint64_t range_key = (uintptr_t)dev ^ ((uint64_t)fc_phase << 56);
+            fc_cache_set(fc_cache_find(fc_range_cache, va, n, range_key), va, n, range_key, id);
+            fc_cache_set(e, va, (uintptr_t)dev, batch_key, id);
+            for (unsigned j = 0; j < w[2]; ++j) {
+                const uint32_t *row = jobs + j * 44;
+                if (row[17] && row[17] < 1000000u)
+                    fc_bindless(event, l, row[18]);
             }
-        } else fc_skip(event,"job-table",va,n,"unreadable-or-allocation");
+        } else
+            fc_skip(event, "job-table", va, n, "unreadable-or-allocation");
         free(jobs);
         return;
     }
-    uint64_t id=fc_memory(event,w[3]==0x0002403cu?"cbv":"buffer",dev,va,n,FC_BLOB_LIMIT,
-                          false,n>65536,cb_follow?cb:NULL,cb_follow?sizeof(cb):0);
-    if (id && cb_follow && cb[14] && cb[14]<1000000u) {
+    uint64_t id = fc_memory(event, w[3] == 0x0002403cu ? "cbv" : "buffer", dev, va, n, FC_BLOB_LIMIT,
+                            false, n > 65536, cb_follow ? cb : NULL, cb_follow ? sizeof(cb) : 0);
+    if (id && cb_follow && cb[14] && cb[14] < 1000000u) {
         /* The observed direct animation ABI: source/remap/output candidates.
          * Label as candidates; not every constant buffer uses this ABI. */
-        for (unsigned i=16;i<=18;++i) fc_bindless(event,l,cb[i]);
+        for (unsigned i = 16; i <= 18; ++i)
+            fc_bindless(event, l, cb[i]);
     }
 }
 static void fc_tables(uint64_t event, const struct xbox_command_list *l,
                       const struct discovery_root_binding *roots,
                       const struct xbox_root_signature *sig)
 {
-    struct xbox_device *dev=(void *)l->base.parent;
-    for (unsigned i=0;i<l->descriptor_heap_count && i<2;++i) {
-        const struct xbox_descriptor_heap *h=l->descriptor_heaps[i];
-        if (!h) continue;
-        fprintf(fc_events,"%llu\theap\t%u\t%p\t%u\t%p\t%zu\t%u\t%u\n",
-                (unsigned long long)event,i,(const void *)h,h->desc.type,h->memory,
-                h->memory_size,h->desc.num_descriptors,h->increment_size);
-        fc_memory(event,"heap-first-version",dev,(uintptr_t)h->memory,h->memory_size,
-                  FC_HEAP_LIMIT,true,true,NULL,0);
+    struct xbox_device *dev = (void *)l->base.parent;
+    for (unsigned i = 0; i < l->descriptor_heap_count && i < 2; ++i) {
+        const struct xbox_descriptor_heap *h = l->descriptor_heaps[i];
+        if (!h)
+            continue;
+        fprintf(fc_events, "%llu\theap\t%u\t%p\t%u\t%p\t%zu\t%u\t%u\n",
+                (unsigned long long)event, i, (const void *)h, h->desc.type, h->memory,
+                h->memory_size, h->desc.num_descriptors, h->increment_size);
+        fc_memory(event, "heap-first-version", dev, (uintptr_t)h->memory, h->memory_size,
+                  FC_HEAP_LIMIT, true, true, NULL, 0);
     }
-    for (unsigned i=0;i<DISCOVERY_ROOT_SLOTS;++i) {
-        const struct discovery_root_binding *r=roots+i;
-        if (!r->kind) continue;
-        char role[40]; snprintf(role,sizeof(role),"root-%u",i);
-        fprintf(fc_events,"%llu\troot\t%u\t%u\t%#llx\t%#llx\n",
-                (unsigned long long)event,i,(unsigned)r->kind,
-                (unsigned long long)r->address,(unsigned long long)r->constant_mask);
-        if (r->kind==DISCOVERY_ROOT_CONSTANTS) {
-            fc_host_blob(event,role,r->constants,sizeof(r->constants)); continue;
-        }
-        if (r->kind!=DISCOVERY_ROOT_TABLE) {
-            fc_memory(event,role,dev,r->address,256,256,false,false,NULL,0);
+    for (unsigned i = 0; i < DISCOVERY_ROOT_SLOTS; ++i) {
+        const struct discovery_root_binding *r = roots + i;
+        if (!r->kind)
+            continue;
+        char role[40];
+        snprintf(role, sizeof(role), "root-%u", i);
+        fprintf(fc_events, "%llu\troot\t%u\t%u\t%#llx\t%#llx\n",
+                (unsigned long long)event, i, (unsigned)r->kind,
+                (unsigned long long)r->address, (unsigned long long)r->constant_mask);
+        if (r->kind == DISCOVERY_ROOT_CONSTANTS) {
+            fc_host_blob(event, role, r->constants, sizeof(r->constants));
             continue;
         }
-        const struct xbox_descriptor_heap *heap=NULL;
-        for (unsigned j=0;j<l->descriptor_heap_count && j<2;++j) {
-            const struct xbox_descriptor_heap *h=l->descriptor_heaps[j];
-            if (h && h->memory && h->increment_size && r->address>=(uintptr_t)h->memory &&
-                r->address-(uintptr_t)h->memory<h->memory_size) { heap=h; break; }
+        if (r->kind != DISCOVERY_ROOT_TABLE) {
+            fc_memory(event, role, dev, r->address, 256, 256, false, false, NULL, 0);
+            continue;
         }
-        if (!heap) { fc_skip(event,role,r->address,0,"table-not-in-bound-heap"); continue; }
-        uint64_t span=0;
-        bool verified=shader_dump_mesh_root_table_span(sig,i,&span);
-        uint64_t avail=(heap->memory_size-(r->address-(uintptr_t)heap->memory))/heap->increment_size;
-        uint64_t slots=verified && span<avail?span:avail;
-        uint64_t requested=slots*heap->increment_size;
-        uint32_t words[FC_TABLE_SLOTS*8];
-        size_t limit=FC_TABLE_SLOTS*(size_t)heap->increment_size;
-        if (limit>sizeof(words)) limit=sizeof(words);
-        size_t bytes=requested<limit?(size_t)requested:limit;
-        if (!bytes) continue;
-        if (!fc_memory(event,role,dev,r->address,requested,limit,true,false,words,bytes)) continue;
-        if (!verified) fprintf(fc_events,"%llu\ttable-span-unknown\t%u\n",(unsigned long long)event,i);
-        if (heap->desc.type==0 && heap->increment_size==32)
-            for (size_t off=0;off+32<=bytes;off+=32)
-                fc_descriptor(event,l,r->address+off,words+off/4,true);
+        const struct xbox_descriptor_heap *heap = NULL;
+        for (unsigned j = 0; j < l->descriptor_heap_count && j < 2; ++j) {
+            const struct xbox_descriptor_heap *h = l->descriptor_heaps[j];
+            if (h && h->memory && h->increment_size && r->address >= (uintptr_t)h->memory &&
+                r->address - (uintptr_t)h->memory < h->memory_size) {
+                heap = h;
+                break;
+            }
+        }
+        if (!heap) {
+            fc_skip(event, role, r->address, 0, "table-not-in-bound-heap");
+            continue;
+        }
+        uint64_t span = 0;
+        bool verified = shader_dump_mesh_root_table_span(sig, i, &span);
+        uint64_t avail = (heap->memory_size - (r->address - (uintptr_t)heap->memory)) / heap->increment_size;
+        uint64_t slots = verified && span < avail ? span : avail;
+        uint64_t requested = slots * heap->increment_size;
+        uint32_t words[FC_TABLE_SLOTS * 8];
+        size_t limit = FC_TABLE_SLOTS * (size_t)heap->increment_size;
+        if (limit > sizeof(words))
+            limit = sizeof(words);
+        size_t bytes = requested < limit ? (size_t)requested : limit;
+        if (!bytes)
+            continue;
+        if (!fc_memory(event, role, dev, r->address, requested, limit, true, false, words, bytes))
+            continue;
+        if (!verified)
+            fprintf(fc_events, "%llu\ttable-span-unknown\t%u\n", (unsigned long long)event, i);
+        if (heap->desc.type == 0 && heap->increment_size == 32)
+            for (size_t off = 0; off + 32 <= bytes; off += 32)
+                fc_descriptor(event, l, r->address + off, words + off / 4, true);
     }
 }
 static uint64_t fc_new_event(struct xbox_command_list *l, const char *kind)
 {
     if (!l->capture_id) {
-        l->capture_id=++fc_list_serial;
-        fprintf(fc_events,"%llu\tlist-begin\t%llu\t%p\tpartial\n",
-                (unsigned long long)++fc_serial,(unsigned long long)l->capture_id,(void *)l);
+        l->capture_id = ++fc_list_serial;
+        fprintf(fc_events, "%llu\tlist-begin\t%llu\t%p\tpartial\n",
+                (unsigned long long)++fc_serial, (unsigned long long)l->capture_id, (void *)l);
     }
-    uint64_t event=++fc_serial;
+    uint64_t event = ++fc_serial;
     ++l->capture_events;
-    fprintf(fc_events,"%llu\tcommand\t%llu\t%p\t%s\t%zu\n",
-            (unsigned long long)event,(unsigned long long)l->capture_id,(void *)l,kind,l->write_count);
+    fprintf(fc_events, "%llu\tcommand\t%llu\t%p\t%s\t%zu\n",
+            (unsigned long long)event, (unsigned long long)l->capture_id, (void *)l, kind, l->write_count);
     return event;
 }
 static void fc_list_begin(struct xbox_command_list *l)
 {
-    l->capture_id=0; l->capture_events=0;
-    if (!atomic_load_explicit(&fc_active,memory_order_relaxed)) return;
+    l->capture_id = 0;
+    l->capture_events = 0;
+    if (!atomic_load_explicit(&fc_active, memory_order_relaxed))
+        return;
     pthread_mutex_lock(&fc_lock);
-    if (atomic_load_explicit(&fc_active,memory_order_relaxed)) {
-        l->capture_id=++fc_list_serial;
-        fprintf(fc_events,"%llu\tlist-begin\t%llu\t%p\tcomplete-from-reset-or-create\n",
-                (unsigned long long)++fc_serial,(unsigned long long)l->capture_id,(void *)l);
+    if (atomic_load_explicit(&fc_active, memory_order_relaxed)) {
+        l->capture_id = ++fc_list_serial;
+        fprintf(fc_events, "%llu\tlist-begin\t%llu\t%p\tcomplete-from-reset-or-create\n",
+                (unsigned long long)++fc_serial, (unsigned long long)l->capture_id, (void *)l);
     }
     pthread_mutex_unlock(&fc_lock);
 }
 static void fc_draw(struct xbox_command_list *l, const void *caller, const char *kind,
-                    uint32_t x,uint32_t y,uint32_t z,int32_t base_vertex,uint32_t first_instance,
-                    const struct xbox_command_signature *signature,struct xbox_resource *args,
-                    uint64_t arg_offset,struct xbox_resource *counts,uint64_t count_offset)
+                    uint32_t x, uint32_t y, uint32_t z, int32_t base_vertex, uint32_t first_instance,
+                    const struct xbox_command_signature *signature, struct xbox_resource *args,
+                    uint64_t arg_offset, struct xbox_resource *counts, uint64_t count_offset)
 {
-    if (!atomic_load_explicit(&fc_active,memory_order_relaxed)) return;
+    if (!atomic_load_explicit(&fc_active, memory_order_relaxed))
+        return;
     pthread_mutex_lock(&fc_lock);
-    if (!atomic_load_explicit(&fc_active,memory_order_relaxed)) goto out;
-    uint64_t event=fc_new_event(l,kind);
-    const struct discovery_graphics_state *g=&l->graphics;
-    struct xbox_device *dev=(void *)l->base.parent;
-    bool compute=!strcmp(kind,"dispatch_xyz") || (signature && signature->argument.type==2);
-    fprintf(fc_events,"%llu\targuments\t%p\t%p\t%u\t%u\t%u\t%d\t%u\t%u\t%u\n",
-            (unsigned long long)event,caller,l->pipeline_state,x,y,z,base_vertex,first_instance,
-            l->primitive_topology,compute);
-    fc_resource_manifest(event,dev);
-    fc_pipeline(event,l->pipeline_state);
-    fc_root(event,"bound-graphics-root",l->graphics_root_signature);
-    fc_root(event,"bound-compute-root",g->compute_root_signature);
-    fc_tables(event,l,compute?g->compute:g->graphics,
-              compute?g->compute_root_signature:l->graphics_root_signature);
+    if (!atomic_load_explicit(&fc_active, memory_order_relaxed))
+        goto out;
+    uint64_t event = fc_new_event(l, kind);
+    const struct discovery_graphics_state *g = &l->graphics;
+    struct xbox_device *dev = (void *)l->base.parent;
+    bool compute = !strcmp(kind, "dispatch_xyz") || (signature && signature->argument.type == 2);
+    fprintf(fc_events, "%llu\targuments\t%p\t%p\t%u\t%u\t%u\t%d\t%u\t%u\t%u\n",
+            (unsigned long long)event, caller, l->pipeline_state, x, y, z, base_vertex, first_instance,
+            l->primitive_topology, compute);
+    fc_resource_manifest(event, dev);
+    fc_pipeline(event, l->pipeline_state);
+    fc_root(event, "bound-graphics-root", l->graphics_root_signature);
+    fc_root(event, "bound-compute-root", g->compute_root_signature);
+    fc_tables(event, l, compute ? g->compute : g->graphics,
+              compute ? g->compute_root_signature : l->graphics_root_signature);
     {
         /* Record the full discovery state (including all roots, IA, viewport,
          * scissor, target handles, blend, depth and predication). Host pointer
          * values are opaque IDs, not dereferenceable replay pointers. */
-        fc_host_blob(event,"discovery-state",g,sizeof(*g));
-        fprintf(fc_events,"%llu\tlist-state\t%u\t%u\t%u\t%u\t%u\t%#llx\n",
-                (unsigned long long)event,l->desc.type,l->shading_rate,l->shading_rate_combiners[0],
-                l->shading_rate_combiners[1],(unsigned)l->slot_75_enabled,(unsigned long long)l->compute_unit_mask);
+        fc_host_blob(event, "discovery-state", g, sizeof(*g));
+        fprintf(fc_events, "%llu\tlist-state\t%u\t%u\t%u\t%u\t%u\t%#llx\n",
+                (unsigned long long)event, l->desc.type, l->shading_rate, l->shading_rate_combiners[0],
+                l->shading_rate_combiners[1], (unsigned)l->slot_75_enabled, (unsigned long long)l->compute_unit_mask);
     }
     if (!compute) {
-        for (unsigned i=0;i<DISCOVERY_VERTEX_SLOTS;++i) {
-            const struct discovery_buffer_view *v=g->vertex_buffers+i;
-            if (v->address && v->size) fc_memory(event,"ia-vertex",dev,v->address,v->size,
-                                                FC_BLOB_LIMIT,false,true,NULL,0);
+        for (unsigned i = 0; i < DISCOVERY_VERTEX_SLOTS; ++i) {
+            const struct discovery_buffer_view *v = g->vertex_buffers + i;
+            if (v->address && v->size)
+                fc_memory(event, "ia-vertex", dev, v->address, v->size,
+                          FC_BLOB_LIMIT, false, true, NULL, 0);
         }
         if (g->has_index_buffer && g->index_buffer.address && g->index_buffer.size)
-            fc_memory(event,"ia-index",dev,g->index_buffer.address,g->index_buffer.size,
-                      FC_BLOB_LIMIT,false,true,NULL,0);
-        for (unsigned i=0;i<g->render_target_count && i<DISCOVERY_RENDER_TARGETS;++i)
-            fc_memory(event,"rtv",dev,g->render_targets[i],32,32,true,false,NULL,0);
-        if (g->depth_target) fc_memory(event,"dsv",dev,g->depth_target,32,32,true,false,NULL,0);
+            fc_memory(event, "ia-index", dev, g->index_buffer.address, g->index_buffer.size,
+                      FC_BLOB_LIMIT, false, true, NULL, 0);
+        for (unsigned i = 0; i < g->render_target_count && i < DISCOVERY_RENDER_TARGETS; ++i)
+            fc_memory(event, "rtv", dev, g->render_targets[i], 32, 32, true, false, NULL, 0);
+        if (g->depth_target)
+            fc_memory(event, "dsv", dev, g->depth_target, 32, 32, true, false, NULL, 0);
     }
     if (g->predicate_buffer)
-        fprintf(fc_events,"%llu\tpredicate\t%p\t%llu\t%u\n",
-                (unsigned long long)event,(void *)g->predicate_buffer,
-                (unsigned long long)g->predicate_offset,g->predicate_operation);
+        fprintf(fc_events, "%llu\tpredicate\t%p\t%llu\t%u\n",
+                (unsigned long long)event, (void *)g->predicate_buffer,
+                (unsigned long long)g->predicate_offset, g->predicate_operation);
     if (signature || args || counts) {
-        fprintf(fc_events,"%llu\tindirect\t%p\t%u\t%u\t%p\t%#llx\t%llu\t%p\t%#llx\t%llu\n",
-                (unsigned long long)event,(const void *)signature,signature?signature->argument.type:UINT32_MAX,
-                signature?signature->byte_stride:0,(void *)args,
-                (unsigned long long)(args?args->gpu_address:0),(unsigned long long)arg_offset,(void *)counts,
-                (unsigned long long)(counts?counts->gpu_address:0),(unsigned long long)count_offset);
-        if (signature) fc_host_blob(event,"indirect-signature",&signature->argument,sizeof(signature->argument));
-        if (args && signature && args->desc.dimension==1 && arg_offset<=args->desc.width) {
-            uint64_t n=(uint64_t)x*signature->byte_stride;
-            if (n>args->desc.width-arg_offset) n=args->desc.width-arg_offset;
-            if (n) fc_memory(event,"indirect-args-cpu-visible",dev,args->gpu_address+arg_offset,n,
-                             FC_BLOB_LIMIT,false,false,NULL,0);
+        fprintf(fc_events, "%llu\tindirect\t%p\t%u\t%u\t%p\t%#llx\t%llu\t%p\t%#llx\t%llu\n",
+                (unsigned long long)event, (const void *)signature, signature ? signature->argument.type : UINT32_MAX,
+                signature ? signature->byte_stride : 0, (void *)args,
+                (unsigned long long)(args ? args->gpu_address : 0), (unsigned long long)arg_offset, (void *)counts,
+                (unsigned long long)(counts ? counts->gpu_address : 0), (unsigned long long)count_offset);
+        if (signature)
+            fc_host_blob(event, "indirect-signature", &signature->argument, sizeof(signature->argument));
+        if (args && signature && args->desc.dimension == 1 && arg_offset <= args->desc.width) {
+            uint64_t n = (uint64_t)x * signature->byte_stride;
+            if (n > args->desc.width - arg_offset)
+                n = args->desc.width - arg_offset;
+            if (n)
+                fc_memory(event, "indirect-args-cpu-visible", dev, args->gpu_address + arg_offset, n,
+                          FC_BLOB_LIMIT, false, false, NULL, 0);
         }
-        if (counts && counts->desc.dimension==1 && count_offset<=counts->desc.width &&
-            counts->desc.width-count_offset>=4)
-            fc_memory(event,"indirect-count-cpu-visible",dev,counts->gpu_address+count_offset,4,4,
-                      false,false,NULL,0);
+        if (counts && counts->desc.dimension == 1 && count_offset <= counts->desc.width &&
+            counts->desc.width - count_offset >= 4)
+            fc_memory(event, "indirect-count-cpu-visible", dev, counts->gpu_address + count_offset, 4, 4,
+                      false, false, NULL, 0);
     }
 out:
     pthread_mutex_unlock(&fc_lock);
 }
-static void fc_aux(struct xbox_command_list *l,const char *kind,const void *data,size_t size,
-                   uint64_t a,uint64_t b,uint64_t c)
+static void fc_aux(struct xbox_command_list *l, const char *kind, const void *data, size_t size,
+                   uint64_t a, uint64_t b, uint64_t c)
 {
-    if (!atomic_load_explicit(&fc_active,memory_order_relaxed)) return;
+    if (!atomic_load_explicit(&fc_active, memory_order_relaxed))
+        return;
     pthread_mutex_lock(&fc_lock);
-    if (atomic_load_explicit(&fc_active,memory_order_relaxed)) {
-        uint64_t event=fc_new_event(l,kind);
-        fprintf(fc_events,"%llu\taux\t%#llx\t%#llx\t%#llx\n",
-                (unsigned long long)event,(unsigned long long)a,(unsigned long long)b,(unsigned long long)c);
-        if (data && size) fc_memory(event,kind,(void *)l->base.parent,(uintptr_t)data,size,
-                                    FC_BLOB_LIMIT,true,false,NULL,0);
-        if (!strcmp(kind,"memory-op") && size==sizeof(struct deferred_gpu_write)) {
-            const struct deferred_gpu_write *op=data;
-            if (op && op->bulk_kind==1 && op->source && op->size)
-                fc_memory(event,"copy-source-cpu-visible",(void *)l->base.parent,op->source,
-                          op->size,FC_BLOB_LIMIT,false,true,NULL,0);
+    if (atomic_load_explicit(&fc_active, memory_order_relaxed)) {
+        uint64_t event = fc_new_event(l, kind);
+        fprintf(fc_events, "%llu\taux\t%#llx\t%#llx\t%#llx\n",
+                (unsigned long long)event, (unsigned long long)a, (unsigned long long)b, (unsigned long long)c);
+        if (data && size)
+            fc_memory(event, kind, (void *)l->base.parent, (uintptr_t)data, size,
+                      FC_BLOB_LIMIT, true, false, NULL, 0);
+        if (!strcmp(kind, "memory-op") && size == sizeof(struct deferred_gpu_write)) {
+            const struct deferred_gpu_write *op = data;
+            if (op && op->bulk_kind == 1 && op->source && op->size)
+                fc_memory(event, "copy-source-cpu-visible", (void *)l->base.parent, op->source,
+                          op->size, FC_BLOB_LIMIT, false, true, NULL, 0);
         }
     }
     pthread_mutex_unlock(&fc_lock);
 }
-static void fc_snapshot_list(struct queue_submission_list *dst,const struct xbox_command_list *src)
+static void fc_snapshot_list(struct queue_submission_list *dst, const struct xbox_command_list *src)
 {
-    if (!atomic_load_explicit(&fc_active,memory_order_relaxed)) return;
+    if (!atomic_load_explicit(&fc_active, memory_order_relaxed))
+        return;
     /* Same caller owns the source list; never retain it for the worker. */
-    dst->capture_id=src->capture_id; dst->capture_events=src->capture_events;
+    dst->capture_id = src->capture_id;
+    dst->capture_events = src->capture_events;
 }
 static void fc_close(void)
 {
-    if (fc_finished || !fc_started || fc_phase<3 || fc_pending) return;
-    fprintf(fc_events,"%llu\tend\tbytes=%llu\tskips=%llu\n",(unsigned long long)++fc_serial,
-            (unsigned long long)fc_bytes,(unsigned long long)fc_skips);
-    bool ok=!ferror(fc_events)&&!ferror(fc_refs)&&!ferror(fc_index)&&!ferror(fc_blobs);
-    if (fclose(fc_events)) ok=false;
-    if (fclose(fc_refs)) ok=false;
-    if (fclose(fc_index)) ok=false;
-    if (fclose(fc_blobs)) ok=false;
-    fc_events=fc_refs=fc_index=fc_blobs=NULL;
-    free(fc_blob_cache); free(fc_range_cache); free(fc_object_cache);
-    fc_blob_cache=fc_range_cache=fc_object_cache=NULL;
-    fc_finished=true;
-    char path[320]; snprintf(path,sizeof(path),"%s/%s",fc_dir,ok?"complete.marker":"io-error.marker");
-    FILE *f=fopen(path,"w"); if(f) fclose(f);
-    fprintf(stderr,"[frame capture] %s: %s (%llu skipped reads/limits)\n",ok?"finished":"I/O error",fc_dir,
-            (unsigned long long)fc_skips);
+    if (fc_finished || !fc_started || fc_phase < 3 || fc_pending)
+        return;
+    fprintf(fc_events, "%llu\tend\tbytes=%llu\tskips=%llu\n", (unsigned long long)++fc_serial,
+            (unsigned long long)fc_bytes, (unsigned long long)fc_skips);
+    bool ok = !ferror(fc_events) && !ferror(fc_refs) && !ferror(fc_index) && !ferror(fc_blobs);
+    if (fclose(fc_events))
+        ok = false;
+    if (fclose(fc_refs))
+        ok = false;
+    if (fclose(fc_index))
+        ok = false;
+    if (fclose(fc_blobs))
+        ok = false;
+    fc_events = fc_refs = fc_index = fc_blobs = NULL;
+    free(fc_blob_cache);
+    free(fc_range_cache);
+    free(fc_object_cache);
+    fc_blob_cache = fc_range_cache = fc_object_cache = NULL;
+    fc_finished = true;
+    char path[320];
+    snprintf(path, sizeof(path), "%s/%s", fc_dir, ok ? "complete.marker" : "io-error.marker");
+    FILE *f = fopen(path, "w");
+    if (f)
+        fclose(f);
+    if (ok)
+        log_info("[frame capture] finished: %s (%llu skipped reads/limits)", fc_dir, (unsigned long long)fc_skips);
+    else
+        log_err("[frame capture] I/O error: %s (%llu skipped reads/limits)", fc_dir, (unsigned long long)fc_skips);
 }
 static bool fc_open(void)
 {
     /* No mkdir or file creation in the loader directory. The request file
      * is created externally under ../tmp and consumed once per process. */
-    if (access("../tmp/frame_capture.request",F_OK)) return false;
-    snprintf(fc_dir,sizeof(fc_dir),"../tmp/frame_capture-XXXXXX");
-    if (!mkdtemp(fc_dir)) { perror("[frame capture] mkdtemp"); return false; }
-    fc_started=true;
+    if (access("../tmp/frame_capture.request", F_OK))
+        return false;
+    snprintf(fc_dir, sizeof(fc_dir), "../tmp/frame_capture-XXXXXX");
+    if (!mkdtemp(fc_dir)) {
+        log_err("[frame capture] mkdtemp: %s", strerror(errno));
+        return false;
+    }
+    fc_started = true;
     unlink("../tmp/frame_capture.request");
     char path[320];
-#define FC_OPEN_FILE(member,name,mode) do { snprintf(path,sizeof(path),"%s/%s",fc_dir,name); member=fopen(path,mode); } while(0)
-    FC_OPEN_FILE(fc_events,"events.tsv","w");
-    FC_OPEN_FILE(fc_refs,"references.tsv","w");
-    FC_OPEN_FILE(fc_index,"blobs.tsv","w");
-    FC_OPEN_FILE(fc_blobs,"blobs.bin","wb");
+#define FC_OPEN_FILE(member, name, mode)                     \
+    do {                                                     \
+        snprintf(path, sizeof(path), "%s/%s", fc_dir, name); \
+        member = fopen(path, mode);                          \
+    } while (0)
+    FC_OPEN_FILE(fc_events, "events.tsv", "w");
+    FC_OPEN_FILE(fc_refs, "references.tsv", "w");
+    FC_OPEN_FILE(fc_index, "blobs.tsv", "w");
+    FC_OPEN_FILE(fc_blobs, "blobs.bin", "wb");
 #undef FC_OPEN_FILE
-    fc_blob_cache=calloc(FC_CACHE_SIZE,sizeof(*fc_blob_cache));
-    fc_range_cache=calloc(FC_CACHE_SIZE,sizeof(*fc_range_cache));
-    fc_object_cache=calloc(FC_CACHE_SIZE,sizeof(*fc_object_cache));
-    if (!fc_events||!fc_refs||!fc_index||!fc_blobs||!fc_blob_cache||!fc_range_cache||!fc_object_cache) {
-        if(fc_events) fclose(fc_events);
-        if(fc_refs) fclose(fc_refs);
-        if(fc_index) fclose(fc_index);
-        if(fc_blobs) fclose(fc_blobs);
-        free(fc_blob_cache);free(fc_range_cache);free(fc_object_cache);
-        fc_finished=true; fprintf(stderr,"[frame capture] initialization failed: %s\n",fc_dir); return false;
+    fc_blob_cache = calloc(FC_CACHE_SIZE, sizeof(*fc_blob_cache));
+    fc_range_cache = calloc(FC_CACHE_SIZE, sizeof(*fc_range_cache));
+    fc_object_cache = calloc(FC_CACHE_SIZE, sizeof(*fc_object_cache));
+    if (!fc_events || !fc_refs || !fc_index || !fc_blobs || !fc_blob_cache || !fc_range_cache || !fc_object_cache) {
+        if (fc_events)
+            fclose(fc_events);
+        if (fc_refs)
+            fclose(fc_refs);
+        if (fc_index)
+            fclose(fc_index);
+        if (fc_blobs)
+            fclose(fc_blobs);
+        free(fc_blob_cache);
+        free(fc_range_cache);
+        free(fc_object_cache);
+        fc_finished = true;
+        log_err("[frame capture] initialization failed: %s", fc_dir);
+        return false;
     }
-    setvbuf(fc_events,NULL,_IOFBF,256*1024);setvbuf(fc_refs,NULL,_IOFBF,256*1024);
-    setvbuf(fc_blobs,NULL,_IOFBF,1024*1024);
-    fputs("event\trole\taddress\trequested_bytes\tcaptured_bytes\tblob_id\tstatus\n",fc_refs);
-    fputs("blob_id\toffset\tbytes\tfnv1a64\n",fc_index);
-    fputs("# guest-frame-capture-v1; recording-time CPU-visible resources; not GPU readback\n",fc_events);
-    fprintf(fc_events,"# ABI discovery_state=%zu root_binding=%zu graphics_roots=%zu compute_roots=%zu viewports=%zu scissors=%zu vb=%zu ib=%zu render_targets=%zu memory_op=%zu\n",
-            sizeof(struct discovery_graphics_state),sizeof(struct discovery_root_binding),
-            offsetof(struct discovery_graphics_state,graphics),offsetof(struct discovery_graphics_state,compute),
-            offsetof(struct discovery_graphics_state,viewports),offsetof(struct discovery_graphics_state,scissors),
-            offsetof(struct discovery_graphics_state,vertex_buffers),offsetof(struct discovery_graphics_state,index_buffer),
-            offsetof(struct discovery_graphics_state,render_targets),sizeof(struct deferred_gpu_write));
-    fc_phase=1;
-    atomic_store_explicit(&fc_active,true,memory_order_relaxed);
-    fprintf(stderr,"[frame capture] started: %s\n",fc_dir);
+    setvbuf(fc_events, NULL, _IOFBF, 256 * 1024);
+    setvbuf(fc_refs, NULL, _IOFBF, 256 * 1024);
+    setvbuf(fc_blobs, NULL, _IOFBF, 1024 * 1024);
+    fputs("event\trole\taddress\trequested_bytes\tcaptured_bytes\tblob_id\tstatus\n", fc_refs);
+    fputs("blob_id\toffset\tbytes\tfnv1a64\n", fc_index);
+    fputs("# guest-frame-capture-v1; recording-time CPU-visible resources; not GPU readback\n", fc_events);
+    fprintf(fc_events, "# ABI discovery_state=%zu root_binding=%zu graphics_roots=%zu compute_roots=%zu viewports=%zu scissors=%zu vb=%zu ib=%zu render_targets=%zu memory_op=%zu\n",
+            sizeof(struct discovery_graphics_state), sizeof(struct discovery_root_binding),
+            offsetof(struct discovery_graphics_state, graphics), offsetof(struct discovery_graphics_state, compute),
+            offsetof(struct discovery_graphics_state, viewports), offsetof(struct discovery_graphics_state, scissors),
+            offsetof(struct discovery_graphics_state, vertex_buffers), offsetof(struct discovery_graphics_state, index_buffer),
+            offsetof(struct discovery_graphics_state, render_targets), sizeof(struct deferred_gpu_write));
+    fc_phase = 1;
+    atomic_store_explicit(&fc_active, true, memory_order_relaxed);
+    log_info("[frame capture] started: %s", fc_dir);
     return true;
 }
 /* Called only after enqueue capacity validation, while work_lock is held.
  * Enqueue serial is an observation of CPU submission order, NOT a global
  * total order of execution on multiple independent GPU queues. */
-static void fc_enqueue(struct xbox_command_queue *q,struct queue_job *job)
+static void fc_enqueue(struct xbox_command_queue *q, struct queue_job *job)
 {
-    if (!atomic_load_explicit(&fc_active,memory_order_relaxed) &&
-        (job->kind!=QUEUE_JOB_PRESENT || !job->has_plane || !job->present_address)) return;
+    if (!atomic_load_explicit(&fc_active, memory_order_relaxed) &&
+        (job->kind != QUEUE_JOB_PRESENT || !job->has_plane || !job->present_address))
+        return;
     pthread_mutex_lock(&fc_lock);
-    if (fc_finished) goto out;
-    bool boundary=job->kind==QUEUE_JOB_PRESENT && job->has_plane && job->present_address;
+    if (fc_finished)
+        goto out;
+    bool boundary = job->kind == QUEUE_JOB_PRESENT && job->has_plane && job->present_address;
     if (!fc_started) {
-        if (!boundary || !fc_open()) goto out;
-        fc_present_queue=q;
-        boundary=false; /* first Present is the pre-roll start */
+        if (!boundary || !fc_open())
+            goto out;
+        fc_present_queue = q;
+        boundary = false; /* first Present is the pre-roll start */
     }
-    if (!atomic_load_explicit(&fc_active,memory_order_relaxed)) goto out;
-    if (boundary && q==fc_present_queue) ++fc_phase;
-    job->capture_seq=++fc_serial;
+    if (!atomic_load_explicit(&fc_active, memory_order_relaxed))
+        goto out;
+    if (boundary && q == fc_present_queue)
+        ++fc_phase;
+    job->capture_seq = ++fc_serial;
     ++fc_pending;
-    fprintf(fc_events,"%llu\tenqueue\t%p\t%u\t%u\t%llu\t%u\t%p\t%llu\t%#llx\t%u\n",
-            (unsigned long long)job->capture_seq,(void *)q,q->desc.base.type,(unsigned)job->kind,
-            (unsigned long long)job->token,job->count,(void *)job->fence,
-            (unsigned long long)job->fence_value,(unsigned long long)job->present_address,fc_phase);
-    if (job->kind==QUEUE_JOB_EXECUTE)
-        for (uint32_t i=0;i<job->count;++i) {
-            const struct queue_submission_list *l=job->lists+i;
-            fprintf(fc_events,"%llu\tsubmitted-list\t%u\t%llu\t%p\t%u\t%llu\t%llu\t%llu\t%llu\t%zu\t%zu\n",
-                    (unsigned long long)job->capture_seq,i,(unsigned long long)l->capture_id,l->origin,l->type,
-                    (unsigned long long)l->capture_events,(unsigned long long)l->draw_count,
-                    (unsigned long long)l->dispatch_count,(unsigned long long)l->indirect_count,
-                    l->write_count,l->segment_count);
-            if (l->write_count) fc_host_blob(job->capture_seq,"submitted-memory-ops",l->writes,
-                                             l->write_count*sizeof(*l->writes));
+    fprintf(fc_events, "%llu\tenqueue\t%p\t%u\t%u\t%llu\t%u\t%p\t%llu\t%#llx\t%u\n",
+            (unsigned long long)job->capture_seq, (void *)q, q->desc.base.type, (unsigned)job->kind,
+            (unsigned long long)job->token, job->count, (void *)job->fence,
+            (unsigned long long)job->fence_value, (unsigned long long)job->present_address, fc_phase);
+    if (job->kind == QUEUE_JOB_EXECUTE)
+        for (uint32_t i = 0; i < job->count; ++i) {
+            const struct queue_submission_list *l = job->lists + i;
+            fprintf(fc_events, "%llu\tsubmitted-list\t%u\t%llu\t%p\t%u\t%llu\t%llu\t%llu\t%llu\t%zu\t%zu\n",
+                    (unsigned long long)job->capture_seq, i, (unsigned long long)l->capture_id, l->origin, l->type,
+                    (unsigned long long)l->capture_events, (unsigned long long)l->draw_count,
+                    (unsigned long long)l->dispatch_count, (unsigned long long)l->indirect_count,
+                    l->write_count, l->segment_count);
+            if (l->write_count)
+                fc_host_blob(job->capture_seq, "submitted-memory-ops", l->writes,
+                             l->write_count * sizeof(*l->writes));
         }
-    if (fc_phase>=3) {
-        atomic_store_explicit(&fc_active,false,memory_order_relaxed);
-        fflush(fc_events);fflush(fc_refs);fflush(fc_index);fflush(fc_blobs);
-        fprintf(stderr,"[frame capture] recording ended; draining captured queue jobs\n");
+    if (fc_phase >= 3) {
+        atomic_store_explicit(&fc_active, false, memory_order_relaxed);
+        fflush(fc_events);
+        fflush(fc_refs);
+        fflush(fc_index);
+        fflush(fc_blobs);
+        log_info("[frame capture] recording ended; draining captured queue jobs");
     }
 out:
     pthread_mutex_unlock(&fc_lock);
 }
-static void fc_worker(struct xbox_command_queue *q,const struct queue_job *job,bool done)
+static void fc_worker(struct xbox_command_queue *q, const struct queue_job *job, bool done)
 {
-    if (!job->capture_seq) return;
+    if (!job->capture_seq)
+        return;
     pthread_mutex_lock(&fc_lock);
-    fprintf(fc_events,"%llu\tworker-%s\t%llu\t%p\n",(unsigned long long)++fc_serial,
-            done?"end":"begin",(unsigned long long)job->capture_seq,(void *)q);
-    if (done) { --fc_pending; fc_close(); }
+    fprintf(fc_events, "%llu\tworker-%s\t%llu\t%p\n", (unsigned long long)++fc_serial,
+            done ? "end" : "begin", (unsigned long long)job->capture_seq, (void *)q);
+    if (done) {
+        --fc_pending;
+        fc_close();
+    }
     pthread_mutex_unlock(&fc_lock);
 }
 
-static void fc_mapping(struct xbox_command_queue *q,const struct xbox_page_mapping *p,size_t n)
+static void fc_mapping(struct xbox_command_queue *q, const struct xbox_page_mapping *p, size_t n)
 {
-    if (!atomic_load_explicit(&fc_active,memory_order_relaxed)) return;
+    if (!atomic_load_explicit(&fc_active, memory_order_relaxed))
+        return;
     pthread_mutex_lock(&fc_lock);
-    if (atomic_load_explicit(&fc_active,memory_order_relaxed)) {
-        uint64_t event=++fc_serial;
-        fprintf(fc_events,"%llu\tpage-mapping-update\t%p\t%p\t%zu\n",
-                (unsigned long long)event,(void *)q,(void *)q->base.parent,n);
-        if (n) fc_host_blob(event,"mapping-updates",p,n*sizeof(*p));
+    if (atomic_load_explicit(&fc_active, memory_order_relaxed)) {
+        uint64_t event = ++fc_serial;
+        fprintf(fc_events, "%llu\tpage-mapping-update\t%p\t%p\t%zu\n",
+                (unsigned long long)event, (void *)q, (void *)q->base.parent, n);
+        if (n)
+            fc_host_blob(event, "mapping-updates", p, n * sizeof(*p));
     }
     pthread_mutex_unlock(&fc_lock);
 }

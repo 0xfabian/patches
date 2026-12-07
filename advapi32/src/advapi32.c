@@ -5,11 +5,11 @@
 
 #include <iat_patch.h>
 
-#define ERROR_SUCCESS           0
-#define ERROR_FILE_NOT_FOUND    2
-#define ERROR_INVALID_HANDLE    6
+#define ERROR_SUCCESS 0
+#define ERROR_FILE_NOT_FOUND 2
+#define ERROR_INVALID_HANDLE 6
 #define ERROR_INVALID_PARAMETER 87
-#define ERROR_MORE_DATA         234
+#define ERROR_MORE_DATA 234
 
 #define REG_DWORD 4
 

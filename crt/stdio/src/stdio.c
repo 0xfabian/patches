@@ -46,7 +46,8 @@ static size_t utf16_to_utf8(char *output, size_t capacity, const uint16_t *input
     size_t length = 0;
 
     if (input == NULL) {
-        if (capacity) output[0] = 0;
+        if (capacity)
+            output[0] = 0;
         return 0;
     }
 
@@ -120,7 +121,8 @@ static int format_conversion(struct format_output *output, const char *specifica
         if (result < 0)
             return result;
 
-        if ((size_t)result >= sizeof(temporary)) return -1;
+        if ((size_t)result >= sizeof(temporary))
+            return -1;
         output_append(output, temporary, (size_t)result);
         return result;
     }
@@ -150,7 +152,8 @@ static int format_conversion(struct format_output *output, const char *specifica
     if (result < 0)
         return result;
 
-    if ((size_t)result >= sizeof(temporary)) return -1;
+    if ((size_t)result >= sizeof(temporary))
+        return -1;
     output_append(output, temporary, (size_t)result);
 
     return result;
@@ -193,7 +196,8 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
         /* Reserve enough room for width, precision, length and conversion.
          * Repeated flags are redundant; bound the parser before appending. */
         while (*cursor && strchr("-+ #0'", *cursor)) {
-            if (spec_length >= sizeof(specification) - 32) goto invalid_format;
+            if (spec_length >= sizeof(specification) - 32)
+                goto invalid_format;
             specification[spec_length++] = *cursor++;
         }
 
@@ -212,7 +216,8 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
             spec_length += (size_t)snprintf(specification + spec_length, sizeof(specification) - spec_length, "%d", width);
         } else {
             while (isdigit((unsigned char)*cursor)) {
-                if (spec_length >= sizeof(specification) - 32) goto invalid_format;
+                if (spec_length >= sizeof(specification) - 32)
+                    goto invalid_format;
                 specification[spec_length++] = *cursor++;
             }
         }
@@ -233,7 +238,8 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
                 }
             } else {
                 while (isdigit((unsigned char)*cursor)) {
-                    if (spec_length >= sizeof(specification) - 32) goto invalid_format;
+                    if (spec_length >= sizeof(specification) - 32)
+                        goto invalid_format;
                     specification[spec_length++] = *cursor++;
                 }
             }
@@ -245,8 +251,10 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
         for (size_t i = 1; i < spec_length; ++i) {
             if (isdigit((unsigned char)specification[i])) {
                 number = number * 10u + (unsigned)(specification[i] - '0');
-                if (number > 4096) goto invalid_format;
-            } else number = 0;
+                if (number > 4096)
+                    goto invalid_format;
+            } else
+                number = 0;
         }
         char length_modifier = '\0';
 
@@ -274,14 +282,22 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
         }
 
         ++cursor;
-        if (!strchr("diuoxXfFeEgGaAcCsSpn", conversion)) goto invalid_format;
-        if (conversion == 'n') goto invalid_format; /* UCRT disables printf %n by default. */
-        if (strchr("sScC", conversion) && length_modifier && !strchr("hlw", length_modifier)) goto invalid_format;
-        if (strchr("cC", conversion) && (conversion == 'C' || length_modifier == 'l' || length_modifier == 'w')) goto invalid_format;
-        if (strchr("fFeEgGaA", conversion) && length_modifier && length_modifier != 'l' && length_modifier != 'L') goto invalid_format;
-        if (conversion == 'p' && length_modifier) goto invalid_format;
-        if (strchr("diuoxX", conversion) && (length_modifier == 'L' || length_modifier == 'w')) goto invalid_format;
-        if (spec_length > sizeof(specification) - 4) goto invalid_format;
+        if (!strchr("diuoxXfFeEgGaAcCsSpn", conversion))
+            goto invalid_format;
+        if (conversion == 'n')
+            goto invalid_format; /* UCRT disables printf %n by default. */
+        if (strchr("sScC", conversion) && length_modifier && !strchr("hlw", length_modifier))
+            goto invalid_format;
+        if (strchr("cC", conversion) && (conversion == 'C' || length_modifier == 'l' || length_modifier == 'w'))
+            goto invalid_format;
+        if (strchr("fFeEgGaA", conversion) && length_modifier && length_modifier != 'l' && length_modifier != 'L')
+            goto invalid_format;
+        if (conversion == 'p' && length_modifier)
+            goto invalid_format;
+        if (strchr("diuoxX", conversion) && (length_modifier == 'L' || length_modifier == 'w'))
+            goto invalid_format;
+        if (spec_length > sizeof(specification) - 4)
+            goto invalid_format;
 
         if (length_modifier == 'q') {
             specification[spec_length++] = 'l';
@@ -312,7 +328,8 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
 
         if (conversion == 'S') {
             conversion = 's';
-            if (length_modifier != 'h') length_modifier = 'l';
+            if (length_modifier != 'h')
+                length_modifier = 'l';
         } else if (conversion == 'C') {
             conversion = 'c';
             length_modifier = 'l';
@@ -339,7 +356,7 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
         }
 
         int result = format_conversion(&output, specification,
-                                    conversion, length_modifier, argument);
+                                       conversion, length_modifier, argument);
 
         if (result < 0) {
             log_err(
@@ -348,8 +365,7 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsprintf(uint64_t options, char *b
                 __builtin_return_address(0),
                 (int)(cursor - token_start),
                 token_start,
-                specification
-            );
+                specification);
 
             goto invalid_format;
         }
@@ -525,8 +541,7 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsscanf(
         __builtin_return_address(0),
         (unsigned long)options,
         format,
-        input_count
-    );
+        input_count);
 
     /* Secure scanf variants have additional arguments. */
     if ((options & 1) || locale != NULL) {
@@ -565,8 +580,7 @@ static int32_t PE_MS_ABI runtime_stdio_common_vsscanf(
     int result = host_vsscanf(
         input,
         native_format,
-        arguments
-    );
+        arguments);
 
     log_dbg("vsscanf: result=%d", result);
 
@@ -599,8 +613,13 @@ static int wide_scan_set_contains(const uint16_t *first, const uint16_t *last,
         if (p + 1 < last && *p == '-') {
             uint16_t hi = p[1];
             p += 2;
-            if (lo > hi) { uint16_t tmp = lo; lo = hi; hi = tmp; }
-            if (ch >= lo && ch <= hi) found = 1;
+            if (lo > hi) {
+                uint16_t tmp = lo;
+                lo = hi;
+                hi = tmp;
+            }
+            if (ch >= lo && ch <= hi)
+                found = 1;
         } else if (ch == lo) {
             found = 1;
         }
@@ -613,15 +632,18 @@ static int wide_scan_text_output(void *destination, const uint16_t *input,
 {
     if (wide) {
         memcpy(destination, input, count * sizeof(*input));
-        if (terminate) ((uint16_t *)destination)[count] = 0;
+        if (terminate)
+            ((uint16_t *)destination)[count] = 0;
         return 0;
     }
 
     /* Use the host's current multibyte locale, as in the wide printf shim.
      * Build in a temporary buffer so invalid encodings do not partially write. */
-    if (count > (SIZE_MAX - 1) / MB_CUR_MAX) return -1;
+    if (count > (SIZE_MAX - 1) / MB_CUR_MAX)
+        return -1;
     char *text = malloc(count * MB_CUR_MAX + 1);
-    if (!text) return -1;
+    if (!text)
+        return -1;
     mbstate_t state = {0};
     size_t used = 0;
     for (size_t i = 0; i < count; ++i) {
@@ -634,10 +656,14 @@ static int wide_scan_text_output(void *destination, const uint16_t *input,
             return -1;
         }
         size_t n = wcrtomb(text + used, (wchar_t)cp, &state);
-        if (n == (size_t)-1) { free(text); return -1; }
+        if (n == (size_t)-1) {
+            free(text);
+            return -1;
+        }
         used += n;
     }
-    if (terminate) text[used++] = 0;
+    if (terminate)
+        text[used++] = 0;
     memcpy(destination, text, used);
     free(text);
     return 0;
@@ -660,12 +686,15 @@ static int32_t PE_MS_ABI runtime_stdio_common_vswscanf(
             debug_format, input_count);
 
     size_t size = 0;
-    while (size < input_count && input[size]) ++size;
+    while (size < input_count && input[size])
+        ++size;
     if (size > INT32_MAX || size > SIZE_MAX / sizeof(wchar_t) - 1)
         PATCH_RETURN_ERROR(-1);
     wchar_t *native = malloc((size + 1) * sizeof(*native));
-    if (!native) PATCH_RETURN_ERROR(-1);
-    for (size_t i = 0; i < size; ++i) native[i] = input[i];
+    if (!native)
+        PATCH_RETURN_ERROR(-1);
+    for (size_t i = 0; i < size; ++i)
+        native[i] = input[i];
     native[size] = 0;
 
     const uint16_t *p = format;
@@ -674,78 +703,113 @@ static int32_t PE_MS_ABI runtime_stdio_common_vswscanf(
 
     while (*p) {
         if (iswspace((wint_t)*p)) {
-            do { ++p; } while (iswspace((wint_t)*p));
-            while (pos < size && iswspace((wint_t)input[pos])) ++pos;
+            do {
+                ++p;
+            } while (iswspace((wint_t)*p));
+            while (pos < size && iswspace((wint_t)input[pos]))
+                ++pos;
             continue;
         }
         if (*p != '%' || p[1] == '%') {
             uint16_t literal = *p++;
-            if (literal == '%') ++p;
-            if (pos == size) goto input_failure;
-            if (input[pos] != literal) goto matching_failure;
+            if (literal == '%')
+                ++p;
+            if (pos == size)
+                goto input_failure;
+            if (input[pos] != literal)
+                goto matching_failure;
             ++pos;
             continue;
         }
         ++p;
         int suppress = *p == '*';
-        if (suppress) ++p;
+        if (suppress)
+            ++p;
         int has_width = *p >= '0' && *p <= '9';
         int width = wide_parse_decimal(&p);
-        if (width < 0 || (has_width && !width)) goto invalid_format;
+        if (width < 0 || (has_width && !width))
+            goto invalid_format;
 
         char length = 0;
-        if (*p == 'h' && p[1] == 'h') { length = 'H'; p += 2; }
-        else if (*p == 'l' && p[1] == 'l') { length = 'q'; p += 2; }
-        else if (*p == 'I') {
+        if (*p == 'h' && p[1] == 'h') {
+            length = 'H';
+            p += 2;
+        } else if (*p == 'l' && p[1] == 'l') {
+            length = 'q';
+            p += 2;
+        } else if (*p == 'I') {
             ++p;
-            if (*p == '6' && p[1] == '4') { length = 'q'; p += 2; }
-            else if (*p == '3' && p[1] == '2') p += 2;
-            else length = 'q';
+            if (*p == '6' && p[1] == '4') {
+                length = 'q';
+                p += 2;
+            } else if (*p == '3' && p[1] == '2')
+                p += 2;
+            else
+                length = 'q';
         } else if (*p && *p < 128 && strchr("hlLjztwT", (int)*p)) {
             length = (char)*p++;
         }
-        if (!*p || *p > 127) goto invalid_format;
+        if (!*p || *p > 127)
+            goto invalid_format;
         char conversion = (char)*p++;
         void *destination = NULL;
         if (!suppress) {
-            if (!arguments || !arguments[index]) goto invalid_format;
+            if (!arguments || !arguments[index])
+                goto invalid_format;
             destination = (void *)(uintptr_t)arguments[index++];
         }
 
         if (strchr("sScC[", conversion)) {
             int wide = (options & 2) && (conversion != 'S' && conversion != 'C');
-            if (length == 'h') wide = 0;
-            else if (length == 'l' || length == 'w' || length == 'T') wide = 1;
-            else if (length) goto invalid_format;
+            if (length == 'h')
+                wide = 0;
+            else if (length == 'l' || length == 'w' || length == 'T')
+                wide = 1;
+            else if (length)
+                goto invalid_format;
             int character = conversion == 'c' || conversion == 'C';
             const uint16_t *first = NULL, *last = NULL;
             int invert = 0;
             if (conversion == '[') {
-                if (*p == '^') { invert = 1; ++p; }
+                if (*p == '^') {
+                    invert = 1;
+                    ++p;
+                }
                 first = p;
-                if (*p == ']') ++p;
-                while (*p && *p != ']') ++p;
-                if (!*p) goto invalid_format;
+                if (*p == ']')
+                    ++p;
+                while (*p && *p != ']')
+                    ++p;
+                if (!*p)
+                    goto invalid_format;
                 last = p++;
             } else if (!character) {
-                while (pos < size && iswspace((wint_t)input[pos])) ++pos;
+                while (pos < size && iswspace((wint_t)input[pos]))
+                    ++pos;
             }
-            if (pos == size) goto input_failure;
-            size_t limit = has_width ? (size_t)width : character ? 1 : size - pos;
+            if (pos == size)
+                goto input_failure;
+            size_t limit = has_width ? (size_t)width : character ? 1
+                                                                 : size - pos;
             size_t count = 0;
             while (count < limit && count < size - pos) {
                 uint16_t ch = input[pos + count];
-                if (conversion == '[' && wide_scan_set_contains(first, last, ch) == invert) break;
-                if (!character && conversion != '[' && iswspace((wint_t)ch)) break;
+                if (conversion == '[' && wide_scan_set_contains(first, last, ch) == invert)
+                    break;
+                if (!character && conversion != '[' && iswspace((wint_t)ch))
+                    break;
                 ++count;
             }
-            if (!count) goto matching_failure;
-            if (character && count != limit) goto input_failure;
+            if (!count)
+                goto matching_failure;
+            if (character && count != limit)
+                goto input_failure;
             if (!suppress && wide_scan_text_output(destination, input + pos,
                                                    count, wide, !character) < 0)
                 goto matching_failure;
             pos += count;
-            if (!suppress) ++assigned;
+            if (!suppress)
+                ++assigned;
             ++completed;
             continue;
         }
@@ -753,18 +817,32 @@ static int32_t PE_MS_ABI runtime_stdio_common_vswscanf(
         int integer = strchr("diuoxXn", conversion) != NULL;
         int floating = strchr("fFeEgGaA", conversion) != NULL;
         int pointer = conversion == 'p';
-        if (!integer && !floating && !pointer) goto invalid_format;
+        if (!integer && !floating && !pointer)
+            goto invalid_format;
         int is64 = length && strchr("qjzt", length) != NULL;
-        if (integer && length && !strchr("Hhlqjzt", length)) goto invalid_format;
-        if (floating && length && length != 'l' && length != 'L') goto invalid_format;
-        if (pointer && length) goto invalid_format;
+        if (integer && length && !strchr("Hhlqjzt", length))
+            goto invalid_format;
+        if (floating && length && length != 'l' && length != 'L')
+            goto invalid_format;
+        if (pointer && length)
+            goto invalid_format;
 
         if (conversion == 'n') {
-            if (has_width || suppress) goto invalid_format;
-            if (is64) { int64_t v = (int64_t)pos; memcpy(destination, &v, sizeof(v)); }
-            else if (length == 'H') { int8_t v = (int8_t)pos; memcpy(destination, &v, sizeof(v)); }
-            else if (length == 'h') { int16_t v = (int16_t)pos; memcpy(destination, &v, sizeof(v)); }
-            else { int32_t v = (int32_t)pos; memcpy(destination, &v, sizeof(v)); }
+            if (has_width || suppress)
+                goto invalid_format;
+            if (is64) {
+                int64_t v = (int64_t)pos;
+                memcpy(destination, &v, sizeof(v));
+            } else if (length == 'H') {
+                int8_t v = (int8_t)pos;
+                memcpy(destination, &v, sizeof(v));
+            } else if (length == 'h') {
+                int16_t v = (int16_t)pos;
+                memcpy(destination, &v, sizeof(v));
+            } else {
+                int32_t v = (int32_t)pos;
+                memcpy(destination, &v, sizeof(v));
+            }
             ++completed;
             continue;
         }
@@ -775,36 +853,65 @@ static int32_t PE_MS_ABI runtime_stdio_common_vswscanf(
         size_t n = 0;
         spec[n++] = L'%';
         if (has_width) {
-            int w = swprintf(spec + n, sizeof(spec)/sizeof(*spec) - n, L"%d", width);
-            if (w < 0) goto invalid_format;
+            int w = swprintf(spec + n, sizeof(spec) / sizeof(*spec) - n, L"%d", width);
+            if (w < 0)
+                goto invalid_format;
             n += (size_t)w;
         }
-        if (integer) { spec[n++] = L'l'; spec[n++] = L'l'; }
-        if (floating && length) spec[n++] = L'l'; /* Windows long double is double. */
+        if (integer) {
+            spec[n++] = L'l';
+            spec[n++] = L'l';
+        }
+        if (floating && length)
+            spec[n++] = L'l'; /* Windows long double is double. */
         spec[n++] = (wchar_t)conversion;
-        spec[n++] = L'%'; spec[n++] = L'n'; spec[n] = 0;
+        spec[n++] = L'%';
+        spec[n++] = L'n';
+        spec[n] = 0;
         int consumed = -1, rc;
-        union { long long s; unsigned long long u; float f; double d; void *ptr; } value;
-        if (pointer) rc = swscanf(native + pos, spec, &value.ptr, &consumed);
-        else if (floating && length) rc = swscanf(native + pos, spec, &value.d, &consumed);
-        else if (floating) rc = swscanf(native + pos, spec, &value.f, &consumed);
+        union {
+            long long s;
+            unsigned long long u;
+            float f;
+            double d;
+            void *ptr;
+        } value;
+        if (pointer)
+            rc = swscanf(native + pos, spec, &value.ptr, &consumed);
+        else if (floating && length)
+            rc = swscanf(native + pos, spec, &value.d, &consumed);
+        else if (floating)
+            rc = swscanf(native + pos, spec, &value.f, &consumed);
         else if (conversion == 'd' || conversion == 'i')
             rc = swscanf(native + pos, spec, &value.s, &consumed);
-        else rc = swscanf(native + pos, spec, &value.u, &consumed);
-        if (rc == EOF) goto input_failure;
-        if (rc != 1 || consumed <= 0 || (size_t)consumed > size - pos) goto matching_failure;
+        else
+            rc = swscanf(native + pos, spec, &value.u, &consumed);
+        if (rc == EOF)
+            goto input_failure;
+        if (rc != 1 || consumed <= 0 || (size_t)consumed > size - pos)
+            goto matching_failure;
         if (!suppress) {
-            if (pointer) memcpy(destination, &value.ptr, sizeof(value.ptr));
+            if (pointer)
+                memcpy(destination, &value.ptr, sizeof(value.ptr));
             else if (floating) {
-                if (length) memcpy(destination, &value.d, sizeof(value.d));
-                else memcpy(destination, &value.f, sizeof(value.f));
+                if (length)
+                    memcpy(destination, &value.d, sizeof(value.d));
+                else
+                    memcpy(destination, &value.f, sizeof(value.f));
             } else {
-                uint64_t bits = conversion == 'd' || conversion == 'i' ?
-                    (uint64_t)value.s : (uint64_t)value.u;
-                if (is64) memcpy(destination, &bits, sizeof(bits));
-                else if (length == 'H') { uint8_t v = (uint8_t)bits; memcpy(destination, &v, sizeof(v)); }
-                else if (length == 'h') { uint16_t v = (uint16_t)bits; memcpy(destination, &v, sizeof(v)); }
-                else { uint32_t v = (uint32_t)bits; memcpy(destination, &v, sizeof(v)); }
+                uint64_t bits = conversion == 'd' || conversion == 'i' ? (uint64_t)value.s : (uint64_t)value.u;
+                if (is64)
+                    memcpy(destination, &bits, sizeof(bits));
+                else if (length == 'H') {
+                    uint8_t v = (uint8_t)bits;
+                    memcpy(destination, &v, sizeof(v));
+                } else if (length == 'h') {
+                    uint16_t v = (uint16_t)bits;
+                    memcpy(destination, &v, sizeof(v));
+                } else {
+                    uint32_t v = (uint32_t)bits;
+                    memcpy(destination, &v, sizeof(v));
+                }
             }
             ++assigned;
         }
@@ -906,13 +1013,16 @@ static int32_t PE_MS_ABI runtime_stdio_common_vswprintf_s(
         }
 
         if (*p == 'h' && p[1] == 'h') {
-            length = 'H'; p += 2;
+            length = 'H';
+            p += 2;
         } else if (*p == 'l' && p[1] == 'l') {
-            length = 'q'; p += 2;
+            length = 'q';
+            p += 2;
         } else if (*p == 'I') {
             ++p;
             if (*p == '6' && p[1] == '4') {
-                length = 'q'; p += 2;
+                length = 'q';
+                p += 2;
             } else if (*p == '3' && p[1] == '2') {
                 p += 2;
             } else {
@@ -937,8 +1047,8 @@ static int32_t PE_MS_ABI runtime_stdio_common_vswprintf_s(
             if (length && length != 'h' && length != 'l' && length != 'w')
                 goto fail;
             int wide = length == 'l' || length == 'w' ||
-                (length == 0 && ((options & 4) != 0) ==
-                 (conversion == 's' || conversion == 'c'));
+                       (length == 0 && ((options & 4) != 0) ==
+                                           (conversion == 's' || conversion == 'c'));
             int string = conversion == 's' || conversion == 'S';
             size_t max = precision < 0 ? SIZE_MAX : (size_t)precision;
             if (!string) {
@@ -1019,7 +1129,8 @@ static int32_t PE_MS_ABI runtime_stdio_common_vswprintf_s(
             if (length == 'L' || length == 'w')
                 goto fail;
             int is64 = length && strchr("qzjt", length) != NULL;
-            spec[n++] = 'l'; spec[n++] = 'l';
+            spec[n++] = 'l';
+            spec[n++] = 'l';
             if (conversion == 'p') {
                 if (length)
                     goto fail;
@@ -1034,13 +1145,14 @@ static int32_t PE_MS_ABI runtime_stdio_common_vswprintf_s(
                 goto fail;
             }
             if (conversion == 'd' || conversion == 'i') {
-                int64_t value = is64 ? (int64_t)bits :
-                    length == 'H' ? (int8_t)bits :
-                    length == 'h' ? (int16_t)bits : (int32_t)bits;
+                int64_t value = is64 ? (int64_t)bits : length == 'H' ? (int8_t)bits
+                                                   : length == 'h'   ? (int16_t)bits
+                                                                     : (int32_t)bits;
                 result = asprintf(&text, spec, width, precision, (long long)value);
             } else {
-                uint64_t value = is64 ? bits : length == 'H' ? (uint8_t)bits :
-                    length == 'h' ? (uint16_t)bits : (uint32_t)bits;
+                uint64_t value = is64 ? bits : length == 'H' ? (uint8_t)bits
+                                           : length == 'h'   ? (uint16_t)bits
+                                                             : (uint32_t)bits;
                 result = asprintf(&text, spec, width, precision, (unsigned long long)value);
             }
         } else if (strchr("fFeEgGaA", conversion)) {
@@ -1090,11 +1202,29 @@ fail:
 }
 
 static int32_t PE_MS_ABI runtime_stdio_common_vsprintf_s(uint64_t options, char *buffer, size_t count,
-    const char *format, void *locale, const uint64_t *arguments)
+                                                         const char *format, void *locale, const uint64_t *arguments)
 {
     int32_t rc = runtime_stdio_common_vsprintf(options, buffer, count, format, locale, arguments);
-    if (rc < 0 && buffer && count) buffer[0] = 0;
+    if (rc < 0 && buffer && count)
+        buffer[0] = 0;
     return rc;
+}
+
+#include <stdatomic.h>
+static _Atomic int32_t crt_file_mode = 0x4000;
+static int32_t crt_commit_mode;
+static int32_t PE_MS_ABI _set_fmode(int32_t mode)
+{
+    if (mode != 0x4000 && mode != 0x8000 && mode != 0x10000)
+        return 22;
+
+    atomic_store_explicit(&crt_file_mode, mode, memory_order_relaxed);
+
+    return 0;
+}
+static int32_t *PE_MS_ABI __p__commode(void)
+{
+    return &crt_commit_mode;
 }
 
 static const struct iat_patch_export exports[] = {
@@ -1104,6 +1234,8 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsscanf", runtime_stdio_common_vsscanf, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswscanf", runtime_stdio_common_vswscanf, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vsprintf_s", runtime_stdio_common_vsprintf_s, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "_set_fmode", _set_fmode, IAT_PATCH_PARTIAL),
+    IAT_PATCH_EXPORT("api-ms-win-crt-stdio-l1-1-0.dll", "__p__commode", __p__commode, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };
 

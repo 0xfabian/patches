@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <iat_patch.h>
+#include "virtual_memory.h"
 #include <log.h>
 #include "patch_diagnostics.h"
 
@@ -94,13 +95,22 @@ static void xmem_log_default_checkpoint_locked(void)
 static int xmem_protection(uint32_t flags)
 {
     switch (flags & 0xffu) {
-    case 0x01: return PROT_NONE;
-    case 0x02: return PROT_READ;
-    case 0x04: case 0x08: return PROT_READ | PROT_WRITE;
-    case 0x10: return PROT_EXEC;
-    case 0x20: return PROT_READ | PROT_EXEC;
-    case 0x40: case 0x80: return PROT_READ | PROT_WRITE | PROT_EXEC;
-    default: return PROT_READ | PROT_WRITE;
+    case 0x01:
+        return PROT_NONE;
+    case 0x02:
+        return PROT_READ;
+    case 0x04:
+    case 0x08:
+        return PROT_READ | PROT_WRITE;
+    case 0x10:
+        return PROT_EXEC;
+    case 0x20:
+        return PROT_READ | PROT_EXEC;
+    case 0x40:
+    case 0x80:
+        return PROT_READ | PROT_WRITE | PROT_EXEC;
+    default:
+        return PROT_READ | PROT_WRITE;
     }
 }
 
@@ -144,8 +154,7 @@ static void *reserve_aligned(void *address, size_t size, int protection)
     if (raw == MAP_FAILED)
         return MAP_FAILED;
 
-    size_t prefix = (XMEM_PAGE_SIZE - (uintptr_t)raw % XMEM_PAGE_SIZE)
-                    % XMEM_PAGE_SIZE;
+    size_t prefix = (XMEM_PAGE_SIZE - (uintptr_t)raw % XMEM_PAGE_SIZE) % XMEM_PAGE_SIZE;
     char *aligned = (char *)raw + prefix;
     size_t suffix = total - prefix - size;
 
@@ -234,7 +243,7 @@ static __attribute__((sysv_abi, noipa)) void *host_virtual_alloc(
     r->protection = protection;
     r->flags = flags;
     r->untouched_placeholder = reserve_only &&
-        (flags & XMEM_MEM_RESERVE_PLACEHOLDER) != 0;
+                               (flags & XMEM_MEM_RESERVE_PLACEHOLDER) != 0;
     r->mapped_pfns = NULL;
     r->next = xmem_regions;
     xmem_regions = r;
@@ -254,7 +263,7 @@ done:
 }
 
 static void *PE_MS_ABI XMemVirtualAlloc(void *address, size_t size,
-    uint32_t flags, uint32_t attributes, uint32_t protection_flags)
+                                        uint32_t flags, uint32_t attributes, uint32_t protection_flags)
 {
     return host_virtual_alloc(address, size, flags, attributes,
                               protection_flags, __builtin_return_address(0));
@@ -264,16 +273,20 @@ static void *PE_MS_ABI XMemVirtualAlloc(void *address, size_t size,
  * Support reserve and reserve+commit with the existing 64 KiB allocator.
  * Commit-only, special allocation flags and protection modifiers are not
  * implemented by this wrapper. */
-static void *PE_MS_ABI VirtualAlloc(void *address, size_t size,
-    uint32_t allocation_type, uint32_t protect)
+void *PE_MS_ABI VirtualAlloc(void *address, size_t size,
+                             uint32_t allocation_type, uint32_t protect)
 {
     if (allocation_type != XMEM_MEM_RESERVE &&
         allocation_type != (XMEM_MEM_RESERVE | XMEM_MEM_COMMIT))
         return NULL;
 
     switch (protect) {
-    case 0x01: case 0x02: case 0x04:
-    case 0x10: case 0x20: case 0x40:
+    case 0x01:
+    case 0x02:
+    case 0x04:
+    case 0x10:
+    case 0x20:
+    case 0x40:
         break;
     default:
         return NULL;
@@ -355,7 +368,7 @@ done:
 }
 
 static int32_t PE_MS_ABI XMemAllocatePhysicalPages(uintptr_t flags,
-    uintptr_t *page_count, uintptr_t *pages)
+                                                   uintptr_t *page_count, uintptr_t *pages)
 {
     return host_allocate_physical(flags, page_count, pages,
                                   __builtin_return_address(0));
@@ -445,9 +458,8 @@ static void clear_region_mapping_locked(struct xmem_region *region,
 
 /* Host-side writer for DirectStorage. PFNs refer to the same backing file
  * used by XMemMapPhysicalPages, including pages not yet mapped by the title. */
-__attribute__((visibility("default")))
-int xmem_write_physical_pages(const uintptr_t *pages, uint16_t page_offset,
-                              const void *data, size_t size)
+__attribute__((visibility("default"))) int xmem_write_physical_pages(const uintptr_t *pages, uint16_t page_offset,
+                                                                     const void *data, size_t size)
 {
     if (!pages || !data || !size || size > SIZE_MAX - page_offset) {
         log_err("XMem physical write: invalid page array or range");
@@ -462,7 +474,7 @@ int xmem_write_physical_pages(const uintptr_t *pages, uint16_t page_offset,
     for (size_t i = 0; i < page_count; ++i) {
         if (!valid_pfn(pages[i])) {
             log_err("XMem physical write: invalid PFN at index %zu: 0x%lx",
-                     i, (unsigned long)pages[i]);
+                    i, (unsigned long)pages[i]);
             goto done;
         }
     }
@@ -484,7 +496,7 @@ int xmem_write_physical_pages(const uintptr_t *pages, uint16_t page_offset,
                 continue;
             if (n <= 0) {
                 log_err("XMem physical write: failed PFN=0x%lx offset=0x%zx errno=%d",
-                         (unsigned long)pages[i], offset + written, n < 0 ? errno : EIO);
+                        (unsigned long)pages[i], offset + written, n < 0 ? errno : EIO);
                 goto done;
             }
             written += (size_t)n;
@@ -578,14 +590,15 @@ done:
 }
 
 static void *PE_MS_ABI XMemMapPhysicalPages(void *address,
-    uintptr_t page_count, const uintptr_t *pages)
+                                            uintptr_t page_count, const uintptr_t *pages)
 {
     return host_map_physical(address, page_count, pages,
                              __builtin_return_address(0));
 }
 
 static __attribute__((sysv_abi, noipa))
-int32_t host_map_physical_scatter(
+int32_t
+host_map_physical_scatter(
     void *const *addresses,
     uintptr_t count,
     const uintptr_t *pages,
@@ -597,8 +610,7 @@ int32_t host_map_physical_scatter(
         caller,
         (const void *)addresses,
         (unsigned long)count,
-        (const void *)pages
-    );
+        (const void *)pages);
 
     if (!addresses || !count ||
         count > SIZE_MAX / XMEM_PAGE_SIZE)
@@ -616,16 +628,14 @@ int32_t host_map_physical_scatter(
             !find_region(address, XMEM_PAGE_SIZE)) {
             log_err(
                 "Scatter: invalid address at index %zu: %p",
-                i, addresses[i]
-            );
+                i, addresses[i]);
             goto done;
         }
 
         if (pages && pages[i] && !valid_pfn(pages[i])) {
             log_err(
                 "Scatter: invalid PFN at index %zu: 0x%lx",
-                i, (unsigned long)pages[i]
-            );
+                i, (unsigned long)pages[i]);
             goto done;
         }
 
@@ -650,13 +660,10 @@ int32_t host_map_physical_scatter(
                 MAP_PRIVATE | MAP_ANONYMOUS |
                     MAP_FIXED | MAP_NORESERVE,
                 -1,
-                0
-            );
+                0);
         } else {
-            off_t offset = (off_t)(
-                (pfn / XMEM_PFN_STRIDE - 1) *
-                XMEM_PAGE_SIZE
-            );
+            off_t offset = (off_t)((pfn / XMEM_PFN_STRIDE - 1) *
+                                   XMEM_PAGE_SIZE);
 
             p = mmap(
                 address,
@@ -664,16 +671,14 @@ int32_t host_map_physical_scatter(
                 r->protection,
                 MAP_SHARED | MAP_FIXED,
                 physical_fd,
-                offset
-            );
+                offset);
         }
 
         if (p == MAP_FAILED) {
             log_err(
                 "Scatter: mmap failed at index %zu "
                 "address=%p errno=%d",
-                i, address, errno
-            );
+                i, address, errno);
             goto done;
         }
 
@@ -704,8 +709,7 @@ static int32_t PE_MS_ABI XMemMapPhysicalPagesScatter(
         addresses,
         count,
         pages,
-        __builtin_return_address(0)
-    );
+        __builtin_return_address(0));
 }
 
 static __attribute__((sysv_abi, noipa)) int32_t host_free_physical(
@@ -748,7 +752,7 @@ static __attribute__((sysv_abi, noipa)) int32_t host_free_physical(
 }
 
 static int32_t PE_MS_ABI XMemFreePhysicalPages(uintptr_t page_count,
-    const uintptr_t *pages)
+                                               const uintptr_t *pages)
 {
     return host_free_physical(page_count, pages, __builtin_return_address(0));
 }
@@ -859,11 +863,11 @@ static __attribute__((sysv_abi, noipa)) int32_t host_virtual_free(
 
     if (!result)
         log_err("VirtualFree: placeholder split failed address=%p size=0x%zx",
-                 address, size);
+                address, size);
     return result;
 }
 
-static int32_t PE_MS_ABI VirtualFree(void *address, size_t size, uint32_t flags)
+int32_t PE_MS_ABI VirtualFree(void *address, size_t size, uint32_t flags)
 {
     return host_virtual_free(address, size, flags, __builtin_return_address(0));
 }
@@ -884,7 +888,7 @@ struct default_allocation {
 static struct default_allocation *default_allocations;
 
 typedef void *(PE_MS_ABI *xmem_alloc_hook_t)(size_t, uint64_t);
-typedef void (PE_MS_ABI *xmem_free_hook_t)(void *, uint64_t);
+typedef void(PE_MS_ABI *xmem_free_hook_t)(void *, uint64_t);
 static xmem_alloc_hook_t xmem_alloc_hook;
 static xmem_free_hook_t xmem_free_hook;
 
@@ -919,7 +923,6 @@ static void *xmem_map_aligned(size_t size, size_t alignment, size_t *mapped_size
     *mapped_size = rounded;
     return (void *)aligned;
 }
-
 
 static __attribute__((sysv_abi, noipa)) void *default_display_alloc(size_t size, uint64_t attributes)
 {
@@ -962,7 +965,7 @@ static __attribute__((sysv_abi, noipa)) void *default_display_alloc(size_t size,
     if (!allocation->address) {
         free(allocation);
         log_err("XMemAllocDefault: failed size=%#zx attributes=%#llx", size,
-                 (unsigned long long)attributes);
+                (unsigned long long)attributes);
         return NULL;
     }
 
@@ -1067,8 +1070,6 @@ static const struct iat_patch_export exports[] = {
     IAT_PATCH_EXPORT("xmem.dll", "XMemAllocatePhysicalPages", XMemAllocatePhysicalPages, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("xmem.dll", "XMemMapPhysicalPages", XMemMapPhysicalPages, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("xmem.dll", "XMemFreePhysicalPages", XMemFreePhysicalPages, IAT_PATCH_PARTIAL),
-    IAT_PATCH_EXPORT("api-ms-win-core-memory-l1-1-0.dll", "VirtualAlloc", VirtualAlloc, IAT_PATCH_PARTIAL),
-    IAT_PATCH_EXPORT("api-ms-win-core-memory-l1-1-0.dll", "VirtualFree", VirtualFree, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT("xmem.dll", "XMemMapPhysicalPagesScatter", XMemMapPhysicalPagesScatter, IAT_PATCH_PARTIAL),
     IAT_PATCH_EXPORT_END,
 };

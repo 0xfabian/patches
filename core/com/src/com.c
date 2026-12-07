@@ -16,32 +16,27 @@
 #include <SDL3/SDL.h>
 
 #include <iat_patch.h>
+#include "com.h"
 #include <host.h>
 #include <log.h>
 #include "patch_diagnostics.h"
 
-#define OK                 ((int32_t)0)
-#define FALSE_HR           ((int32_t)1)
-#define INVALID            ((int32_t)0x80070057u)
-#define NOINTERFACE        ((int32_t)0x80004002u)
-#define NOTIMPL            ((int32_t)0x80004001u)
-#define OOM                ((int32_t)0x8007000eu)
-#define NOTFOUND           ((int32_t)0x80070490u)
-#define ORDER              ((int32_t)0x88890101u)
+#define OK ((int32_t)0)
+#define FALSE_HR ((int32_t)1)
+#define INVALID ((int32_t)0x80070057u)
+#define NOINTERFACE ((int32_t)0x80004002u)
+#define NOTIMPL ((int32_t)0x80004001u)
+#define OOM ((int32_t)0x8007000eu)
+#define NOTFOUND ((int32_t)0x80070490u)
+#define ORDER ((int32_t)0x88890101u)
 #define STATIC_UNAVAILABLE ((int32_t)0x8889010bu)
-#define ALREADY_ACTIVE     ((int32_t)0x8889010cu)
-#define FRAMES             480u
-#define RATE               48000u
-#define STATIC_MASK        0x3fffeu
-#define V(f)               ((uintptr_t)(f))
+#define ALREADY_ACTIVE ((int32_t)0x8889010cu)
+#define FRAMES 480u
+#define RATE 48000u
+#define STATIC_MASK 0x3fffeu
+#define V(f) ((uintptr_t)(f))
 
 /* Native x64 Windows GUID representation. */
-struct guid {
-    uint32_t a;
-    uint16_t b, c;
-    uint8_t d[8];
-};
-_Static_assert(sizeof(struct guid) == 16, "GUID ABI");
 #define GUID(n, a, b, c, ...) static const struct guid n = {a, b, c, {__VA_ARGS__}}
 GUID(iid_unknown, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46);
 GUID(clsid_enum, 0xbcde0395, 0xe52f, 0x467c, 0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e);
@@ -449,13 +444,13 @@ struct stream {
 /* SDL3 is loaded dynamically so the COM patch does not need a new link rule.
  * Keep the library and its audio-subsystem reference for the process lifetime;
  * the window module may independently own the video subsystem. */
-#define AUDIO_API_LIST(X) \
-    X(SDL_InitSubSystem) \
-    X(SDL_GetError) \
-    X(SDL_OpenAudioDeviceStream) \
-    X(SDL_DestroyAudioStream) \
-    X(SDL_GetAudioStreamQueued) \
-    X(SDL_PutAudioStreamData) \
+#define AUDIO_API_LIST(X)          \
+    X(SDL_InitSubSystem)           \
+    X(SDL_GetError)                \
+    X(SDL_OpenAudioDeviceStream)   \
+    X(SDL_DestroyAudioStream)      \
+    X(SDL_GetAudioStreamQueued)    \
+    X(SDL_PutAudioStreamData)      \
     X(SDL_ResumeAudioStreamDevice) \
     X(SDL_GetCurrentAudioDriver)
 
@@ -481,14 +476,15 @@ static void audio_sdl_initialize(void *opaque)
             log_warn("audio: SDL3 unavailable: %s", dlerror());
             return;
         }
-#define AUDIO_LOAD(name) do { \
-        audio_sdl.name = (__typeof__(audio_sdl.name))dlsym(audio_sdl.library, #name); \
-        if (!audio_sdl.name) { \
-            log_warn("audio: missing SDL3 symbol %s", #name); \
-            dlclose(audio_sdl.library); \
-            audio_sdl.library = NULL; \
-            return; \
-        } \
+#define AUDIO_LOAD(name)                                                                            \
+    do {                                                                                            \
+        audio_sdl.name = __extension__(__typeof__(audio_sdl.name)) dlsym(audio_sdl.library, #name); \
+        if (!audio_sdl.name) {                                                                      \
+            log_warn("audio: missing SDL3 symbol %s", #name);                                       \
+            dlclose(audio_sdl.library);                                                             \
+            audio_sdl.library = NULL;                                                               \
+            return;                                                                                 \
+        }                                                                                           \
     } while (0);
         AUDIO_API_LIST(AUDIO_LOAD)
 #undef AUDIO_LOAD
@@ -503,8 +499,8 @@ static void audio_sdl_initialize(void *opaque)
 #undef AUDIO_API_LIST
 
 #define PLAYBACK_PERIOD_BYTES (FRAMES * 2u * sizeof(float))
-#define PLAYBACK_PRIME_BYTES  (3u * PLAYBACK_PERIOD_BYTES)
-#define PLAYBACK_LIMIT_BYTES  (8u * PLAYBACK_PERIOD_BYTES)
+#define PLAYBACK_PRIME_BYTES (3u * PLAYBACK_PERIOD_BYTES)
+#define PLAYBACK_LIMIT_BYTES (8u * PLAYBACK_PERIOD_BYTES)
 
 /* Called before the event worker starts, with no stream lock held. */
 static void playback_open(struct stream *s)
@@ -549,17 +545,37 @@ static void stereo_weights(uint32_t type, double *left, double *right)
 {
     *left = *right = 0;
     switch (type) {
-    case 0x2: *left = 1; break;       /* front left */
-    case 0x4: *right = 1; break;      /* front right */
-    case 0x8: *left = *right = 0.70710678; break; /* center */
-    case 0x10: *left = *right = 0.25; break; /* LFE */
-    case 0x20: case 0x80: case 0x200: case 0x800:
-    case 0x2000: case 0x8000:
-        *left = 0.70710678; break;
-    case 0x40: case 0x100: case 0x400: case 0x1000:
-    case 0x4000: case 0x10000:
-        *right = 0.70710678; break;
-    case 0x20000: *left = *right = 0.5; break; /* back center */
+    case 0x2:
+        *left = 1;
+        break; /* front left */
+    case 0x4:
+        *right = 1;
+        break; /* front right */
+    case 0x8:
+        *left = *right = 0.70710678;
+        break; /* center */
+    case 0x10:
+        *left = *right = 0.25;
+        break; /* LFE */
+    case 0x20:
+    case 0x80:
+    case 0x200:
+    case 0x800:
+    case 0x2000:
+    case 0x8000:
+        *left = 0.70710678;
+        break;
+    case 0x40:
+    case 0x100:
+    case 0x400:
+    case 0x1000:
+    case 0x4000:
+    case 0x10000:
+        *right = 0.70710678;
+        break;
+    case 0x20000:
+        *left = *right = 0.5;
+        break; /* back center */
     }
 }
 
@@ -585,7 +601,8 @@ static void playback_mix(struct stream *s, float stereo[FRAMES][2])
     for (unsigned i = 0; i < FRAMES; ++i)
         for (unsigned c = 0; c < 2; ++c) {
             double x = mix[i][c];
-            stereo[i][c] = (float)(x > 1.0 ? 1.0 : x < -1.0 ? -1.0 : x);
+            stereo[i][c] = (float)(x > 1.0 ? 1.0 : x < -1.0 ? -1.0
+                                                            : x);
         }
 }
 
@@ -1060,20 +1077,17 @@ static const uintptr_t enum_vt[8] = {
     V(default_endpoint),
     V(get_device),
     V(notifications),
-    V(notifications)
-};
+    V(notifications)};
 static const uintptr_t collection_vt[5] = {
     BASE,
     V(collection_count),
-    V(collection_item)
-};
+    V(collection_item)};
 static const uintptr_t device_vt[7] = {
     BASE,
     V(device_activate),
     V(device_properties),
     V(device_id),
-    V(device_state)
-};
+    V(device_state)};
 /* Only GetMixFormat is implemented for the ordinary WASAPI client. */
 static const uintptr_t client_vt[15] = {
     BASE,
@@ -1088,8 +1102,7 @@ static const uintptr_t client_vt[15] = {
     V(unimplemented),
     V(unimplemented),
     V(unimplemented),
-    V(unimplemented)
-};
+    V(unimplemented)};
 static const uintptr_t spatial_vt[11] = {
     BASE,
     V(spatial_position),
@@ -1099,13 +1112,11 @@ static const uintptr_t spatial_vt[11] = {
     V(spatial_frames),
     V(spatial_support),
     V(spatial_available),
-    V(spatial_activate)
-};
+    V(spatial_activate)};
 static const uintptr_t formats_vt[5] = {
     BASE,
     V(format_count),
-    V(format_get)
-};
+    V(format_get)};
 static const uintptr_t stream_vt[11] = {
     BASE,
     V(stream_available),
@@ -1115,8 +1126,7 @@ static const uintptr_t stream_vt[11] = {
     V(stream_reset),
     V(stream_begin),
     V(stream_end),
-    V(stream_object)
-};
+    V(stream_object)};
 static const uintptr_t object_vt[9] = {
     BASE,
     V(object_buffer),
@@ -1124,8 +1134,7 @@ static const uintptr_t object_vt[9] = {
     V(object_active),
     V(object_type),
     V(object_position),
-    V(object_volume)
-};
+    V(object_volume)};
 
 static int32_t PE_MS_ABI co_create_instance(const void *clsid, void *outer, uint32_t context, const void *iid, void **out)
 {

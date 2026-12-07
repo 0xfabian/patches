@@ -1,3 +1,4 @@
 *.so
-
-/build/
+*.so.tmp
+build/
+/lib/

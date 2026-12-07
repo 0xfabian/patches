@@ -103,10 +103,10 @@ static void load_opus(void)
     if (!opus.library)
         opus.library = dlopen("libopus.so", RTLD_NOW | RTLD_LOCAL);
     if (opus.library) {
-        opus.create = __extension__ (__typeof__(opus.create))dlsym(opus.library, "opus_decoder_create");
-        opus.destroy = __extension__ (__typeof__(opus.destroy))dlsym(opus.library, "opus_decoder_destroy");
-        opus.decode = __extension__ (__typeof__(opus.decode))dlsym(opus.library, "opus_decode_float");
-        opus.ctl = __extension__ (__typeof__(opus.ctl))dlsym(opus.library, "opus_decoder_ctl");
+        opus.create = __extension__(__typeof__(opus.create)) dlsym(opus.library, "opus_decoder_create");
+        opus.destroy = __extension__(__typeof__(opus.destroy)) dlsym(opus.library, "opus_decoder_destroy");
+        opus.decode = __extension__(__typeof__(opus.decode)) dlsym(opus.library, "opus_decode_float");
+        opus.ctl = __extension__(__typeof__(opus.ctl)) dlsym(opus.library, "opus_decoder_ctl");
         if (opus.create && opus.destroy && opus.decode && opus.ctl) {
             log_info("xapu: native libopus available");
             return;
@@ -123,8 +123,8 @@ static void load_opus(void)
 struct event_api {
     void *(PE_MS_ABI *create)(void *, int32_t, int32_t, const void *);
     void *(PE_MS_ABI *create_ex)(void *, const void *, uint32_t, uint32_t);
-    int32_t (PE_MS_ABI *set)(void *);
-    int32_t (PE_MS_ABI *close)(void *);
+    int32_t(PE_MS_ABI *set)(void *);
+    int32_t(PE_MS_ABI *close)(void *);
 };
 static int find_event_exports(struct dl_phdr_info *info, size_t size, void *opaque)
 {
@@ -145,9 +145,9 @@ static int find_event_exports(struct dl_phdr_info *info, size_t size, void *opaq
             else if (!api->create_ex && (!strcmp(e->api_name, "CreateEventExW") || !strcmp(e->api_name, "CreateEventExA")))
                 api->create_ex = (void *(PE_MS_ABI *)(void *, const void *, uint32_t, uint32_t))e->target;
             else if (!api->set && !strcmp(e->api_name, "SetEvent"))
-                api->set = (int32_t (PE_MS_ABI *)(void *))e->target;
+                api->set = (int32_t(PE_MS_ABI *)(void *))e->target;
             else if (!api->close && !strcmp(e->api_name, "CloseHandle"))
-                api->close = (int32_t (PE_MS_ABI *)(void *))e->target;
+                api->close = (int32_t(PE_MS_ABI *)(void *))e->target;
         }
     }
     dlclose(dso);
@@ -234,8 +234,8 @@ static void destroy_connection(struct xapu_connection *x)
 }
 
 static int32_t PE_MS_ABI XApuConnect(const struct xapu_connect_input *input,
-                                    struct xapu_connect_output *output,
-                                    void **handle)
+                                     struct xapu_connect_output *output,
+                                     void **handle)
 {
     if (!input || !output || !handle)
         PATCH_RETURN_ERROR(XAPU_INVALID_ARGUMENT);
@@ -285,7 +285,7 @@ static int32_t PE_MS_ABI XApuConnect(const struct xapu_connect_input *input,
     x->next = connections;
     connections = x;
     pthread_mutex_unlock(&xapu_lock);
-    struct xapu_connect_output o = { .data = x->data, .ready = x->ready };
+    struct xapu_connect_output o = {.data = x->data, .ready = x->ready};
     memcpy(output, &o, sizeof(o));
     void *h = x;
     memcpy(handle, &h, sizeof(h));

@@ -37,11 +37,11 @@ static void PE_MS_ABI xbox_bvh_set_64bit_morton_codes(
 /* Public DXR x64 ABI, also observed in the Xbox prebuild wrapper.
  * All addresses in the geometry payload are GPU VAs, NOT CPU pointers. */
 struct bvh_inputs {
-    uint32_t type;          /* 0 TLAS, 1 BLAS */
+    uint32_t type; /* 0 TLAS, 1 BLAS */
     uint32_t flags;
     uint32_t num_descs;
-    uint32_t descs_layout;  /* 0 contiguous array, 1 pointer array */
-    uint64_t descs;         /* TLAS GPU VA or BLAS CPU pointer */
+    uint32_t descs_layout; /* 0 contiguous array, 1 pointer array */
+    uint64_t descs;        /* TLAS GPU VA or BLAS CPU pointer */
 };
 
 struct bvh_triangles {
@@ -213,7 +213,7 @@ static bool bvh_estimate(const struct bvh_inputs *in, uint64_t n,
         !bvh_align_1k(scratch, &scratch))
         return false;
     *out = (struct bvh_prebuild_info){result, scratch,
-        (in->flags & (BVH_ALLOW_UPDATE | BVH_PERFORM_UPDATE)) ? scratch : 0};
+                                      (in->flags & (BVH_ALLOW_UPDATE | BVH_PERFORM_UPDATE)) ? scratch : 0};
     return true;
 }
 

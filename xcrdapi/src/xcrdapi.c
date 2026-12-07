@@ -20,18 +20,12 @@
 #include <zlib.h>
 
 #include <iat_patch.h>
+#include "hresult.h"
 #include <log.h>
 
 #include "game_path.h"
 #include "patch_diagnostics.h"
 #include "bcpack.h"
-
-#define S_OK           ((int32_t)0x00000000u)
-#define E_PENDING      ((int32_t)0x8000000au)
-#define E_NOINTERFACE  ((int32_t)0x80004002u)
-#define E_POINTER      ((int32_t)0x80004003u)
-#define E_OUTOFMEMORY  ((int32_t)0x8007000eu)
-#define E_INVALIDARG   ((int32_t)0x80070057u)
 
 #define COM_SLOT_COUNT 512
 #define SENTINEL_STRIDE 8
@@ -42,18 +36,60 @@ _Static_assert(sizeof(uintptr_t) == SENTINEL_STRIDE, "x86-64 guest required");
 static const uint8_t unknown_iid[16] = {[8] = 0xc0, [15] = 0x46};
 
 static const uint8_t factory_iid[16] = {
-    0x11, 0x9d, 0x95, 0x62, 0x5f, 0xd4, 0x84, 0x48,
-    0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae,
+    0x11,
+    0x9d,
+    0x95,
+    0x62,
+    0x5f,
+    0xd4,
+    0x84,
+    0x48,
+    0xa0,
+    0xa3,
+    0xf7,
+    0x86,
+    0x2e,
+    0xa2,
+    0x43,
+    0xae,
 };
 
 static const uint8_t file_iid[16] = {
-    0x9f, 0x4f, 0x70, 0x43, 0xc6, 0x27, 0x9f, 0x4a,
-    0x88, 0x15, 0xd1, 0x65, 0x27, 0x89, 0x4d, 0xf4,
+    0x9f,
+    0x4f,
+    0x70,
+    0x43,
+    0xc6,
+    0x27,
+    0x9f,
+    0x4a,
+    0x88,
+    0x15,
+    0xd1,
+    0x65,
+    0x27,
+    0x89,
+    0x4d,
+    0xf4,
 };
 
 static const uint8_t status_array_iid[16] = {
-    0x52, 0xd7, 0x66, 0xcd, 0x86, 0x27, 0xf7, 0x44,
-    0x90, 0x70, 0xe2, 0xa6, 0xfd, 0xad, 0x3f, 0x1b,
+    0x52,
+    0xd7,
+    0x66,
+    0xcd,
+    0x86,
+    0x27,
+    0xf7,
+    0x44,
+    0x90,
+    0x70,
+    0xe2,
+    0xa6,
+    0xfd,
+    0xad,
+    0x3f,
+    0x1b,
 };
 
 /* DirectStorage COM base. No D3D12-specific guest fields or interfaces. */
@@ -97,7 +133,8 @@ static uint32_t PE_MS_ABI com_add_ref(struct com_object *object)
 static uint32_t PE_MS_ABI com_release(struct com_object *object)
 {
     unsigned refs = atomic_fetch_sub_explicit(&object->refs, 1,
-                                              memory_order_acq_rel) - 1;
+                                              memory_order_acq_rel) -
+                    1;
     if (refs == 0) {
         log_dbg("DirectStorage %s destroyed: object=%p", object->name,
                 (void *)object);
@@ -111,7 +148,7 @@ static uint32_t PE_MS_ABI com_release(struct com_object *object)
 }
 
 static int32_t PE_MS_ABI com_query(struct com_object *object,
-                                  const void *iid, void **out)
+                                   const void *iid, void **out)
 {
     if (out == NULL)
         PATCH_RETURN_ERROR(E_POINTER);
@@ -212,10 +249,12 @@ static __attribute__((sysv_abi, noipa)) void host_file_close(struct storage_file
 {
     pthread_mutex_lock(&storage_fd_lock);
     file->closed = true;
-    while (file->pending_io) pthread_cond_wait(&storage_fd_idle, &storage_fd_lock);
+    while (file->pending_io)
+        pthread_cond_wait(&storage_fd_idle, &storage_fd_lock);
     {
         int fd = atomic_exchange_explicit(&file->fd, -1, memory_order_acq_rel);
-        if (fd >= 0) close(fd);
+        if (fd >= 0)
+            close(fd);
     }
     pthread_mutex_unlock(&storage_fd_lock);
 }
@@ -236,12 +275,11 @@ static bool PE_MS_ABI status_array_is_complete(struct storage_status_array *stat
 {
     if (index >= status->capacity)
         return false;
-    return atomic_load_explicit(&status->entries[index], memory_order_acquire)
-           != E_PENDING;
+    return atomic_load_explicit(&status->entries[index], memory_order_acquire) != E_PENDING;
 }
 
 static int32_t PE_MS_ABI status_array_get_hresult(struct storage_status_array *status,
-                                                 uint32_t index)
+                                                  uint32_t index)
 {
     if (index >= status->capacity)
         PATCH_RETURN_ERROR(E_INVALIDARG);
@@ -250,8 +288,8 @@ static int32_t PE_MS_ABI status_array_get_hresult(struct storage_status_array *s
 
 /* IDStorageFactoryX */
 static int32_t PE_MS_ABI storage_open(struct com_object *self,
-                                     const uint16_t *path, const void *iid,
-                                     struct storage_file **out)
+                                      const uint16_t *path, const void *iid,
+                                      struct storage_file **out)
 {
     (void)self;
     if (out == NULL)
@@ -343,8 +381,22 @@ extern int xmem_write_physical_pages(const uintptr_t *pages, uint16_t page_offse
                                      const void *data, size_t size);
 
 static const uint8_t queue_iid[16] = {
-    0x0c, 0xcb, 0x02, 0x3c, 0x50, 0xc0, 0x95, 0x41,
-    0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5,
+    0x0c,
+    0xcb,
+    0x02,
+    0x3c,
+    0x50,
+    0xc0,
+    0x95,
+    0x41,
+    0x99,
+    0xa1,
+    0xa1,
+    0xce,
+    0x94,
+    0xba,
+    0x33,
+    0xc5,
 };
 
 struct storage_queue_desc {
@@ -422,7 +474,8 @@ static int retain_file(struct storage_file *file)
 {
     pthread_mutex_lock(&storage_fd_lock);
     int fd = file->closed ? -1 : atomic_load_explicit(&file->fd, memory_order_relaxed);
-    if (fd >= 0) ++file->pending_io;
+    if (fd >= 0)
+        ++file->pending_io;
     pthread_mutex_unlock(&storage_fd_lock);
     return fd;
 }
@@ -430,7 +483,8 @@ static int retain_file(struct storage_file *file)
 static void release_file(struct storage_file *file)
 {
     pthread_mutex_lock(&storage_fd_lock);
-    if (--file->pending_io == 0) pthread_cond_broadcast(&storage_fd_idle);
+    if (--file->pending_io == 0)
+        pthread_cond_broadcast(&storage_fd_idle);
     pthread_mutex_unlock(&storage_fd_lock);
 }
 
@@ -440,8 +494,10 @@ static size_t read_prefix(int fd, void *buffer, size_t size, uint64_t offset)
     size_t n = 0;
     while (n < size) {
         ssize_t got = pread(fd, (char *)buffer + n, size - n, (off_t)(offset + n));
-        if (got < 0 && errno == EINTR) continue;
-        if (got <= 0) break;
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got <= 0)
+            break;
         n += (size_t)got;
     }
     return n;
@@ -451,7 +507,7 @@ static int32_t write_destination(const struct storage_request *r, const void *da
 {
     if (r->options & DS_DESTINATION_PHYSICAL) {
         if (xmem_write_physical_pages(r->destination_pages, r->destination_page_offset,
-                                     data, r->destination_size) != 0)
+                                      data, r->destination_size) != 0)
             return DS_E_FAIL;
     } else {
         memmove(r->destination, data, r->destination_size);
@@ -461,7 +517,7 @@ static int32_t write_destination(const struct storage_request *r, const void *da
 }
 
 static int32_t validate_request(const struct storage_queue *queue,
-                               const struct storage_request *r)
+                                const struct storage_request *r)
 {
     if (r->options & ~DS_SUPPORTED_OPTIONS)
         PATCH_RETURN_ERROR(DS_E_NOTIMPL);
@@ -500,19 +556,26 @@ static int32_t validate_request(const struct storage_queue *queue,
 
 /* Per-worker scratch and per-window output buffers are reused. The coordinator
  * alone publishes output, so overlapping writes retain guest queue order. */
-struct ds_buffer { unsigned char *data; size_t capacity; };
+struct ds_buffer {
+    unsigned char *data;
+    size_t capacity;
+};
 static bool reserve_buffer(struct ds_buffer *b, size_t size)
 {
-    if (b->capacity >= size) return true;
+    if (b->capacity >= size)
+        return true;
     void *p = realloc(b->data, size);
-    if (!p) return false;
-    b->data = p; b->capacity = size;
+    if (!p)
+        return false;
+    b->data = p;
+    b->capacity = size;
     return true;
 }
 static void trim_buffer(struct ds_buffer *b)
 {
     if (b->capacity > 2u * 1024u * 1024u) {
-        free(b->data); *b = (struct ds_buffer){0};
+        free(b->data);
+        *b = (struct ds_buffer){0};
     }
 }
 
@@ -524,18 +587,21 @@ static int32_t decode_request(const struct storage_request *r, const void *input
     unsigned swizzle = (unsigned)((r->options & DS_SWIZZLE_MASK) >> 5);
     const void *data = input;
     size_t size = r->source_size;
-    if (!reserve_buffer(output, r->destination_size)) return E_OUTOFMEMORY;
+    if (!reserve_buffer(output, r->destination_size))
+        return E_OUTOFMEMORY;
     if (zlib) {
         size_t expected = bcpack ? r->intermediate_size : r->destination_size;
         struct ds_buffer *target = (bcpack || swizzle) ? scratch : output;
-        if (!reserve_buffer(target, expected)) return E_OUTOFMEMORY;
+        if (!reserve_buffer(target, expected))
+            return E_OUTOFMEMORY;
         uLongf actual = expected;
         int z = uncompress(target->data, &actual, data, size);
         if (z != Z_OK || actual != expected) {
             log_err("DirectStorage inflate: zlib=%d output=%lu expected=%zu", z, (unsigned long)actual, expected);
             return DS_E_FAIL;
         }
-        data = target->data; size = expected;
+        data = target->data;
+        size = expected;
     }
     if (bcpack) {
         /* Output always differs from the compressed input. Swizzle can use
@@ -543,16 +609,23 @@ static int32_t decode_request(const struct storage_request *r, const void *input
         int rc = bcpack_decode(bcpack, data, size, output->data, r->destination_size);
         if (rc) {
             log_err("DirectStorage BCPack: mode=%u src=%zu dst=%u rc=%d", (unsigned)bcpack, size, r->destination_size, rc);
-            return rc == -3 ? E_OUTOFMEMORY : rc == -4 ? DS_E_NOTIMPL : DS_E_FAIL;
+            return rc == -3 ? E_OUTOFMEMORY : rc == -4 ? DS_E_NOTIMPL
+                                                       : DS_E_FAIL;
         }
-        data = output->data; size = r->destination_size;
+        data = output->data;
+        size = r->destination_size;
     }
-    if (size != r->destination_size) return DS_E_FAIL;
+    if (size != r->destination_size)
+        return DS_E_FAIL;
     if (swizzle) {
         if (data == output->data) {
-            if (!reserve_buffer(scratch, size)) return E_OUTOFMEMORY;
-            if (bcpack_swizzle(swizzle, data, scratch->data, size)) return E_INVALIDARG;
-            struct ds_buffer tmp = *output; *output = *scratch; *scratch = tmp;
+            if (!reserve_buffer(scratch, size))
+                return E_OUTOFMEMORY;
+            if (bcpack_swizzle(swizzle, data, scratch->data, size))
+                return E_INVALIDARG;
+            struct ds_buffer tmp = *output;
+            *output = *scratch;
+            *scratch = tmp;
         } else if (bcpack_swizzle(swizzle, data, output->data, size)) {
             return E_INVALIDARG;
         }
@@ -568,7 +641,8 @@ static void release_entry(struct queue_entry *entry)
         com_release(&entry->status->base);
     } else if (!(entry->request.options & DS_SOURCE_MEMORY) &&
                entry->request.source.file) {
-        if (entry->fd >= 0) release_file(entry->request.source.file);
+        if (entry->fd >= 0)
+            release_file(entry->request.source.file);
         com_release(&entry->request.source.file->base);
     }
     free(entry->destination_pages);
@@ -587,7 +661,9 @@ static void snapshot_destination_pages(struct queue_entry *entry)
         return;
 
     size_t count = ((size_t)request->destination_size +
-                    request->destination_page_offset - 1) / DS_PHYSICAL_PAGE_SIZE + 1;
+                    request->destination_page_offset - 1) /
+                       DS_PHYSICAL_PAGE_SIZE +
+                   1;
     entry->destination_pages = malloc(count * sizeof(*entry->destination_pages));
     if (!entry->destination_pages) {
         entry->request_error = E_OUTOFMEMORY;
@@ -621,42 +697,61 @@ struct ds_ring {
     unsigned *cq_head, *cq_tail, *cq_mask;
     struct io_uring_cqe *cqes;
 };
-static struct ds_ring ring = { .fd = -1 };
-static unsigned load_acquire(const unsigned *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-static void store_release(unsigned *p, unsigned v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static struct ds_ring ring = {.fd = -1};
+static unsigned load_acquire(const unsigned *p)
+{
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+static void store_release(unsigned *p, unsigned v)
+{
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
 static void ring_close(void)
 {
-    if (ring.sqes && ring.sqes != MAP_FAILED) munmap(ring.sqes, ring.sqe_size);
-    if (ring.cq && ring.cq != MAP_FAILED && ring.cq != ring.sq) munmap(ring.cq, ring.cq_size);
-    if (ring.sq && ring.sq != MAP_FAILED) munmap(ring.sq, ring.sq_size);
-    if (ring.fd >= 0) close(ring.fd);
-    ring = (struct ds_ring){ .fd = -1 };
+    if (ring.sqes && ring.sqes != MAP_FAILED)
+        munmap(ring.sqes, ring.sqe_size);
+    if (ring.cq && ring.cq != MAP_FAILED && ring.cq != ring.sq)
+        munmap(ring.cq, ring.cq_size);
+    if (ring.sq && ring.sq != MAP_FAILED)
+        munmap(ring.sq, ring.sq_size);
+    if (ring.fd >= 0)
+        close(ring.fd);
+    ring = (struct ds_ring){.fd = -1};
 }
 static bool ring_open(void)
 {
     ring.fd = (int)syscall(SYS_io_uring_setup, DS_RING_DEPTH, &ring.p);
-    if (ring.fd < 0) return false;
+    if (ring.fd < 0)
+        return false;
     ring.sq_size = ring.p.sq_off.array + ring.p.sq_entries * sizeof(unsigned);
     ring.cq_size = ring.p.cq_off.cqes + ring.p.cq_entries * sizeof(struct io_uring_cqe);
     ring.sqe_size = ring.p.sq_entries * sizeof(struct io_uring_sqe);
-    if (ring.p.sq_entries < DS_IO_DEPTH || ring.p.cq_entries < DS_IO_DEPTH) goto fail;
+    if (ring.p.sq_entries < DS_IO_DEPTH || ring.p.cq_entries < DS_IO_DEPTH)
+        goto fail;
     if (ring.p.features & IORING_FEAT_SINGLE_MMAP) {
-        if (ring.cq_size > ring.sq_size) ring.sq_size = ring.cq_size;
+        if (ring.cq_size > ring.sq_size)
+            ring.sq_size = ring.cq_size;
         ring.cq_size = ring.sq_size;
     }
     ring.sq = mmap(NULL, ring.sq_size, PROT_READ | PROT_WRITE, MAP_SHARED, ring.fd, IORING_OFF_SQ_RING);
-    if (ring.sq == MAP_FAILED) goto fail;
-    ring.cq = (ring.p.features & IORING_FEAT_SINGLE_MMAP) ? ring.sq :
-        mmap(NULL, ring.cq_size, PROT_READ | PROT_WRITE, MAP_SHARED, ring.fd, IORING_OFF_CQ_RING);
-    if (ring.cq == MAP_FAILED) goto fail;
+    if (ring.sq == MAP_FAILED)
+        goto fail;
+    ring.cq = (ring.p.features & IORING_FEAT_SINGLE_MMAP) ? ring.sq : mmap(NULL, ring.cq_size, PROT_READ | PROT_WRITE, MAP_SHARED, ring.fd, IORING_OFF_CQ_RING);
+    if (ring.cq == MAP_FAILED)
+        goto fail;
     ring.sqes = mmap(NULL, ring.sqe_size, PROT_READ | PROT_WRITE, MAP_SHARED, ring.fd, IORING_OFF_SQES);
-    if (ring.sqes == MAP_FAILED) goto fail;
+    if (ring.sqes == MAP_FAILED)
+        goto fail;
 #define DS_SQ(field) ((void *)((char *)ring.sq + ring.p.sq_off.field))
 #define DS_CQ(field) ((void *)((char *)ring.cq + ring.p.cq_off.field))
-    ring.sq_head = DS_SQ(head); ring.sq_tail = DS_SQ(tail);
-    ring.sq_mask = DS_SQ(ring_mask); ring.sq_array = DS_SQ(array);
-    ring.cq_head = DS_CQ(head); ring.cq_tail = DS_CQ(tail);
-    ring.cq_mask = DS_CQ(ring_mask); ring.cqes = DS_CQ(cqes);
+    ring.sq_head = DS_SQ(head);
+    ring.sq_tail = DS_SQ(tail);
+    ring.sq_mask = DS_SQ(ring_mask);
+    ring.sq_array = DS_SQ(array);
+    ring.cq_head = DS_CQ(head);
+    ring.cq_tail = DS_CQ(tail);
+    ring.cq_mask = DS_CQ(ring_mask);
+    ring.cqes = DS_CQ(cqes);
 #undef DS_SQ
 #undef DS_CQ
     return true;
@@ -669,22 +764,25 @@ fail:
  * identity and modification/change timestamps prevent reuse across ordinary
  * replacement or modification of an archive. The coordinator owns the LRU. */
 struct ds_file_key {
-    dev_t dev; ino_t ino; off_t size;
+    dev_t dev;
+    ino_t ino;
+    off_t size;
     struct timespec mtime, ctime;
     bool valid;
 };
 static struct ds_file_key file_key(int fd)
 {
     struct stat st;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) return (struct ds_file_key){0};
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode))
+        return (struct ds_file_key){0};
     return (struct ds_file_key){st.st_dev, st.st_ino, st.st_size, st.st_mtim, st.st_ctim, true};
 }
 static bool same_file(struct ds_file_key a, struct ds_file_key b)
 {
     return a.valid && b.valid && a.dev == b.dev && a.ino == b.ino &&
-        a.size == b.size && a.mtime.tv_sec == b.mtime.tv_sec &&
-        a.mtime.tv_nsec == b.mtime.tv_nsec && a.ctime.tv_sec == b.ctime.tv_sec &&
-        a.ctime.tv_nsec == b.ctime.tv_nsec;
+           a.size == b.size && a.mtime.tv_sec == b.mtime.tv_sec &&
+           a.mtime.tv_nsec == b.mtime.tv_nsec && a.ctime.tv_sec == b.ctime.tv_sec &&
+           a.ctime.tv_nsec == b.ctime.tv_nsec;
 }
 struct ds_cache_entry {
     struct ds_cache_entry *prev, *next;
@@ -698,40 +796,64 @@ static size_t cache_bytes;
 static unsigned cache_count;
 static void cache_unlink(struct ds_cache_entry *c)
 {
-    if (c->prev) c->prev->next = c->next; else cache_first = c->next;
-    if (c->next) c->next->prev = c->prev; else cache_last = c->prev;
+    if (c->prev)
+        c->prev->next = c->next;
+    else
+        cache_first = c->next;
+    if (c->next)
+        c->next->prev = c->prev;
+    else
+        cache_last = c->prev;
 }
 static void cache_front(struct ds_cache_entry *c)
 {
-    c->prev = NULL; c->next = cache_first;
-    if (cache_first) cache_first->prev = c; else cache_last = c;
+    c->prev = NULL;
+    c->next = cache_first;
+    if (cache_first)
+        cache_first->prev = c;
+    else
+        cache_last = c;
     cache_first = c;
 }
 static void cache_evict(struct ds_cache_entry *c)
 {
-    cache_unlink(c); cache_bytes -= c->size; --cache_count; free(c);
+    cache_unlink(c);
+    cache_bytes -= c->size;
+    --cache_count;
+    free(c);
 }
 static const void *cache_find(struct ds_file_key key, uint64_t offset, size_t size)
 {
-    if (!key.valid) return NULL;
+    if (!key.valid)
+        return NULL;
     for (struct ds_cache_entry *c = cache_first; c; c = c->next) {
-        if (!same_file(c->key, key) || offset < c->offset) continue;
+        if (!same_file(c->key, key) || offset < c->offset)
+            continue;
         uint64_t delta = offset - c->offset;
-        if (delta > c->size || size > c->size - (size_t)delta) continue;
-        cache_unlink(c); cache_front(c);
+        if (delta > c->size || size > c->size - (size_t)delta)
+            continue;
+        cache_unlink(c);
+        cache_front(c);
         return c->data + (size_t)delta;
     }
     return NULL;
 }
 static void cache_store(struct ds_file_key key, uint64_t offset, const void *data, size_t size)
 {
-    if (!key.valid || !size || size > DS_MERGE_BYTES || cache_find(key, offset, size)) return;
+    if (!key.valid || !size || size > DS_MERGE_BYTES || cache_find(key, offset, size))
+        return;
     while (cache_last && (cache_bytes + size > DS_CACHE_BYTES || cache_count >= DS_CACHE_ENTRIES))
         cache_evict(cache_last);
     struct ds_cache_entry *c = malloc(sizeof(*c) + size);
-    if (!c) return; /* caching is optional, not part of request correctness */
-    c->key = key; c->offset = offset; c->size = size;
-    memcpy(c->data, data, size); cache_front(c); cache_bytes += size; ++cache_count;
+    if (!c)
+        return; /* caching is optional, not part of request correctness */
+    c->key = key;
+    c->offset = offset;
+    c->size = size;
+    memcpy(c->data, data, size);
+    cache_front(c);
+    cache_bytes += size;
+    ++cache_count;
 }
 
 struct ds_job {
@@ -770,15 +892,21 @@ static void wake_scheduler(void)
 {
     uint64_t one = 1;
     ssize_t n;
-    do { n = write(wake_fd, &one, sizeof(one)); } while (n < 0 && errno == EINTR);
-    if (n < 0 && errno != EAGAIN) abort();
+    do {
+        n = write(wake_fd, &one, sizeof(one));
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && errno != EAGAIN)
+        abort();
 }
 static void drain_wake(void)
 {
     uint64_t value;
     ssize_t n;
-    do { n = read(wake_fd, &value, sizeof(value)); } while (n < 0 && errno == EINTR);
-    if (n < 0 && errno != EAGAIN) abort();
+    do {
+        n = read(wake_fd, &value, sizeof(value));
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && errno != EAGAIN)
+        abort();
 }
 static void job_done(struct ds_job *job)
 {
@@ -790,11 +918,16 @@ static void *decode_worker(void *arg)
     struct ds_buffer scratch = {0};
     for (;;) {
         pthread_mutex_lock(&work_lock);
-        while (!work_first && !workers_stop) pthread_cond_wait(&work_ready, &work_lock);
-        if (!work_first && workers_stop) { pthread_mutex_unlock(&work_lock); break; }
+        while (!work_first && !workers_stop)
+            pthread_cond_wait(&work_ready, &work_lock);
+        if (!work_first && workers_stop) {
+            pthread_mutex_unlock(&work_lock);
+            break;
+        }
         struct ds_job *job = work_first;
         work_first = job->next;
-        if (!work_first) work_last = NULL;
+        if (!work_first)
+            work_last = NULL;
         pthread_mutex_unlock(&work_lock);
         job->hr = decode_request(&job->entry->request, job->input, &job->output, &scratch);
         trim_buffer(&scratch);
@@ -806,29 +939,43 @@ static void *decode_worker(void *arg)
 }
 static void dispatch_job(struct ds_job *job, const void *input)
 {
-    job->input = input; job->next = NULL;
+    job->input = input;
+    job->next = NULL;
     job->passthrough = !(job->entry->request.options & (DS_ZLIB | DS_BCPACK_MASK | DS_SWIZZLE_MASK));
-    if (job->passthrough) { job->hr = S_OK; job_done(job); return; }
+    if (job->passthrough) {
+        job->hr = S_OK;
+        job_done(job);
+        return;
+    }
     if (!worker_count) {
         job->hr = decode_request(&job->entry->request, input, &job->output, &inline_scratch);
-        trim_buffer(&inline_scratch); job_done(job); return;
+        trim_buffer(&inline_scratch);
+        job_done(job);
+        return;
     }
     pthread_mutex_lock(&work_lock);
-    if (work_last) work_last->next = job; else work_first = job;
+    if (work_last)
+        work_last->next = job;
+    else
+        work_first = job;
     work_last = job;
     pthread_cond_signal(&work_ready);
     pthread_mutex_unlock(&work_lock);
 }
 static void fail_job(struct ds_job *job, int32_t hr)
 {
-    job->hr = hr; job_done(job);
+    job->hr = hr;
+    job_done(job);
 }
 static void dispatch_file_bytes(struct ds_job *job, const void *data)
 {
     size_t size = job->entry->request.source_size;
     /* Own the bytes until ordered retirement; a merged group/cache may be
      * freed immediately after dispatch without racing decode workers. */
-    if (!reserve_buffer(&job->source, size)) { fail_job(job, E_OUTOFMEMORY); return; }
+    if (!reserve_buffer(&job->source, size)) {
+        fail_job(job, E_OUTOFMEMORY);
+        return;
+    }
     memcpy(job->source.data, data, size);
     dispatch_job(job, job->source.data);
 }
@@ -841,14 +988,18 @@ static void group_complete(struct ds_group *g, size_t valid)
         size_t delta = (size_t)(job->entry->request.file_offset - g->offset);
         if (delta > valid || job->entry->request.source_size > valid - delta)
             fail_job(job, DS_E_FAIL);
-        else dispatch_file_bytes(job, g->buffer.data + delta);
+        else
+            dispatch_file_bytes(job, g->buffer.data + delta);
     }
-    free(g->buffer.data); free(g);
+    free(g->buffer.data);
+    free(g);
 }
 static void group_fail(struct ds_group *g, int32_t hr)
 {
-    for (unsigned i = 0; i < g->count; ++i) fail_job(g->jobs[i], hr);
-    free(g->buffer.data); free(g);
+    for (unsigned i = 0; i < g->count; ++i)
+        fail_job(g->jobs[i], hr);
+    free(g->buffer.data);
+    free(g);
 }
 static void group_pread(struct ds_group *g, size_t already)
 {
@@ -863,7 +1014,10 @@ static bool ring_draining;
 static void pending_push(struct ds_group *g)
 {
     g->next = NULL;
-    if (pending_last) pending_last->next = g; else pending_first = g;
+    if (pending_last)
+        pending_last->next = g;
+    else
+        pending_first = g;
     pending_last = g;
 }
 static struct ds_group *pending_pop(void)
@@ -871,23 +1025,28 @@ static struct ds_group *pending_pop(void)
     struct ds_group *g = pending_first;
     if (g) {
         pending_first = g->next;
-        if (!pending_first) pending_last = NULL;
+        if (!pending_first)
+            pending_last = NULL;
         g->next = NULL;
     }
     return g;
 }
 static bool reap_groups(void)
 {
-    if (ring.fd < 0) return false;
+    if (ring.fd < 0)
+        return false;
     bool progress = false;
     unsigned head = load_acquire(ring.cq_head), tail = load_acquire(ring.cq_tail);
     while (head != tail) {
         struct io_uring_cqe cqe = ring.cqes[head & *ring.cq_mask];
         store_release(ring.cq_head, ++head);
         struct ds_group *g = (struct ds_group *)(uintptr_t)cqe.user_data;
-        if (!g || !ring_inflight) abort();
-        --ring_inflight; progress = true;
-        if (cqe.res == (int)g->size) group_complete(g, g->size);
+        if (!g || !ring_inflight)
+            abort();
+        --ring_inflight;
+        progress = true;
+        if (cqe.res == (int)g->size)
+            group_complete(g, g->size);
         else {
             size_t valid = cqe.res > 0 && (size_t)cqe.res <= g->size ? (size_t)cqe.res : 0;
             if (cqe.res == -EINVAL || cqe.res == -EOPNOTSUPP || cqe.res == -ENOSYS)
@@ -897,46 +1056,64 @@ static bool reap_groups(void)
     }
     if (ring_draining && !ring_inflight) {
         log_warn("DirectStorage: io_uring unavailable for reads, switching to pread");
-        ring_close(); progress = true;
+        ring_close();
+        progress = true;
     }
     return progress;
 }
 static bool replenish_io(void)
 {
-    if (!pending_first) return false;
+    if (!pending_first)
+        return false;
     if (ring.fd < 0) {
         struct ds_group *g = pending_pop();
-        if (!reserve_buffer(&g->buffer, g->size)) group_fail(g, E_OUTOFMEMORY);
-        else group_pread(g, 0);
+        if (!reserve_buffer(&g->buffer, g->size))
+            group_fail(g, E_OUTOFMEMORY);
+        else
+            group_pread(g, 0);
         return true;
     }
-    if (ring_draining || ring_inflight >= DS_IO_DEPTH) return false;
+    if (ring_draining || ring_inflight >= DS_IO_DEPTH)
+        return false;
     struct ds_group *batch[DS_IO_DEPTH];
     unsigned n = 0, room = DS_IO_DEPTH - ring_inflight;
     unsigned start = load_acquire(ring.sq_tail), mask = *ring.sq_mask;
     unsigned free_sq = ring.p.sq_entries - (start - load_acquire(ring.sq_head));
-    if (room > free_sq) room = free_sq;
+    if (room > free_sq)
+        room = free_sq;
     bool progress = false;
     while (n < room && pending_first) {
-        struct ds_group *g = pending_pop(); progress = true;
-        if (!reserve_buffer(&g->buffer, g->size)) { group_fail(g, E_OUTOFMEMORY); continue; }
+        struct ds_group *g = pending_pop();
+        progress = true;
+        if (!reserve_buffer(&g->buffer, g->size)) {
+            group_fail(g, E_OUTOFMEMORY);
+            continue;
+        }
         unsigned slot = (start + n) & mask;
         struct io_uring_sqe *sqe = &ring.sqes[slot];
         memset(sqe, 0, sizeof(*sqe));
-        sqe->opcode = IORING_OP_READ; sqe->fd = g->fd; sqe->off = g->offset;
-        sqe->addr = (uintptr_t)g->buffer.data; sqe->len = (uint32_t)g->size;
-        sqe->user_data = (uintptr_t)g; ring.sq_array[slot] = slot;
+        sqe->opcode = IORING_OP_READ;
+        sqe->fd = g->fd;
+        sqe->off = g->offset;
+        sqe->addr = (uintptr_t)g->buffer.data;
+        sqe->len = (uint32_t)g->size;
+        sqe->user_data = (uintptr_t)g;
+        ring.sq_array[slot] = slot;
         batch[n++] = g;
     }
-    if (!n) return progress;
+    if (!n)
+        return progress;
     store_release(ring.sq_tail, start + n);
     unsigned accepted = 0;
     while (accepted < n) {
         long rc = syscall(SYS_io_uring_enter, ring.fd, n - accepted, 0u, 0u, NULL, 0u);
         accepted = load_acquire(ring.sq_head) - start;
-        if (accepted > n) abort();
-        if (accepted == n) break;
-        if (rc > 0 || (rc < 0 && errno == EINTR)) continue;
+        if (accepted > n)
+            abort();
+        if (accepted == n)
+            break;
+        if (rc > 0 || (rc < 0 && errno == EINTR))
+            continue;
         /* No SQPOLL: retract only SQEs the kernel has not consumed. Keep
          * accepted groups alive until their CQEs have been reaped. */
         store_release(ring.sq_tail, start + accepted);
@@ -947,9 +1124,12 @@ static bool replenish_io(void)
     /* Restore unsent groups at the front in their original order. */
     for (unsigned i = n; i > accepted; --i) {
         struct ds_group *g = batch[i - 1];
-        free(g->buffer.data); g->buffer = (struct ds_buffer){0};
-        g->next = pending_first; pending_first = g;
-        if (!pending_last) pending_last = g;
+        free(g->buffer.data);
+        g->buffer = (struct ds_buffer){0};
+        g->next = pending_first;
+        pending_first = g;
+        if (!pending_last)
+            pending_last = g;
     }
     return true;
 }
@@ -957,7 +1137,8 @@ static int compare_jobs(const void *a, const void *b)
 {
     const struct ds_job *x = *(struct ds_job *const *)a;
     const struct ds_job *y = *(struct ds_job *const *)b;
-    if (x->entry->fd != y->entry->fd) return x->entry->fd < y->entry->fd ? -1 : 1;
+    if (x->entry->fd != y->entry->fd)
+        return x->entry->fd < y->entry->fd ? -1 : 1;
     uint64_t xo = x->entry->request.file_offset, yo = y->entry->request.file_offset;
     return (xo > yo) - (xo < yo);
 }
@@ -968,15 +1149,18 @@ static bool merge_group(struct ds_group *g, struct ds_job *job)
 {
     const struct storage_request *r = &job->entry->request;
     if (!g || g->fd != job->entry->fd || g->count == DS_WINDOW ||
-        g->size > DS_MERGE_BYTES || !same_file(g->key, job->key)) return false;
+        g->size > DS_MERGE_BYTES || !same_file(g->key, job->key))
+        return false;
     uint64_t old_end = g->offset + g->size, end = r->file_offset + r->source_size;
     uint64_t gap = r->file_offset > old_end ? r->file_offset - old_end : 0;
     size_t extra = end > old_end ? (size_t)(end - (r->file_offset > old_end ? r->file_offset : old_end)) : 0;
     size_t covered = g->covered + extra;
     uint64_t span = end > old_end ? end - g->offset : g->size;
     size_t gap_limit = covered > DS_MERGE_GAP ? DS_MERGE_GAP : covered;
-    if (span > DS_MERGE_BYTES || gap > gap_limit || span - covered > covered) return false;
-    g->size = (size_t)span; g->covered = covered;
+    if (span > DS_MERGE_BYTES || gap > gap_limit || span - covered > covered)
+        return false;
+    g->size = (size_t)span;
+    g->covered = covered;
     g->jobs[g->count++] = job;
     return true;
 }
@@ -987,14 +1171,23 @@ static void group_jobs(struct ds_job **jobs, unsigned count)
     for (unsigned i = 0; i < count; ++i) {
         struct ds_job *job = jobs[i];
         const struct storage_request *r = &job->entry->request;
-        if (merge_group(g, job)) continue;
-        if (g) pending_push(g);
+        if (merge_group(g, job))
+            continue;
+        if (g)
+            pending_push(g);
         g = calloc(1, sizeof(*g));
-        if (!g) { fail_job(job, E_OUTOFMEMORY); continue; }
-        g->fd = job->entry->fd; g->key = job->key; g->offset = r->file_offset;
-        g->size = g->covered = r->source_size; g->jobs[g->count++] = job;
+        if (!g) {
+            fail_job(job, E_OUTOFMEMORY);
+            continue;
+        }
+        g->fd = job->entry->fd;
+        g->key = job->key;
+        g->offset = r->file_offset;
+        g->size = g->covered = r->source_size;
+        g->jobs[g->count++] = job;
     }
-    if (g) pending_push(g);
+    if (g)
+        pending_push(g);
 }
 
 static pthread_mutex_t scheduler_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1011,7 +1204,10 @@ static void push_ready(struct storage_queue *queue)
 {
     pthread_mutex_lock(&scheduler_lock);
     queue->ready_next = NULL;
-    if (ready_last) ready_last->ready_next = queue; else ready_first = queue;
+    if (ready_last)
+        ready_last->ready_next = queue;
+    else
+        ready_first = queue;
     ready_last = queue;
     pthread_mutex_unlock(&scheduler_lock);
     wake_scheduler();
@@ -1019,16 +1215,26 @@ static void push_ready(struct storage_queue *queue)
 static struct storage_queue *pop_ready(void)
 {
     pthread_mutex_lock(&scheduler_lock);
-    if (!ready_first) { pthread_mutex_unlock(&scheduler_lock); return NULL; }
+    if (!ready_first) {
+        pthread_mutex_unlock(&scheduler_lock);
+        return NULL;
+    }
     static unsigned turns;
     struct storage_queue *best = ready_first, *best_prev = NULL, *prev = ready_first;
     if (++turns % 8u) {
         for (struct storage_queue *q = ready_first->ready_next; q; prev = q, q = q->ready_next) {
-            if (q->desc.priority > best->desc.priority) { best = q; best_prev = prev; }
+            if (q->desc.priority > best->desc.priority) {
+                best = q;
+                best_prev = prev;
+            }
         }
     }
-    if (best_prev) best_prev->ready_next = best->ready_next; else ready_first = best->ready_next;
-    if (ready_last == best) ready_last = best_prev;
+    if (best_prev)
+        best_prev->ready_next = best->ready_next;
+    else
+        ready_first = best->ready_next;
+    if (ready_last == best)
+        ready_last = best_prev;
     best->ready_next = NULL;
     pthread_mutex_unlock(&scheduler_lock);
     return best;
@@ -1040,39 +1246,56 @@ static struct queue_entry *queue_at(struct storage_queue *q, size_t i)
 static void active_append(struct storage_queue *q)
 {
     q->active_next = NULL;
-    if (active_last) active_last->active_next = q; else active_first = q;
+    if (active_last)
+        active_last->active_next = q;
+    else
+        active_first = q;
     active_last = q;
 }
 static void collect_ready(void)
 {
     struct storage_queue *q;
-    while ((q = pop_ready()) != NULL) { active_append(q); ++active_queues; }
+    while ((q = pop_ready()) != NULL) {
+        active_append(q);
+        ++active_queues;
+    }
 }
 static void publish_job(struct storage_queue *queue, struct ds_job *job)
 {
     struct queue_entry *entry = job->entry;
     int32_t hr = job->hr;
-    if (hr == S_OK) hr = write_destination(&entry->request, job->passthrough ? job->input : job->output.data);
+    if (hr == S_OK)
+        hr = write_destination(&entry->request, job->passthrough ? job->input : job->output.data);
     if (hr < 0) {
         PATCH_LOG(err, "DirectStorage read failed: queue=%p options=0x%llx offset=0x%llx src=%u dst=%u HRESULT=0x%08x",
                   (void *)queue, (unsigned long long)entry->request.options,
                   (unsigned long long)entry->request.file_offset, entry->request.source_size,
                   entry->request.destination_size, (unsigned)hr);
-        if (queue->batch_error == S_OK) queue->batch_error = hr;
+        if (queue->batch_error == S_OK)
+            queue->batch_error = hr;
     }
     release_entry(entry);
 }
 static void recycle_job(struct ds_job *job)
 {
-    if (job->source.capacity > DS_REUSE_BYTES) { free(job->source.data); job->source = (struct ds_buffer){0}; }
-    if (job->output.capacity > DS_REUSE_BYTES) { free(job->output.data); job->output = (struct ds_buffer){0}; }
-    jobs_bytes -= job->cost; --jobs_used; job->used = false;
+    if (job->source.capacity > DS_REUSE_BYTES) {
+        free(job->source.data);
+        job->source = (struct ds_buffer){0};
+    }
+    if (job->output.capacity > DS_REUSE_BYTES) {
+        free(job->output.data);
+        job->output = (struct ds_buffer){0};
+    }
+    jobs_bytes -= job->cost;
+    --jobs_used;
+    job->used = false;
 }
 static void advance_queue(struct storage_queue *q)
 {
     pthread_mutex_lock(&q->lock);
     q->head = (q->head + 1) % q->desc.capacity;
-    --q->count; --q->submitted;
+    --q->count;
+    --q->submitted;
     pthread_cond_broadcast(&q->space);
     pthread_mutex_unlock(&q->lock);
 }
@@ -1086,9 +1309,13 @@ static bool retire_queues(void)
         while (q->inflight_head && atomic_load_explicit(&q->inflight_head->done, memory_order_acquire)) {
             struct ds_job *job = q->inflight_head;
             q->inflight_head = job->queue_next;
-            if (!q->inflight_head) q->inflight_tail = NULL;
+            if (!q->inflight_head)
+                q->inflight_tail = NULL;
             --q->admitted;
-            publish_job(q, job); recycle_job(job); advance_queue(q); progress = true;
+            publish_job(q, job);
+            recycle_job(job);
+            advance_queue(q);
+            progress = true;
         }
         /* Status markers and memory-source requests are admission barriers. */
         while (!q->admitted) {
@@ -1096,23 +1323,36 @@ static bool retire_queues(void)
             struct queue_entry *first = q->submitted ? queue_at(q, 0) : NULL;
             bool status = first && first->is_status;
             pthread_mutex_unlock(&q->lock);
-            if (!status) break;
+            if (!status)
+                break;
             atomic_store_explicit(&first->status->entries[first->index], q->batch_error, memory_order_release);
             if (q->batch_error < 0)
                 PATCH_LOG(err, "DirectStorage status: queue=%p index=%u HRESULT=0x%08x", (void *)q, first->index, (unsigned)q->batch_error);
-            q->batch_error = S_OK; release_entry(first); advance_queue(q); progress = true;
+            q->batch_error = S_OK;
+            release_entry(first);
+            advance_queue(q);
+            progress = true;
         }
         pthread_mutex_lock(&q->lock);
         bool idle = !q->submitted;
-        if (idle) q->scheduled = false;
+        if (idle)
+            q->scheduled = false;
         pthread_mutex_unlock(&q->lock);
         if (idle) {
-            if (q->admitted) abort();
-            if (prev) prev->active_next = next; else active_first = next;
-            if (active_last == q) active_last = prev;
-            q->active_next = NULL; --active_queues;
-            com_release(&q->base); progress = true;
-        } else prev = q;
+            if (q->admitted)
+                abort();
+            if (prev)
+                prev->active_next = next;
+            else
+                active_first = next;
+            if (active_last == q)
+                active_last = prev;
+            q->active_next = NULL;
+            --active_queues;
+            com_release(&q->base);
+            progress = true;
+        } else
+            prev = q;
         q = next;
     }
     return progress;
@@ -1120,33 +1360,58 @@ static bool retire_queues(void)
 static struct ds_job *admit_job(struct storage_queue *q)
 {
     pthread_mutex_lock(&q->lock);
-    if (q->admitted >= q->submitted || jobs_used == DS_WINDOW) { pthread_mutex_unlock(&q->lock); return NULL; }
+    if (q->admitted >= q->submitted || jobs_used == DS_WINDOW) {
+        pthread_mutex_unlock(&q->lock);
+        return NULL;
+    }
     struct queue_entry *entry = queue_at(q, q->admitted);
     bool memory = (entry->request.options & DS_SOURCE_MEMORY) != 0;
     if (entry->is_status || (q->admitted && (memory || (q->inflight_head->entry->request.options & DS_SOURCE_MEMORY)))) {
-        pthread_mutex_unlock(&q->lock); return NULL;
+        pthread_mutex_unlock(&q->lock);
+        return NULL;
     }
     size_t cost = (size_t)entry->request.source_size + entry->request.destination_size;
     int32_t hr = entry->request_error;
-    if (hr == S_OK) hr = validate_request(q, &entry->request);
-    if (hr != S_OK) cost = 0;
+    if (hr == S_OK)
+        hr = validate_request(q, &entry->request);
+    if (hr != S_OK)
+        cost = 0;
     if (jobs_used && (jobs_bytes >= DS_WINDOW_BYTES || cost > DS_WINDOW_BYTES - jobs_bytes)) {
-        pthread_mutex_unlock(&q->lock); return NULL;
+        pthread_mutex_unlock(&q->lock);
+        return NULL;
     }
     struct ds_job *job = NULL;
-    for (unsigned i = 0; i < DS_WINDOW; ++i) if (!job_pool[i].used) { job = &job_pool[i]; break; }
-    if (!job) abort();
-    job->used = true; job->entry = entry; job->cost = cost; job->hr = hr;
-    job->passthrough = false; job->input = NULL; job->next = job->queue_next = NULL;
-    job->key = (struct ds_file_key){0}; atomic_store_explicit(&job->done, false, memory_order_relaxed);
-    if (q->inflight_tail) q->inflight_tail->queue_next = job; else q->inflight_head = job;
-    q->inflight_tail = job; ++q->admitted; ++jobs_used; jobs_bytes += cost;
+    for (unsigned i = 0; i < DS_WINDOW; ++i)
+        if (!job_pool[i].used) {
+            job = &job_pool[i];
+            break;
+        }
+    if (!job)
+        abort();
+    job->used = true;
+    job->entry = entry;
+    job->cost = cost;
+    job->hr = hr;
+    job->passthrough = false;
+    job->input = NULL;
+    job->next = job->queue_next = NULL;
+    job->key = (struct ds_file_key){0};
+    atomic_store_explicit(&job->done, false, memory_order_relaxed);
+    if (q->inflight_tail)
+        q->inflight_tail->queue_next = job;
+    else
+        q->inflight_head = job;
+    q->inflight_tail = job;
+    ++q->admitted;
+    ++jobs_used;
+    jobs_bytes += cost;
     pthread_mutex_unlock(&q->lock);
     return job;
 }
 static bool admit_queues(void)
 {
-    struct ds_job *sorted[DS_WINDOW]; unsigned nsorted = 0;
+    struct ds_job *sorted[DS_WINDOW];
+    unsigned nsorted = 0;
     bool progress = false;
     /* Weighted round robin across currently submitted queues. Collect a
      * shared lookahead, then sort file requests globally rather than per queue. */
@@ -1155,23 +1420,39 @@ static bool admit_queues(void)
         unsigned count = active_queues;
         while (count-- && jobs_used < DS_WINDOW && active_first) {
             struct storage_queue *q = active_first;
-            active_first = q->active_next; if (!active_first) active_last = NULL;
+            active_first = q->active_next;
+            if (!active_first)
+                active_last = NULL;
             active_append(q);
             unsigned quota = 8u * (unsigned)(q->desc.priority + 2);
             for (unsigned i = 0; i < quota; ++i) {
                 struct ds_job *job = admit_job(q);
-                if (!job) break;
+                if (!job)
+                    break;
                 progress = round = true;
-                if (job->hr != S_OK) { job_done(job); continue; }
+                if (job->hr != S_OK) {
+                    job_done(job);
+                    continue;
+                }
                 const struct storage_request *r = &job->entry->request;
-                if (r->options & DS_SOURCE_MEMORY) { dispatch_job(job, r->source.memory); break; }
-                if (job->entry->fd < 0) { fail_job(job, DS_E_FAIL); continue; }
+                if (r->options & DS_SOURCE_MEMORY) {
+                    dispatch_job(job, r->source.memory);
+                    break;
+                }
+                if (job->entry->fd < 0) {
+                    fail_job(job, DS_E_FAIL);
+                    continue;
+                }
                 job->key = file_key(job->entry->fd);
                 const void *cached = cache_find(job->key, r->file_offset, r->source_size);
-                if (cached) dispatch_file_bytes(job, cached); else sorted[nsorted++] = job;
+                if (cached)
+                    dispatch_file_bytes(job, cached);
+                else
+                    sorted[nsorted++] = job;
             }
         }
-        if (!round || jobs_used == DS_WINDOW || jobs_bytes >= DS_WINDOW_BYTES) break;
+        if (!round || jobs_used == DS_WINDOW || jobs_bytes >= DS_WINDOW_BYTES)
+            break;
     }
     group_jobs(sorted, nsorted);
     return progress;
@@ -1187,17 +1468,22 @@ static void wait_scheduler(void)
 {
     struct pollfd fds[2] = {{.fd = wake_fd, .events = POLLIN}, {.fd = ring.fd, .events = POLLIN}};
     int rc;
-    do { rc = poll(fds, ring_inflight ? 2 : 1, -1); } while (rc < 0 && errno == EINTR);
+    do {
+        rc = poll(fds, ring_inflight ? 2 : 1, -1);
+    } while (rc < 0 && errno == EINTR);
     if (rc < 0 || (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) ||
         (ring_inflight && (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)))) {
-        log_err("DirectStorage: scheduler poll failed; cannot release kernel-owned buffers"); abort();
+        log_err("DirectStorage: scheduler poll failed; cannot release kernel-owned buffers");
+        abort();
     }
 }
 static void *scheduler_main(void *arg)
 {
     (void)arg;
-    for (unsigned i = 0; i < DS_WINDOW; ++i) atomic_init(&job_pool[i].done, false);
-    if (!ring_open()) log_warn("DirectStorage: io_uring setup unavailable, switching to pread");
+    for (unsigned i = 0; i < DS_WINDOW; ++i)
+        atomic_init(&job_pool[i].done, false);
+    if (!ring_open())
+        log_warn("DirectStorage: io_uring setup unavailable, switching to pread");
     log_info("DirectStorage scheduler: io=%s workers=%u depth=%u lookahead=%u cache=%u MiB",
              ring.fd >= 0 ? "io_uring" : "pread", worker_count, DS_IO_DEPTH, DS_WINDOW, DS_CACHE_BYTES >> 20);
     for (;;) {
@@ -1207,55 +1493,77 @@ static void *scheduler_main(void *arg)
         progress |= retire_queues();
         progress |= admit_queues();
         progress |= replenish_io();
-        if (!active_first && !pending_first && !ring_inflight && should_stop()) break;
-        if (!progress) wait_scheduler();
+        if (!active_first && !pending_first && !ring_inflight && should_stop())
+            break;
+        if (!progress)
+            wait_scheduler();
     }
     ring_close();
-    for (unsigned i = 0; i < DS_WINDOW; ++i) { free(job_pool[i].output.data); free(job_pool[i].source.data); }
-    while (cache_last) cache_evict(cache_last);
+    for (unsigned i = 0; i < DS_WINDOW; ++i) {
+        free(job_pool[i].output.data);
+        free(job_pool[i].source.data);
+    }
+    while (cache_last)
+        cache_evict(cache_last);
     free(inline_scratch.data);
     return NULL;
 }
 static void scheduler_init(void)
 {
     wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (wake_fd < 0) return;
+    if (wake_fd < 0)
+        return;
     for (; worker_count < DS_WORKERS; ++worker_count)
-        if (pthread_create(&worker_threads[worker_count], NULL, decode_worker, NULL)) break;
-    if (!pthread_create(&scheduler_thread, NULL, scheduler_main, NULL)) scheduler_ok = true;
+        if (pthread_create(&worker_threads[worker_count], NULL, decode_worker, NULL))
+            break;
+    if (!pthread_create(&scheduler_thread, NULL, scheduler_main, NULL))
+        scheduler_ok = true;
     else {
-        pthread_mutex_lock(&work_lock); workers_stop = true;
-        pthread_cond_broadcast(&work_ready); pthread_mutex_unlock(&work_lock);
-        for (unsigned i = 0; i < worker_count; ++i) pthread_join(worker_threads[i], NULL);
+        pthread_mutex_lock(&work_lock);
+        workers_stop = true;
+        pthread_cond_broadcast(&work_ready);
+        pthread_mutex_unlock(&work_lock);
+        for (unsigned i = 0; i < worker_count; ++i)
+            pthread_join(worker_threads[i], NULL);
         worker_count = 0;
-        close(wake_fd); wake_fd = -1;
+        close(wake_fd);
+        wake_fd = -1;
     }
 }
 /* The loader must stop guest calls before unloading this module. */
 __attribute__((destructor)) static void scheduler_shutdown(void)
 {
-    if (!scheduler_ok) return;
-    pthread_mutex_lock(&scheduler_lock); scheduler_stop = true;
-    pthread_mutex_unlock(&scheduler_lock); wake_scheduler();
+    if (!scheduler_ok)
+        return;
+    pthread_mutex_lock(&scheduler_lock);
+    scheduler_stop = true;
+    pthread_mutex_unlock(&scheduler_lock);
+    wake_scheduler();
     pthread_join(scheduler_thread, NULL);
-    pthread_mutex_lock(&work_lock); workers_stop = true;
-    pthread_cond_broadcast(&work_ready); pthread_mutex_unlock(&work_lock);
-    for (unsigned i = 0; i < worker_count; ++i) pthread_join(worker_threads[i], NULL);
-    close(wake_fd); wake_fd = -1;
+    pthread_mutex_lock(&work_lock);
+    workers_stop = true;
+    pthread_cond_broadcast(&work_ready);
+    pthread_mutex_unlock(&work_lock);
+    for (unsigned i = 0; i < worker_count; ++i)
+        pthread_join(worker_threads[i], NULL);
+    close(wake_fd);
+    wake_fd = -1;
 }
 
 /* Caller holds queue lock. Snapshot PFNs on the guest submitting thread,
  * never from a delayed worker. The scheduler reference keeps the queue alive. */
 static void submit_locked(struct storage_queue *queue)
 {
-    if (queue->count == queue->submitted) return;
+    if (queue->count == queue->submitted)
+        return;
     for (size_t i = queue->submitted; i < queue->count; ++i) {
         struct queue_entry *entry = queue_at(queue, i);
         snapshot_destination_pages(entry);
         if (!entry->is_status && !(entry->request.options & DS_SOURCE_MEMORY) &&
             entry->request.source.file && entry->request_error == S_OK) {
             entry->fd = retain_file(entry->request.source.file);
-            if (entry->fd < 0) entry->request_error = DS_E_FAIL;
+            if (entry->fd < 0)
+                entry->request_error = DS_E_FAIL;
         }
     }
     queue->submitted = queue->count;
@@ -1270,12 +1578,13 @@ static void submit_locked(struct storage_queue *queue)
 static struct queue_entry *append_entry(struct storage_queue *queue)
 {
     while (queue->count >= (size_t)queue->desc.capacity - 1u) {
-        if (!(queue->desc.options & 1)) submit_locked(queue);
+        if (!(queue->desc.options & 1))
+            submit_locked(queue);
         if (queue->count >= (size_t)queue->desc.capacity - 1u)
             pthread_cond_wait(&queue->space, &queue->lock);
     }
     struct queue_entry *entry = queue_at(queue, queue->count++);
-    *entry = (struct queue_entry){ .fd = -1 };
+    *entry = (struct queue_entry){.fd = -1};
     return entry;
 }
 
@@ -1325,8 +1634,8 @@ static __attribute__((sysv_abi, noipa)) void host_enqueue_status(
 }
 
 static void PE_MS_ABI queue_enqueue_status(struct storage_queue *queue,
-                                          struct storage_status_array *status,
-                                          uint32_t index)
+                                           struct storage_status_array *status,
+                                           uint32_t index)
 {
     host_enqueue_status(queue, status, index);
 }
@@ -1361,7 +1670,7 @@ static void queue_destroy(struct com_object *object)
 }
 
 static int32_t PE_MS_ABI factory_create_queue1(struct com_object *self,
-    const struct storage_queue_desc *desc, const void *iid, void **out)
+                                               const struct storage_queue_desc *desc, const void *iid, void **out)
 {
     (void)self;
     if (!out)

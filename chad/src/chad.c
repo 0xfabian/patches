@@ -8,15 +8,11 @@
 #include <stdatomic.h>
 
 #include <iat_patch.h>
+#include "hresult.h"
 #include "patch_diagnostics.h"
 
-#define S_OK                           ((int32_t)0x00000000)
-#define E_POINTER                      ((int32_t)0x80004003)
-#define E_INVALIDARG                   ((int32_t)0x80070057)
-#define E_OUTOFMEMORY                  ((int32_t)0x8007000e)
-
-#define XDSP_E_NO_DEVICE_RESOURCES     ((int32_t)0x8ac810a2)
-#define XDSP_E_NOT_ALL_DEACTIVATED     ((int32_t)0x8ac810a4)
+#define XDSP_E_NO_DEVICE_RESOURCES ((int32_t)0x8ac810a2)
+#define XDSP_E_NOT_ALL_DEACTIVATED ((int32_t)0x8ac810a4)
 
 /*
  * Reverse-engineered guest structures.
@@ -200,9 +196,8 @@ static int32_t PE_MS_ABI XDspDisconnect(void *handle)
 
     *link = client->next;
 
-    fprintf(stderr,
-            "[INFO] XDspDisconnect: client=%p\n",
-            handle);
+    log_info("XDspDisconnect: client=%p",
+             handle);
 
     free(client);
 
@@ -261,13 +256,12 @@ static int32_t PE_MS_ABI XDspActivate(
     if (frames == 0 || frames > 0x800 ||
         channels == 0 || channels > 2) {
 
-        fprintf(stderr,
-                "[WARN] XDspActivate: unsupported dimensions "
-                "kind=%u options=0x%x frames=%u channels=%u\n",
-                params->kind,
-                params->options,
-                frames,
-                channels);
+        log_warn("XDspActivate: unsupported dimensions "
+                 "kind=%u options=0x%x frames=%u channels=%u",
+                 params->kind,
+                 params->options,
+                 frames,
+                 channels);
 
         pthread_mutex_unlock(&dsp_lock);
         PATCH_RETURN_ERROR(E_INVALIDARG);
@@ -299,18 +293,17 @@ static int32_t PE_MS_ABI XDspActivate(
     *out_status = &stream->status;
     *out_stream = stream;
 
-    fprintf(stderr,
-            "[INFO] XDspActivate: client=%p stream=%p "
-            "status=%p kind=%u options=0x%x "
-            "frames=%u channels=%u ir_length=%u\n",
-            client_handle,
-            (void *)stream,
-            (void *)&stream->status,
-            stream->kind,
-            stream->options,
-            stream->frames,
-            stream->channels,
-            params->impulse_response_length);
+    log_info("XDspActivate: client=%p stream=%p "
+             "status=%p kind=%u options=0x%x "
+             "frames=%u channels=%u ir_length=%u",
+             client_handle,
+             (void *)stream,
+             (void *)&stream->status,
+             stream->kind,
+             stream->options,
+             stream->frames,
+             stream->channels,
+             params->impulse_response_length);
 
     pthread_mutex_unlock(&dsp_lock);
 
@@ -341,9 +334,8 @@ static int32_t PE_MS_ABI XDspDeactivate(void *handle)
 
     --stream->client->active_streams;
 
-    fprintf(stderr,
-            "[INFO] XDspDeactivate: stream=%p\n",
-            handle);
+    log_info("XDspDeactivate: stream=%p",
+             handle);
 
     free(stream);
 
@@ -379,14 +371,13 @@ static int32_t PE_MS_ABI XDspSubmitCommand(
     uint32_t sequence =
         atomic_load_explicit(
             &stream->status.submitted,
-            memory_order_relaxed
-        ) + 1;
+            memory_order_relaxed) +
+        1;
 
     atomic_store_explicit(
         &stream->status.submitted,
         sequence,
-        memory_order_relaxed
-    );
+        memory_order_relaxed);
 
     /*
      * Produce silent floating-point PCM.
@@ -402,14 +393,12 @@ static int32_t PE_MS_ABI XDspSubmitCommand(
     atomic_store_explicit(
         &stream->status.result,
         S_OK,
-        memory_order_relaxed
-    );
+        memory_order_relaxed);
 
     atomic_store_explicit(
         &stream->status.first_failed,
         0,
-        memory_order_relaxed
-    );
+        memory_order_relaxed);
 
     /*
      * Publish completion after the output buffer and status
@@ -419,8 +408,7 @@ static int32_t PE_MS_ABI XDspSubmitCommand(
     atomic_store_explicit(
         &stream->status.completed,
         sequence,
-        memory_order_release
-    );
+        memory_order_release);
 
     if (out_sequence)
         *out_sequence = sequence;
@@ -430,10 +418,9 @@ static int32_t PE_MS_ABI XDspSubmitCommand(
      */
 
     if (sequence <= 3) {
-        fprintf(stderr,
-                "[DEBUG] XDspSubmitCommand: stream=%p "
+        log_dbg("XDspSubmitCommand: stream=%p "
                 "sequence=%u input=%p output=%p "
-                "frames=%u channels=%u\n",
+                "frames=%u channels=%u",
                 stream_handle,
                 sequence,
                 (const void *)command->input,

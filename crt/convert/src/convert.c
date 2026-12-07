@@ -62,16 +62,20 @@ static int32_t PE_MS_ABI runtime_strtol(const char *text, char **end, int base)
 static uint32_t PE_MS_ABI runtime_strtoul(const char *text, char **end, int base)
 {
     const char *p = text;
-    while (isspace((unsigned char)*p)) ++p;
+    while (isspace((unsigned char)*p))
+        ++p;
     int negative = *p == '-';
     char *local_end = NULL;
     int previous_errno = errno;
     errno = 0;
     unsigned long long value = strtoull(text, &local_end, base);
     int parse_errno = errno;
-    if (!parse_errno) errno = previous_errno;
-    if (end) *end = local_end;
-    if (negative && local_end && local_end != text && parse_errno != ERANGE) value = 0ULL - value;
+    if (!parse_errno)
+        errno = previous_errno;
+    if (end)
+        *end = local_end;
+    if (negative && local_end && local_end != text && parse_errno != ERANGE)
+        value = 0ULL - value;
     if (value > UINT32_MAX) {
         errno = ERANGE;
         return UINT32_MAX;

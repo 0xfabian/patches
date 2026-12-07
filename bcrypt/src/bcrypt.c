@@ -11,18 +11,18 @@
 #include <log.h>
 #include "patch_diagnostics.h"
 
-#define STATUS_SUCCESS           ((int32_t)0)
-#define STATUS_UNSUCCESSFUL      ((int32_t)UINT32_C(0xc0000001))
-#define STATUS_INVALID_HANDLE    ((int32_t)UINT32_C(0xc0000008))
+#define STATUS_SUCCESS ((int32_t)0)
+#define STATUS_UNSUCCESSFUL ((int32_t)UINT32_C(0xc0000001))
+#define STATUS_INVALID_HANDLE ((int32_t)UINT32_C(0xc0000008))
 #define STATUS_INVALID_PARAMETER ((int32_t)UINT32_C(0xc000000d))
-#define STATUS_NO_MEMORY         ((int32_t)UINT32_C(0xc0000017))
-#define STATUS_ACCESS_VIOLATION  ((int32_t)UINT32_C(0xc0000005))
-#define STATUS_NOT_SUPPORTED     ((int32_t)UINT32_C(0xc00000bb))
-#define STATUS_NOT_FOUND         ((int32_t)UINT32_C(0xc0000225))
+#define STATUS_NO_MEMORY ((int32_t)UINT32_C(0xc0000017))
+#define STATUS_ACCESS_VIOLATION ((int32_t)UINT32_C(0xc0000005))
+#define STATUS_NOT_SUPPORTED ((int32_t)UINT32_C(0xc00000bb))
+#define STATUS_NOT_FOUND ((int32_t)UINT32_C(0xc0000225))
 
 #define RNG_USE_ENTROPY_IN_BUFFER UINT32_C(1)
-#define USE_SYSTEM_PREFERRED_RNG  UINT32_C(2)
-#define RNG_PSEUDO_HANDLE         ((uintptr_t)0x81)
+#define USE_SYSTEM_PREFERRED_RNG UINT32_C(2)
+#define RNG_PSEUDO_HANDLE ((uintptr_t)0x81)
 
 /* Only the RNG provider is implemented. Windows handles are opaque tokens;
  * validate against our registry instead of dereferencing guest handles. */

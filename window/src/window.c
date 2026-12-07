@@ -20,12 +20,11 @@
 #include <log.h>
 #include "gameinput_host.h"
 
-typedef intptr_t (PE_MS_ABI *win_wndproc_fn)(
+typedef intptr_t(PE_MS_ABI *win_wndproc_fn)(
     void *hwnd,
     uint32_t message,
     uintptr_t wparam,
-    intptr_t lparam
-);
+    intptr_t lparam);
 
 struct win_wndclassexa {
     uint32_t size;
@@ -80,7 +79,8 @@ static pthread_once_t geometry_debug_once = PTHREAD_ONCE_INIT;
 static void geometry_debug_initialize(void)
 {
     const char *hud = getenv("LOADER_D3D12_HUD");
-    if (hud && strcmp(hud, "0") == 0) atomic_store(&debug_hud_enabled, false);
+    if (hud && strcmp(hud, "0") == 0)
+        atomic_store(&debug_hud_enabled, false);
     const char *value = getenv("LOADER_D3D12_GEOMETRY_DEBUG");
     if (value && value[0] >= '1' && value[0] <= '5' && !value[1])
         atomic_store(&geometry_debug_mode_value, (unsigned)(value[0] - '0'));
@@ -102,31 +102,17 @@ bool guest_window_debug_hud_enabled(void)
 static void geometry_debug_cycle(void)
 {
     static const char *const names[] = {"guest present", "solid geometry", "wireframe",
-                                       "log depth", "geometric normals", "position axis colors"};
+                                        "log depth", "geometric normals", "position axis colors"};
     unsigned mode = (guest_window_geometry_debug_mode() + 1) % 6;
     atomic_store_explicit(&geometry_debug_mode_value, mode, memory_order_relaxed);
-    fprintf(stderr, "[geometry] F6: %s (%u)\n", names[mode], mode);
+    log_dbg("[geometry] F6: %s (%u)", names[mode], mode);
 }
-
 
 static void publish_keyboard_pad(void)
 {
     const bool *k = pad_keys;
     struct gi_pad_state p = {
-        .buttons = (k[SDL_SCANCODE_RETURN] || k[SDL_SCANCODE_SPACE] ? GI_A : 0)
-                 | (k[SDL_SCANCODE_ESCAPE] || k[SDL_SCANCODE_B] ? GI_B : 0)
-                 | (k[SDL_SCANCODE_X] ? GI_X : 0)
-                 | (k[SDL_SCANCODE_Y] ? GI_Y : 0)
-                 | (k[SDL_SCANCODE_UP] ? GI_UP : 0)
-                 | (k[SDL_SCANCODE_DOWN] ? GI_DOWN : 0)
-                 | (k[SDL_SCANCODE_LEFT] ? GI_LEFT : 0)
-                 | (k[SDL_SCANCODE_RIGHT] ? GI_RIGHT : 0)
-                 | (k[SDL_SCANCODE_Q] ? GI_LB : 0)
-                 | (k[SDL_SCANCODE_E] ? GI_RB : 0)
-                 | (k[SDL_SCANCODE_TAB] ? GI_VIEW : 0)
-                 | (k[SDL_SCANCODE_F1] ? GI_MENU : 0)
-                 | (k[SDL_SCANCODE_F2] ? GI_LS : 0)
-                 | (k[SDL_SCANCODE_F3] ? GI_RS : 0),
+        .buttons = (k[SDL_SCANCODE_RETURN] || k[SDL_SCANCODE_SPACE] ? GI_A : 0) | (k[SDL_SCANCODE_ESCAPE] || k[SDL_SCANCODE_B] ? GI_B : 0) | (k[SDL_SCANCODE_X] ? GI_X : 0) | (k[SDL_SCANCODE_Y] ? GI_Y : 0) | (k[SDL_SCANCODE_UP] ? GI_UP : 0) | (k[SDL_SCANCODE_DOWN] ? GI_DOWN : 0) | (k[SDL_SCANCODE_LEFT] ? GI_LEFT : 0) | (k[SDL_SCANCODE_RIGHT] ? GI_RIGHT : 0) | (k[SDL_SCANCODE_Q] ? GI_LB : 0) | (k[SDL_SCANCODE_E] ? GI_RB : 0) | (k[SDL_SCANCODE_TAB] ? GI_VIEW : 0) | (k[SDL_SCANCODE_F1] ? GI_MENU : 0) | (k[SDL_SCANCODE_F2] ? GI_LS : 0) | (k[SDL_SCANCODE_F3] ? GI_RS : 0),
         .lt = k[SDL_SCANCODE_Z] ? 1.0f : 0.0f,
         .rt = k[SDL_SCANCODE_C] ? 1.0f : 0.0f,
         .lx = (float)k[SDL_SCANCODE_D] - (float)k[SDL_SCANCODE_A],
@@ -135,8 +121,14 @@ static void publish_keyboard_pad(void)
         .ry = (float)k[SDL_SCANCODE_I] - (float)k[SDL_SCANCODE_K],
     };
     /* Normalize diagonal digital sticks to the unit circle. */
-    if (p.lx && p.ly) { p.lx *= 0.70710678f; p.ly *= 0.70710678f; }
-    if (p.rx && p.ry) { p.rx *= 0.70710678f; p.ry *= 0.70710678f; }
+    if (p.lx && p.ly) {
+        p.lx *= 0.70710678f;
+        p.ly *= 0.70710678f;
+    }
+    if (p.rx && p.ry) {
+        p.rx *= 0.70710678f;
+        p.ry *= 0.70710678f;
+    }
 
     /* A neutral sample every SDL pump would erase autoplay or host-device
      * input before the guest polls it. Publish this source only on changes. */
@@ -179,7 +171,8 @@ static void window_pump(void *userdata)
         for (int i = 0; i < n; ++i) {
             const SDL_KeyboardEvent *e = &events[i].key;
             if (game_window_id == 0 || e->windowID != game_window_id || e->repeat ||
-                (unsigned)e->scancode >= SDL_SCANCODE_COUNT) continue;
+                (unsigned)e->scancode >= SDL_SCANCODE_COUNT)
+                continue;
             if (e->scancode == SDL_SCANCODE_F6) {
                 if (events[i].type == SDL_EVENT_KEY_DOWN)
                     geometry_debug_cycle();
@@ -339,16 +332,15 @@ static uint16_t PE_MS_ABI RegisterClassExA(
     return request.result;
 }
 
-#define WIN_WS_VISIBLE    0x10000000u
-#define WIN_WS_CHILD      0x40000000u
+#define WIN_WS_VISIBLE 0x10000000u
+#define WIN_WS_CHILD 0x40000000u
 #define WIN_WS_THICKFRAME 0x00040000u
-#define WIN_WS_CAPTION    0x00c00000u
+#define WIN_WS_CAPTION 0x00c00000u
 #define WIN_CW_USEDEFAULT INT32_MIN
 
 struct guest_window {
     SDL_Window *native;
     SDL_WindowID id;
-
 
     struct window_class *window_class;
     pthread_t owner;
@@ -398,8 +390,7 @@ static struct window_class *find_window_class(
                 return entry;
         } else if (
             entry->descriptor.instance == instance &&
-            strcmp(entry->descriptor.class_name, name) == 0
-        ) {
+            strcmp(entry->descriptor.class_name, name) == 0) {
             return entry;
         }
     }
@@ -429,10 +420,12 @@ static void host_create_window(void *userdata)
     }
 
     int width = request->width == WIN_CW_USEDEFAULT
-        ? 1280 : request->width;
+                    ? 1280
+                    : request->width;
 
     int height = request->height == WIN_CW_USEDEFAULT
-        ? 720 : request->height;
+                     ? 720
+                     : request->height;
 
     if (width <= 0)
         width = 1;
@@ -461,8 +454,7 @@ static void host_create_window(void *userdata)
         request->title != NULL ? request->title : "",
         width,
         height,
-        flags
-    );
+        flags);
 
     if (window->native == NULL) {
         log_err("CreateWindowExA: SDL_CreateWindow failed: %s",
@@ -498,8 +490,7 @@ static void host_create_window(void *userdata)
         request->ex_style,
         (void *)window,
         (void *)window->native,
-        (unsigned int)window->id
-    );
+        (unsigned int)window->id);
 }
 
 static void *PE_MS_ABI CreateWindowExA(
@@ -524,8 +515,7 @@ static void *PE_MS_ABI CreateWindowExA(
         __builtin_return_address(0),
         x, y, width, height,
         style, ex_style,
-        parent, menu, instance, parameter
-    );
+        parent, menu, instance, parameter);
 
     struct create_window_request request = {
         .ex_style = ex_style,
@@ -587,9 +577,9 @@ static void host_show_window(void *userdata)
                   SDL_RestoreWindow(window->native);
         break;
 
-    case 2: /* SW_SHOWMINIMIZED */
-    case 6: /* SW_MINIMIZE */
-    case 7: /* SW_SHOWMINNOACTIVE */
+    case 2:  /* SW_SHOWMINIMIZED */
+    case 6:  /* SW_MINIMIZE */
+    case 7:  /* SW_SHOWMINNOACTIVE */
     case 11: /* SW_FORCEMINIMIZE */
         success = SDL_ShowWindow(window->native) &&
                   SDL_MinimizeWindow(window->native);
@@ -600,16 +590,16 @@ static void host_show_window(void *userdata)
                   SDL_MaximizeWindow(window->native);
         break;
 
-    case 4: /* SW_SHOWNOACTIVATE */
-    case 5: /* SW_SHOW */
-    case 8: /* SW_SHOWNA */
+    case 4:  /* SW_SHOWNOACTIVATE */
+    case 5:  /* SW_SHOW */
+    case 8:  /* SW_SHOWNA */
     case 10: /* SW_SHOWDEFAULT */
         success = SDL_ShowWindow(window->native);
         break;
 
     default:
         log_err("ShowWindow: unsupported command=%d",
-                 request->command);
+                request->command);
         return;
     }
 
@@ -647,38 +637,72 @@ static struct guest_window *find_present_window(void)
 }
 
 /* SDL operations stay on the host main thread; WSI uses the native Vulkan device. */
-struct vulkan_extensions_request { const char *const *names; uint32_t count; };
+struct vulkan_extensions_request {
+    const char *const *names;
+    uint32_t count;
+};
 static void host_vulkan_extensions(void *arg)
 {
-    struct vulkan_extensions_request *r=arg;
+    struct vulkan_extensions_request *r = arg;
     static bool loaded;
-    if(!window_initialize())return;
-    if(!loaded){if(!SDL_Vulkan_LoadLibrary(NULL)){fprintf(stderr,"[native] SDL_Vulkan_LoadLibrary: %s\n",SDL_GetError());return;}loaded=true;}
-    r->names=SDL_Vulkan_GetInstanceExtensions(&r->count);
+    if (!window_initialize())
+        return;
+    if (!loaded) {
+        if (!SDL_Vulkan_LoadLibrary(NULL)) {
+            log_err("[native] SDL_Vulkan_LoadLibrary: %s", SDL_GetError());
+            return;
+        }
+        loaded = true;
+    }
+    r->names = SDL_Vulkan_GetInstanceExtensions(&r->count);
 }
-bool guest_window_vulkan_extensions(const char *const **names,uint32_t *count)
+bool guest_window_vulkan_extensions(const char *const **names, uint32_t *count)
 {
-    struct vulkan_extensions_request r={0};
-    if(host_main_thread_is_current())host_vulkan_extensions(&r);
-    else if(!host_main_thread_invoke(host_vulkan_extensions,&r,true))return false;
-    *names=r.names;*count=r.count;return r.names!=NULL;
+    struct vulkan_extensions_request r = {0};
+    if (host_main_thread_is_current())
+        host_vulkan_extensions(&r);
+    else if (!host_main_thread_invoke(host_vulkan_extensions, &r, true))
+        return false;
+    *names = r.names;
+    *count = r.count;
+    return r.names != NULL;
 }
-struct vulkan_surface_request {VkInstance instance;VkSurfaceKHR surface;uint32_t width,height;bool ok;};
+struct vulkan_surface_request {
+    VkInstance instance;
+    VkSurfaceKHR surface;
+    uint32_t width, height;
+    bool ok;
+};
 static void host_vulkan_surface(void *arg)
 {
-    struct vulkan_surface_request *r=arg;struct guest_window *w=find_present_window();
-    if(!w)return;
-    int width=0,height=0;
-    if(!SDL_GetWindowSizeInPixels(w->native,&width,&height)||width<=0||height<=0)return;
-    if(!r->surface&&!SDL_Vulkan_CreateSurface(w->native,r->instance,NULL,&r->surface)){fprintf(stderr,"[native] SDL_Vulkan_CreateSurface: %s\n",SDL_GetError());return;}
-    r->width=(uint32_t)width;r->height=(uint32_t)height;r->ok=true;
+    struct vulkan_surface_request *r = arg;
+    struct guest_window *w = find_present_window();
+    if (!w)
+        return;
+    int width = 0, height = 0;
+    if (!SDL_GetWindowSizeInPixels(w->native, &width, &height) || width <= 0 || height <= 0)
+        return;
+    if (!r->surface && !SDL_Vulkan_CreateSurface(w->native, r->instance, NULL, &r->surface)) {
+        log_err("[native] SDL_Vulkan_CreateSurface: %s", SDL_GetError());
+        return;
+    }
+    r->width = (uint32_t)width;
+    r->height = (uint32_t)height;
+    r->ok = true;
 }
-bool guest_window_vulkan_surface(VkInstance instance,VkSurfaceKHR *surface,uint32_t *width,uint32_t *height)
+bool guest_window_vulkan_surface(VkInstance instance, VkSurfaceKHR *surface, uint32_t *width, uint32_t *height)
 {
-    struct vulkan_surface_request r={.instance=instance,.surface=*surface};
-    if(host_main_thread_is_current())host_vulkan_surface(&r);
-    else if(!host_main_thread_invoke(host_vulkan_surface,&r,true))return false;
-    if(!r.ok)return false;*surface=r.surface;*width=r.width;*height=r.height;return true;
+    struct vulkan_surface_request r = {.instance = instance, .surface = *surface};
+    if (host_main_thread_is_current())
+        host_vulkan_surface(&r);
+    else if (!host_main_thread_invoke(host_vulkan_surface, &r, true))
+        return false;
+    if (!r.ok)
+        return false;
+    *surface = r.surface;
+    *width = r.width;
+    *height = r.height;
+    return true;
 }
 
 static int32_t PE_MS_ABI ShowWindow(void *hwnd, int32_t command)
@@ -709,8 +733,7 @@ static int32_t PE_MS_ABI PeekMessageA(
         hwnd,
         filter_min,
         filter_max,
-        remove_flags
-    );
+        remove_flags);
 
     return 0;
 }

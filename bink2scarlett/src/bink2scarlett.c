@@ -276,10 +276,17 @@ static int64_t bink_seek_packet(void *opaque, int64_t offset, int whence)
         return (int64_t)movie->size;
     int64_t base;
     switch (whence) {
-    case SEEK_SET: base = 0; break;
-    case SEEK_CUR: base = (int64_t)movie->pos; break;
-    case SEEK_END: base = (int64_t)movie->size; break;
-    default: return AVERROR(EINVAL);
+    case SEEK_SET:
+        base = 0;
+        break;
+    case SEEK_CUR:
+        base = (int64_t)movie->pos;
+        break;
+    case SEEK_END:
+        base = (int64_t)movie->size;
+        break;
+    default:
+        return AVERROR(EINVAL);
     }
     if (offset < -base || offset > (int64_t)movie->size - base)
         return AVERROR(EINVAL);
@@ -290,16 +297,16 @@ static int64_t bink_seek_packet(void *opaque, int64_t offset, int whence)
 /* Each movie has its own SDL logical playback device. SDL mixes it with
  * the spatial audio backend on the host default output. Keep the library
  * and audio subsystem reference alive for the lifetime of this module. */
-#define BINK_AUDIO_API(X) \
-    X(SDL_InitSubSystem) \
-    X(SDL_GetError) \
-    X(SDL_OpenAudioDeviceStream) \
-    X(SDL_DestroyAudioStream) \
-    X(SDL_PutAudioStreamData) \
-    X(SDL_GetAudioStreamQueued) \
+#define BINK_AUDIO_API(X)          \
+    X(SDL_InitSubSystem)           \
+    X(SDL_GetError)                \
+    X(SDL_OpenAudioDeviceStream)   \
+    X(SDL_DestroyAudioStream)      \
+    X(SDL_PutAudioStreamData)      \
+    X(SDL_GetAudioStreamQueued)    \
     X(SDL_ResumeAudioStreamDevice) \
-    X(SDL_PauseAudioStreamDevice) \
-    X(SDL_ClearAudioStream) \
+    X(SDL_PauseAudioStreamDevice)  \
+    X(SDL_ClearAudioStream)        \
     X(SDL_SetAudioStreamGain)
 static struct {
     void *library;
@@ -322,12 +329,15 @@ static void bink_audio_sdl_init(void *unused)
             log_warn("Bink audio: SDL3 unavailable: %s", dlerror());
             return;
         }
-#define LOAD(name) do { \
-        bink_sdl.name = (__typeof__(bink_sdl.name))dlsym(bink_sdl.library, #name); \
-        if (!bink_sdl.name) { \
-            log_warn("Bink audio: missing SDL3 symbol %s", #name); \
-            dlclose(bink_sdl.library); bink_sdl.library = NULL; return; \
-        } \
+#define LOAD(name)                                                                               \
+    do {                                                                                         \
+        bink_sdl.name = __extension__(__typeof__(bink_sdl.name)) dlsym(bink_sdl.library, #name); \
+        if (!bink_sdl.name) {                                                                    \
+            log_warn("Bink audio: missing SDL3 symbol %s", #name);                               \
+            dlclose(bink_sdl.library);                                                           \
+            bink_sdl.library = NULL;                                                             \
+            return;                                                                              \
+        }                                                                                        \
     } while (0);
         BINK_AUDIO_API(LOAD)
 #undef LOAD
@@ -352,13 +362,14 @@ static bool bink_audio_ready(void)
     if (!bink_audio_enabled())
         return false;
     return atomic_load(&bink_sdl.ready) ||
-        (host_main_thread_invoke(bink_audio_sdl_init, NULL, true) &&
-         atomic_load(&bink_sdl.ready));
+           (host_main_thread_invoke(bink_audio_sdl_init, NULL, true) &&
+            atomic_load(&bink_sdl.ready));
 }
 
 static void bink_audio_join(struct bink_movie *m)
 {
-    if (!m->audio_worker_valid) return;
+    if (!m->audio_worker_valid)
+        return;
     atomic_store(&m->audio_stop, true);
     pthread_join(m->audio_worker, NULL);
     m->audio_worker_valid = false;
@@ -438,8 +449,7 @@ static void bink_audio_open(struct bink_movie *m)
     m->audio_rate = (unsigned)rate;
     m->audio_channels = (unsigned)channels;
     const SDL_AudioSpec spec = {
-        .format = SDL_AUDIO_F32, .channels = channels, .freq = rate
-    };
+        .format = SDL_AUDIO_F32, .channels = channels, .freq = rate};
     m->audio_output = bink_sdl.SDL_OpenAudioDeviceStream(
         SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
     if (!m->audio_output) {
@@ -475,9 +485,7 @@ static bool bink_audio_append(struct bink_movie *m, const AVFrame *f)
             return false;
     uint64_t start = m->audio_cursor;
     m->audio_cursor += (unsigned)f->nb_samples;
-    unsigned skip = m->audio_skip_until > start ?
-        (unsigned)((m->audio_skip_until - start < (uint64_t)f->nb_samples) ?
-                   m->audio_skip_until - start : (uint64_t)f->nb_samples) : 0;
+    unsigned skip = m->audio_skip_until > start ? (unsigned)((m->audio_skip_until - start < (uint64_t)f->nb_samples) ? m->audio_skip_until - start : (uint64_t)f->nb_samples) : 0;
     size_t n = (size_t)(f->nb_samples - (int)skip) * channels;
     const size_t limit = (size_t)m->audio_rate * channels * 4;
     if (n > limit - m->audio_count) {
@@ -490,10 +498,13 @@ static bool bink_audio_append(struct bink_movie *m, const AVFrame *f)
     size_t needed = m->audio_count + n;
     if (needed > m->audio_capacity) {
         size_t cap = m->audio_capacity ? m->audio_capacity * 2 : 4096;
-        if (cap < needed) cap = needed;
-        if (cap > limit) cap = limit;
+        if (cap < needed)
+            cap = needed;
+        if (cap > limit)
+            cap = limit;
         float *p = realloc(m->audio_pcm, cap * sizeof(float));
-        if (!p) return false;
+        if (!p)
+            return false;
         m->audio_pcm = p;
         m->audio_capacity = cap;
     }
@@ -510,8 +521,9 @@ static bool bink_audio_append(struct bink_movie *m, const AVFrame *f)
             memcpy(&v, src + index * sizeof(v), sizeof(v));
             x = v * (1.0f / 32768.0f);
         }
-        m->audio_pcm[m->audio_count++] = !isfinite(x) ? 0.0f :
-            x < -1.0f ? -1.0f : x > 1.0f ? 1.0f : x;
+        m->audio_pcm[m->audio_count++] = !isfinite(x) ? 0.0f : x < -1.0f ? -1.0f
+                                                           : x > 1.0f    ? 1.0f
+                                                                         : x;
     }
     return true;
 }
@@ -522,7 +534,8 @@ static int bink_audio_receive(struct bink_movie *m)
     while ((ret = avcodec_receive_frame(m->audio_decoder, m->audio_frame)) >= 0) {
         bool ok = bink_audio_append(m, m->audio_frame);
         av_frame_unref(m->audio_frame);
-        if (!ok) return AVERROR_INVALIDDATA;
+        if (!ok)
+            return AVERROR_INVALIDDATA;
     }
     return ret == AVERROR(EAGAIN) || ret == AVERROR_EOF ? 0 : ret;
 }
@@ -534,9 +547,11 @@ static int bink_audio_decode(struct bink_movie *m, const AVPacket *pkt)
     int ret = avcodec_send_packet(m->audio_decoder, pkt);
     if (ret == AVERROR(EAGAIN)) {
         ret = bink_audio_receive(m);
-        if (ret >= 0) ret = avcodec_send_packet(m->audio_decoder, pkt);
+        if (ret >= 0)
+            ret = avcodec_send_packet(m->audio_decoder, pkt);
     }
-    if (ret >= 0) ret = bink_audio_receive(m);
+    if (ret >= 0)
+        ret = bink_audio_receive(m);
     if (ret < 0) {
         char err[AV_ERROR_MAX_STRING_SIZE];
         av_strerror(ret, err, sizeof(err));
@@ -549,9 +564,11 @@ static int bink_audio_decode(struct bink_movie *m, const AVPacket *pkt)
  * just stores the latest request, so it never waits for video decoding. */
 static void bink_audio_apply_volume(struct bink_movie *m)
 {
-    if (!m->audio_output) return;
+    if (!m->audio_output)
+        return;
     int volume = m->audio_force_volume ? 3277 : atomic_load_explicit(&m->audio_volume, memory_order_relaxed);
-    if (volume == m->audio_applied_volume) return;
+    if (volume == m->audio_applied_volume)
+        return;
     float gain = volume > 0 ? volume / 32768.0f : 0.0f;
     if (bink_sdl.SDL_SetAudioStreamGain(m->audio_output, gain))
         m->audio_applied_volume = volume;
@@ -563,12 +580,17 @@ static void bink_audio_apply_volume(struct bink_movie *m)
  * per published frame, including frames with no new audio packet. */
 static void bink_audio_monitor(struct bink_movie *m)
 {
-    if (!m->audio_output || !m->audio_started || m->paused) return;
+    if (!m->audio_output || !m->audio_started || m->paused)
+        return;
     int queued = bink_sdl.SDL_GetAudioStreamQueued(m->audio_output);
-    if (queued < 0) return;
-    if (!m->audio_queue_checks || queued < m->audio_queue_min) m->audio_queue_min = queued;
-    if (!m->audio_queue_checks || queued > m->audio_queue_max) m->audio_queue_max = queued;
-    if (!queued) ++m->audio_queue_empty;
+    if (queued < 0)
+        return;
+    if (!m->audio_queue_checks || queued < m->audio_queue_min)
+        m->audio_queue_min = queued;
+    if (!m->audio_queue_checks || queued > m->audio_queue_max)
+        m->audio_queue_max = queued;
+    if (!queued)
+        ++m->audio_queue_empty;
     if (++m->audio_queue_checks == 30 || m->guest.frame_num == m->guest.frames) {
         double bytes_per_ms = (double)m->audio_rate * m->audio_channels * sizeof(float) / 1000.0;
         log_info("Bink audio queue: handle=%p frame=%u min=%.1f ms max=%.1f ms empty=%u/%u dropped=%llu",
@@ -584,26 +606,35 @@ static void bink_audio_monitor(struct bink_movie *m)
 static void *bink_audio_worker(void *opaque)
 {
     struct bink_movie *m = opaque;
-    struct bink_movie reader = { .data = m->data, .size = m->size };
+    struct bink_movie reader = {.data = m->data, .size = m->size};
     AVPacket *pkt = NULL;
     const AVInputFormat *input = av_find_input_format("bink");
     bool eof = false, playing = false;
     int ret = AVERROR(ENOMEM);
     const size_t bytes_per_sec = (size_t)m->audio_rate * m->audio_channels * sizeof(float);
     const size_t target = bytes_per_sec * 3 / 4; /* 750 ms of lookahead */
-    const struct timespec tick = { .tv_sec = 0, .tv_nsec = 5000000L };
+    const struct timespec tick = {.tv_sec = 0, .tv_nsec = 5000000L};
     uint8_t *buf = av_malloc(65536);
-    if (!buf) goto done;
+    if (!buf)
+        goto done;
     reader.io = avio_alloc_context(buf, 65536, 0, &reader,
                                    bink_read_packet, NULL, bink_seek_packet);
-    if (!reader.io) { av_free(buf); goto done; }
+    if (!reader.io) {
+        av_free(buf);
+        goto done;
+    }
     reader.format = avformat_alloc_context();
-    if (!reader.format) goto done;
+    if (!reader.format)
+        goto done;
     reader.format->pb = reader.io;
     reader.format->flags |= AVFMT_FLAG_CUSTOM_IO;
-    if (!input) { ret = AVERROR(ENOSYS); goto done; }
+    if (!input) {
+        ret = AVERROR(ENOSYS);
+        goto done;
+    }
     ret = avformat_open_input(&reader.format, NULL, input, NULL);
-    if (ret < 0) goto done;
+    if (ret < 0)
+        goto done;
     if ((unsigned)m->audio_stream >= reader.format->nb_streams ||
         reader.format->streams[m->audio_stream]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
         (uint32_t)reader.format->streams[m->audio_stream]->id != m->audio_track_id) {
@@ -611,12 +642,18 @@ static void *bink_audio_worker(void *opaque)
         goto done;
     }
     pkt = av_packet_alloc();
-    if (!pkt) { ret = AVERROR(ENOMEM); goto done; }
+    if (!pkt) {
+        ret = AVERROR(ENOMEM);
+        goto done;
+    }
     log_info("Bink audio: independent demuxer started handle=%p lookahead=750ms", (void *)m);
     while (!atomic_load(&m->audio_stop)) {
         bink_audio_apply_volume(m);
         int queued = bink_sdl.SDL_GetAudioStreamQueued(m->audio_output);
-        if (queued < 0) { ret = AVERROR(EIO); goto done; }
+        if (queued < 0) {
+            ret = AVERROR(EIO);
+            goto done;
+        }
         bool want_play = atomic_load(&m->audio_play);
         if (!want_play && playing) {
             bink_sdl.SDL_PauseAudioStreamDevice(m->audio_output);
@@ -627,7 +664,8 @@ static void *bink_audio_worker(void *opaque)
         if (want_play && !playing && queued > 0 &&
             ((size_t)queued >= bytes_per_sec / 5 || eof)) {
             if (!bink_sdl.SDL_ResumeAudioStreamDevice(m->audio_output)) {
-                ret = AVERROR(EIO); goto done;
+                ret = AVERROR(EIO);
+                goto done;
             }
             playing = true;
             atomic_store(&m->audio_started, true);
@@ -647,11 +685,13 @@ static void *bink_audio_worker(void *opaque)
                 ret = bink_audio_decode(m, pkt);
             av_packet_unref(pkt);
         }
-        if (ret < 0) goto done;
+        if (ret < 0)
+            goto done;
         if (m->audio_count) {
             size_t bytes = m->audio_count * sizeof(float);
             if (!bink_sdl.SDL_PutAudioStreamData(m->audio_output, m->audio_pcm, (int)bytes)) {
-                ret = AVERROR(EIO); goto done;
+                ret = AVERROR(EIO);
+                goto done;
             }
             m->audio_count = 0;
             if (!m->audio_first_logged) {
@@ -660,8 +700,9 @@ static void *bink_audio_worker(void *opaque)
                 m->audio_first_logged = true;
             }
         }
-        if (eof) log_info("Bink audio: soundtrack EOF handle=%p samples=%llu", (void *)m,
-                          (unsigned long long)m->audio_cursor);
+        if (eof)
+            log_info("Bink audio: soundtrack EOF handle=%p samples=%llu", (void *)m,
+                     (unsigned long long)m->audio_cursor);
     }
     ret = 0;
 done:
@@ -681,9 +722,11 @@ done:
 /* Begin at first actual publication, not at metadata-only BinkOpen. */
 static void bink_audio_publish(struct bink_movie *m)
 {
-    if (!m->audio_output) return;
+    if (!m->audio_output)
+        return;
     atomic_store(&m->audio_play, !m->paused);
-    if (m->audio_worker_valid) return;
+    if (m->audio_worker_valid)
+        return;
     atomic_store(&m->audio_stop, false);
     if (pthread_create(&m->audio_worker, NULL, bink_audio_worker, m)) {
         log_warn("Bink audio: could not start independent worker");
@@ -697,7 +740,8 @@ static void bink_audio_publish(struct bink_movie *m)
  * the requested movie timestamp. This assumes continuous Bink PCM timing. */
 static void bink_audio_rewind(struct bink_movie *m)
 {
-    if (!m->audio_output) return;
+    if (!m->audio_output)
+        return;
     bink_audio_join(m);
     atomic_store(&m->audio_play, false);
     bink_sdl.SDL_PauseAudioStreamDevice(m->audio_output);
@@ -713,7 +757,8 @@ static void bink_audio_rewind(struct bink_movie *m)
 
 static void bink_audio_seek_target(struct bink_movie *m, uint32_t target)
 {
-    if (!m->audio_output) return;
+    if (!m->audio_output)
+        return;
     /* Use wide arithmetic for valid large header frame rate divisors. */
     __uint128_t n = (__uint128_t)(target - 1) * m->guest.frame_rate_div * m->audio_rate;
     n /= m->guest.frame_rate;
@@ -743,7 +788,7 @@ static int bink_initialize_decoder(struct bink_movie *movie)
     if (!io_buffer)
         return AVERROR(ENOMEM);
     movie->io = avio_alloc_context(io_buffer, 65536, 0, movie,
-                                  bink_read_packet, NULL, bink_seek_packet);
+                                   bink_read_packet, NULL, bink_seek_packet);
     if (!movie->io) {
         av_free(io_buffer);
         return AVERROR(ENOMEM);
@@ -813,13 +858,21 @@ static void bink_make_color_space(float color[4][4], enum AVColorSpace space,
     switch (space) {
     case AVCOL_SPC_BT470BG:
     case AVCOL_SPC_SMPTE170M:
-        kr = 0.299; kb = 0.114; break;
+        kr = 0.299;
+        kb = 0.114;
+        break;
     case AVCOL_SPC_FCC:
-        kr = 0.30; kb = 0.11; break;
+        kr = 0.30;
+        kb = 0.11;
+        break;
     case AVCOL_SPC_SMPTE240M:
-        kr = 0.212; kb = 0.087; break;
+        kr = 0.212;
+        kb = 0.087;
+        break;
     case AVCOL_SPC_BT2020_NCL:
-        kr = 0.2627; kb = 0.0593; break;
+        kr = 0.2627;
+        kb = 0.0593;
+        break;
     default:
         break;
     }
@@ -830,7 +883,7 @@ static void bink_make_color_space(float color[4][4], enum AVColorSpace space,
     const double y0 = full ? 0.0 : 16.0 / 255.0;
     const double c0 = 128.0 / 255.0;
     const double cr[3] = {2.0 * (1.0 - kr) * cs,
-                         -2.0 * kr * (1.0 - kr) / kg * cs, 0.0};
+                          -2.0 * kr * (1.0 - kr) / kg * cs, 0.0};
     const double cb[3] = {0.0, -2.0 * kb * (1.0 - kb) / kg * cs,
                           2.0 * (1.0 - kb) * cs};
     memset(color, 0, 4 * sizeof(*color));
@@ -849,7 +902,8 @@ static void bink_make_buffer_info(struct bink_movie *movie, struct bink_frame_bu
      * Public Bink2 uses two by default and three with triple buffering.
      * Scarlett flag semantics and coded padding are still experimental. */
     info->total_frames = (movie->open_flags & BINKUSETRIPLEBUFFERING)
-        ? BINK_FRAME_SLOTS : BINK_DEFAULT_FRAME_SLOTS;
+                             ? BINK_FRAME_SLOTS
+                             : BINK_DEFAULT_FRAME_SLOTS;
     info->ya_width = (movie->guest.width + 31u) & ~31u;
     info->ya_height = (movie->guest.height + 31u) & ~31u;
     info->chroma_width = info->ya_width / 2;
@@ -1067,11 +1121,11 @@ static int bink_decode_current(struct bink_movie *movie)
         movie->profile_decodes += movie->decoded - decoded_before;
         if (++movie->profile_frames == 30 || target == movie->guest.frames) {
             log_info("Bink performance: %ux%u decode=%.2f ms/decoded frame (%u) publish=%.2f ms/frame (%u) pace=%.2f ms/frame configured_threads=%d active_thread_type=%d",
-                movie->guest.width, movie->guest.height,
-                movie->profile_decodes ? movie->profile_decode_ns / (1000000.0 * movie->profile_decodes) : 0.0,
-                movie->profile_decodes, movie->profile_publish_ns / (1000000.0 * movie->profile_frames),
-                movie->profile_frames, movie->profile_pace_ns / (1000000.0 * movie->profile_frames),
-                movie->decoder->thread_count, movie->decoder->active_thread_type);
+                     movie->guest.width, movie->guest.height,
+                     movie->profile_decodes ? movie->profile_decode_ns / (1000000.0 * movie->profile_decodes) : 0.0,
+                     movie->profile_decodes, movie->profile_publish_ns / (1000000.0 * movie->profile_frames),
+                     movie->profile_frames, movie->profile_pace_ns / (1000000.0 * movie->profile_frames),
+                     movie->decoder->thread_count, movie->decoder->active_thread_type);
             movie->profile_frames = movie->profile_decodes = 0;
             movie->profile_decode_ns = movie->profile_publish_ns = movie->profile_pace_ns = 0;
         }
@@ -1153,7 +1207,7 @@ static void *PE_MS_ABI bink_open_with_options(const void *source, const void *op
     atomic_init(&movie->audio_play, false);
     atomic_init(&movie->audio_dropped, 0);
     movie->audio_applied_volume = 32768; /* SDL default gain is unity. */
-    movie->audio_force_volume = true; /* TODO: Fix this */
+    movie->audio_force_volume = true;    /* TODO: Fix this */
     const char *validate = getenv("LOADER_BINK_VALIDATE_PLANES");
     movie->validate_each_frame = validate && !strcmp(validate, "1");
     movie->open_flags = flags;
@@ -1270,7 +1324,7 @@ static void PE_MS_ABI bink_register_frame_buffers(void *handle, void *buffers)
             bool chroma = j == 1 || j == 2;
             struct bink_plane *plane = &info.frames[i].plane[j];
             if (!bink_validate_plane(plane, chroma ? info.chroma_width : info.ya_width,
-                                    chroma ? info.chroma_height : info.ya_height)) {
+                                     chroma ? info.chroma_height : info.ya_height)) {
                 log_warn("BinkRegisterFrameBuffers: caller=%p invalid plane slot=%u plane=%u ptr=%p pitch=%u",
                          __builtin_return_address(0), i, j, plane->buffer, plane->pitch);
                 invalid_plane = true;
@@ -1543,9 +1597,11 @@ static int32_t PE_MS_ABI bink_pause(void *handle, int32_t pause)
              * pause after each timestamp was established. A timestamp
              * created during the pause starts running on resume. */
             movie->last_publish_ns = movie->last_publish_ns >= movie->pause_ns
-                ? now : movie->last_publish_ns + paused_for;
+                                         ? now
+                                         : movie->last_publish_ns + paused_for;
             movie->job_start_ns = movie->job_start_ns >= movie->pause_ns
-                ? now : movie->job_start_ns + paused_for;
+                                      ? now
+                                      : movie->job_start_ns + paused_for;
         }
         movie->paused = false;
         atomic_store(&movie->audio_play, true);
@@ -1631,10 +1687,12 @@ static int32_t PE_MS_ABI bink_set_sound_system(uintptr_t callback, uintptr_t par
 static void PE_MS_ABI bink_set_volume(void *handle, uint32_t track, int32_t volume)
 {
     struct bink_movie *movie = handle;
-    if (!movie) return;
+    if (!movie)
+        return;
     /* Track ID is immutable once the handle has been returned. Do not read
      * audio_output here: the decode worker may destroy it on decode error. */
-    if (track != movie->audio_track_id) return;
+    if (track != movie->audio_track_id)
+        return;
     int old = atomic_exchange_explicit(&movie->audio_volume, volume, memory_order_relaxed);
     if (old != volume)
         log_info("BinkSetVolume: caller=%p handle=%p track=%u volume=%d",
