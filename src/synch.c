@@ -18,7 +18,6 @@
 
 #include <iat_patch.h>
 #include <log.h>
-#include <terminal.h>
 #include "patch_diagnostics.h"
 #include "game_file.h"
 #include "win32_error.h"
@@ -1142,12 +1141,8 @@ static void *windows_thread_entry(void *argument)
     uint32_t exit_code = UINT32_C(0xc0000005);
 
     if (guest_thread_environment_enter(&record->guest_environment, &previous_gs) == 0) {
-        bool color = terminal_color_enabled(stderr);
-
-        log_info("guest thread started: tid=%s%u%s start=%s0x%016" PRIxPTR "%s parameter=%s0x%016" PRIxPTR "%s",
-                 terminal_thread_id_color(color), record->thread_id, terminal_color_reset(color),
-                 terminal_address_color(color), (uintptr_t)record->start, terminal_color_reset(color),
-                 terminal_parameter_color(color), (uintptr_t)record->parameter, terminal_color_reset(color));
+        log_info("guest thread started: tid=%u start=0x%016" PRIxPTR " parameter=0x%016" PRIxPTR,
+                 record->thread_id, (uintptr_t)record->start, (uintptr_t)record->parameter);
         exit_code = record->start(record->parameter);
         (void)syscall(SYS_arch_prctl, ARCH_SET_GS, previous_gs);
         log_info("guest thread finished: tid=%u exit_code=0x%08" PRIx32, record->thread_id, exit_code);
@@ -1173,10 +1168,8 @@ static void *PE_MS_ABI CreateThread(void *security_attributes, uint64_t stack_si
 
     /* The supervisor reports faults itself; do not start the game's dump/upload worker. */
     if ((uintptr_t)start == PE_BREAKPAD_WORKER_VA) {
-        bool color = terminal_color_enabled(stderr);
-
-        log_dbg("skipping guest diagnostics worker at %s0x%016" PRIxPTR "%s caller=%p",
-                terminal_address_color(color), (uintptr_t)start, terminal_color_reset(color), __builtin_return_address(0));
+        log_dbg("skipping guest diagnostics worker at 0x%016" PRIxPTR " caller=%p",
+                (uintptr_t)start, __builtin_return_address(0));
         return NULL;
     }
 
@@ -1256,12 +1249,8 @@ static void *PE_MS_ABI CreateThread(void *security_attributes, uint64_t stack_si
     if (thread_id != NULL)
         *thread_id = record->thread_id;
 
-    bool color = terminal_color_enabled(stderr);
-
-    log_info("guest thread created: tid=%s%u%s start=%s0x%016" PRIxPTR "%s parameter=%s0x%016" PRIxPTR "%s suspended=%s",
-             terminal_thread_id_color(color), record->thread_id, terminal_color_reset(color),
-             terminal_address_color(color), (uintptr_t)record->start, terminal_color_reset(color),
-             terminal_parameter_color(color), (uintptr_t)record->parameter, terminal_color_reset(color),
+    log_info("guest thread created: tid=%u start=0x%016" PRIxPTR " parameter=0x%016" PRIxPTR " suspended=%s",
+             record->thread_id, (uintptr_t)record->start, (uintptr_t)record->parameter,
              record->suspend_count != 0 ? "yes" : "no");
 
     pthread_mutex_unlock(&record->mutex);

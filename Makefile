@@ -3,6 +3,7 @@ CFLAGS ?= -O3 -g -march=native -mtune=native
 
 CFLAGS += -std=c11 -Wall -Wextra -Wpedantic -Wformat=2 \
           -Wshadow -Wstrict-prototypes -fPIC -pthread
+CFLAGS += -mtls-dialect=gnu2
 
 CPPFLAGS += -isystem ../loader/include
 LDFLAGS += -shared -pthread
