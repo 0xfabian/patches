@@ -1,5 +1,7 @@
 #version 450
-// Native position-only translation of the captured Family A skinning programs.
+#extension GL_GOOGLE_include_directive : require
+#include "geometry_normal.glsl"
+// Native position and preview-normal translation of the captured Family A skinning programs.
 // Header: count, influences, position offset/stride, weight0/index0,
 // weight1/index1, matrix table offset, packed index strides, axis, reserved,
 // bias.xyz, scale.xyz. Offsets are in words, streams packed as original.
@@ -83,6 +85,9 @@ void main() {
     uint id=gl_GlobalInvocationID.x, n=src.d[0];
     if(id>=n) return;
     uint a=src.d[2]+id*src.d[3];
+    bool hasNormal=src.d[23]!=0u;
+    vec3 baseNormal=vec3(0.0);
+    if(hasNormal) baseNormal=previewDecodeNormal(src.d[src.d[23]+id]);
     vec3 v;
     if(src.d[3]==3u) {
         // Header format 0x63: uncompressed float3, no packed-axis permutation.
@@ -127,12 +132,19 @@ void main() {
         // 0x185c explicitly zero the output when that value is zero.
         if(min(min(abs(m0.x),abs(m1.y)),abs(m2.z))==0.0) p=vec3(0.0);
         uint o=id*3u;dst.p[o]=p.x;dst.p[o+1u]=p.y;dst.p[o+2u]=p.z;
+        if(hasNormal) {
+            vec3 normal=previewUnitNormal(vec3(dot(m0.xyz,baseNormal),
+                dot(m1.xyz,baseNormal),dot(m2.xyz,baseNormal)));
+            uint no=n*3u+o;
+            dst.p[no]=normal.x;dst.p[no+1u]=normal.y;dst.p[no+2u]=normal.z;
+        }
         return;
     }
     vec3 oldv=v;
     deform_face(id,v,oldv);
     vec4 pos=vec4(v,1.0), oldpos=vec4(oldv,1.0);
     vec3 current=vec3(0), previous=vec3(0);
+    vec3 skinnedNormal=vec3(0.0);
     float total=0.0;
     for(uint i=0u;i<src.d[1];++i) {
         uint setId=i>>2u, lane=i&3u;
@@ -149,6 +161,8 @@ void main() {
         float weight=float(w);
         current+=weight*vec3(dot(row(m),pos),dot(row(m+4u),pos),dot(row(m+8u),pos));
         previous+=weight*vec3(dot(row(m+12u),oldpos),dot(row(m+16u),oldpos),dot(row(m+20u),oldpos));
+        if(hasNormal) skinnedNormal+=weight*vec3(dot(row(m).xyz,baseNormal),
+            dot(row(m+4u).xyz,baseNormal),dot(row(m+8u).xyz,baseNormal));
         total+=weight;
     }
     if(total>0.0) {current/=total;previous/=total;}
@@ -157,4 +171,9 @@ void main() {
     uint o=id*3u, old=n*3u+o;
     dst.p[o]=current.x;dst.p[o+1u]=current.y;dst.p[o+2u]=current.z;
     dst.p[old]=previous.x;dst.p[old+1u]=previous.y;dst.p[old+2u]=previous.z;
+    if(hasNormal) {
+        vec3 normal=previewUnitNormal(total>0.0?skinnedNormal:baseNormal);
+        uint no=n*6u+o;
+        dst.p[no]=normal.x;dst.p[no+1u]=normal.y;dst.p[no+2u]=normal.z;
+    }
 }

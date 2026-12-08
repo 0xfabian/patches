@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "replacement_common.glsl"
+#include "geometry_normal.glsl"
 
 layout(set = 0, binding = 0) uniform sampler2D tex0;
 layout(set = 0, binding = 1) uniform sampler2D tex1;
@@ -10,6 +11,7 @@ layout(location = 1) in vec4 uvCoverage;
 layout(location = 2) in vec4 addColor;
 layout(location = 3) in vec4 mulColor;
 layout(location = 4) in vec2 maskUV;
+layout(location = 5) in vec3 geometryNormal;
 layout(location = 0) out vec4 fragColor;
 
 const uint VIDEO_LINEARIZE = 1u;
@@ -74,9 +76,14 @@ vec4 shade()
             float intensity = 1.0 - clamp(log2(1.0 + distance) / log2(10001.0), 0.0, 1.0);
             return vec4(vec3(intensity), 1.0);
         }
-        vec3 n = cross(dFdx(uvCoverage.xyz), dFdy(uvCoverage.xyz));
-        float len = length(n);
-        n = len > 1e-12 ? n / len : vec3(0, 0, 1);
+        // The varying is perspective-correctly interpolated by Vulkan.
+        // Evaluate derivatives before choosing a fallback (uniform control
+        // flow for quad derivatives), and normalize after interpolation.
+        vec3 flatN=cross(dFdx(uvCoverage.xyz),dFdy(uvCoverage.xyz));
+        float flatLen=length(flatN);
+        flatN=flatLen>1e-12 && !isinf(flatLen) && !isnan(flatLen) ? flatN/flatLen : vec3(0,0,1);
+        vec3 n=previewUnitNormal(geometryNormal);
+        if(dot(n,n)==0.0) n=flatN;
         if (mode == 23u)
             return vec4(n * 0.5 + 0.5, 1.0);
         float light = 0.28 + 0.72 * abs(dot(n, normalize(vec3(0.3, -0.5, 0.8))));

@@ -1,8 +1,9 @@
 #ifndef RAGE_MESH_DEBUG_H
 #define RAGE_MESH_DEBUG_H
 
-/* Experimental RAGE meshlet/position decoding. No guest TLS or PE addresses.
- * These are observed format layouts, not a general mesh shader interpreter. */
+/* RAGE geometry frontend. Layouts below follow the mesh shader ISA, not
+ * the native preview's vertex-buffer representation. The caller still owns
+ * guest descriptor discovery and validation of GPU memory ranges. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -10,8 +11,13 @@
 #include <string.h>
 #include <math.h>
 
-#define RAGE_DEBUG_MAX_TOPOLOGY (2u * 1024u * 1024u)
-#define RAGE_DEBUG_MAX_MESHLETS 1024u
+#define RAGE_DEBUG_MAX_MESHLETS 0x1ffffu
+#define RAGE_MESHLET_MAX_ITEMS 128u
+/* Largest resident table addressable by a 17-bit offset and 7-bit count.
+ * Used as a discovery/read budget; the pure decoder accepts padded views. */
+#define RAGE_MESHLET_MAX_TABLE_ITEMS (0x1ffffu + RAGE_MESHLET_MAX_ITEMS)
+#define RAGE_DEBUG_MAX_TOPOLOGY (12u + RAGE_DEBUG_MAX_MESHLETS * 16u + \
+                                 RAGE_MESHLET_MAX_TABLE_ITEMS * 6u)
 
 struct rage_debug_mesh {
     uint32_t *indices;
@@ -47,74 +53,184 @@ static inline void rage_debug_mesh_free(struct rage_debug_mesh *mesh)
     memset(mesh, 0, sizeof(*mesh));
 }
 
-/* Require the layout independently validated on live dispatches: cumulative
- * meshlet offsets, three 7-bit local indices and an 11-bit meshlet ID. */
-static inline bool rage_debug_topology(const void *data, size_t size, uint32_t groups,
-                                       struct rage_debug_mesh *mesh)
+struct rage_debug_topology_layout {
+    uint32_t meshlets, triangles, remaps;
+    size_t triangle_offset, remap_offset, bytes;
+};
+
+/* The caller may provide only the 12-byte header here: view_bytes is the
+ * declared extent of the backing resource, not the size of the header. */
+static inline bool rage_debug_topology_layout(const void *header, size_t view_bytes,
+                                               struct rage_debug_topology_layout *out)
 {
-    if (!data || size < 12 || size > RAGE_DEBUG_MAX_TOPOLOGY ||
-        !groups || groups > RAGE_DEBUG_MAX_MESHLETS)
+    if (!header || !out || view_bytes < 12u)
+        return false;
+    const unsigned char *p = header;
+    uint32_t nm = rage_debug_u32(p) & RAGE_DEBUG_MAX_MESHLETS;
+    uint32_t nt = rage_debug_u32(p + 4), nr = rage_debug_u32(p + 8);
+    if (!nm || !nt || !nr)
+        return false;
+    uint64_t tri = 12u + (uint64_t)nm * 16u;
+    uint64_t remap = tri + (uint64_t)nt * 4u;
+    uint64_t end = remap + (uint64_t)nr * 2u;
+    if (end > view_bytes || end > SIZE_MAX)
+        return false;
+    *out = (struct rage_debug_topology_layout){nm, nt, nr,
+        (size_t)tri, (size_t)remap, (size_t)end};
+    return true;
+}
+
+struct rage_debug_meshlet {
+    uint32_t vertices, triangles, vertex_offset, triangle_offset;
+};
+
+/* ISA example: 015a9df7b4d779ee, 0x015c..0x01bc. The high
+ * offset bits are in the count word, not the packed offset word. */
+static inline bool rage_debug_meshlet(const unsigned char *data,
+                                       const struct rage_debug_topology_layout *layout,
+                                       uint32_t id, struct rage_debug_meshlet *out)
+{
+    if (id >= layout->meshlets)
+        return false;
+    const unsigned char *p = data + 12u + (size_t)id * 16u;
+    uint32_t counts = rage_debug_u32(p), offsets = rage_debug_u32(p + 4);
+    struct rage_debug_meshlet m = {
+        (counts & 127u) + 1u,
+        ((counts >> 7) & 127u) + 1u,
+        (offsets & 0xffffu) | ((counts & 0x4000u) << 2),
+        (offsets >> 16) | ((counts & 0x8000u) << 1)
+    };
+    if (m.vertex_offset > layout->remaps || m.vertices > layout->remaps - m.vertex_offset ||
+        m.triangle_offset > layout->triangles || m.triangles > layout->triangles - m.triangle_offset)
+        return false;
+    *out = m;
+    return true;
+}
+
+/* Root constant used by the direct/selected meshlet branches (e.g.
+ * 17a212bf5996844e, 0x0098..0x0128). Selection entries are low 16 bits
+ * of the typed X-component load, not triangle IDs. */
+static inline bool rage_debug_meshlet_remapped(uint32_t control)
+{
+    return (control & 0x10000000u) != 0;
+}
+
+static inline uint32_t rage_debug_meshlet_selection_descriptor(uint32_t control)
+{
+    return control & 0x3ffu;
+}
+
+static inline uint32_t rage_debug_meshlet_selection_first(uint32_t control)
+{
+    return (control >> 6) & 0x1ffff0u;
+}
+
+static inline uint32_t rage_debug_meshlet_id(const uint16_t *selection,
+                                             uint32_t group, uint32_t count)
+{
+    /* The direct ISA multiplies the group ID by (group < meshlet_count). */
+    return selection ? selection[group] : group < count ? group : 0u;
+}
+
+/* Expand precisely the selected meshlets in dispatch order. A NULL selection
+ * denotes the direct path. The full resident preview passes groups=meshlets.
+ * Do not assume cumulative offsets, or use triangle bits 21..31 as IDs.
+ * Those bits are not consumed by the ordinary primitive export path. */
+static inline bool rage_debug_topology_selected(const void *data, size_t size,
+                                                 uint32_t groups, const uint16_t *selection,
+                                                 struct rage_debug_mesh *mesh)
+{
+    struct rage_debug_topology_layout layout;
+    if (!mesh || !groups || !rage_debug_topology_layout(data, size, &layout))
         return false;
     const unsigned char *p = data;
-    uint32_t flags = rage_debug_u32(p), nm = flags & 0x7fffu;
-    uint32_t nt = rage_debug_u32(p + 4), nr = rage_debug_u32(p + 8);
-    if (!(flags & 0x80000000u) || nm != groups || !nt || !nr ||
-        nt > nm * 128u || nr > nm * 128u)
-        return false;
-    size_t tri_off = 12u + (size_t)nm * 16u;
-    size_t remap_off = tri_off + (size_t)nt * 4u;
-    size_t required = remap_off + (size_t)nr * 2u;
-    if (required > size)
-        return false;
-    uint32_t ti = 0, vi = 0, max_index = 0;
-    for (uint32_t j = 0; j < nm; ++j) {
-        uint32_t counts = rage_debug_u32(p + 12u + j * 16u);
-        uint32_t offsets = rage_debug_u32(p + 16u + j * 16u);
-        uint32_t tc = ((counts >> 7) & 127u) + 1u, vc = (counts & 127u) + 1u;
-        if ((offsets >> 16) != ti || (offsets & 0xffffu) != vi ||
-            tc > nt - ti || vc > nr - vi)
+    uint64_t count = 0;
+    for (uint32_t group = 0; group < groups; ++group) {
+        struct rage_debug_meshlet m;
+        uint32_t id = rage_debug_meshlet_id(selection, group, layout.meshlets);
+        if (!rage_debug_meshlet(p, &layout, id, &m))
             return false;
-        ti += tc;
-        vi += vc;
+        count += (uint64_t)m.triangles * 3u;
+        if (count > UINT32_MAX || count > SIZE_MAX / sizeof(uint32_t))
+            return false;
     }
-    if (ti != nt || vi != nr)
-        return false;
-    uint32_t *indices = malloc((size_t)nt * 3u * sizeof(*indices));
+    uint32_t *indices = malloc((size_t)count * sizeof(*indices));
     if (!indices)
         return false;
-    for (uint32_t j = 0; j < nt; ++j) {
-        uint32_t word = rage_debug_u32(p + tri_off + j * 4u);
-        uint32_t id = word >> 21;
-        if (id >= nm)
-            goto invalid;
-        uint32_t counts = rage_debug_u32(p + 12u + id * 16u);
-        uint32_t offsets = rage_debug_u32(p + 16u + id * 16u);
-        uint32_t tc = ((counts >> 7) & 127u) + 1u, vc = (counts & 127u) + 1u;
-        uint32_t start = offsets >> 16, base = offsets & 0xffffu;
-        if (j < start || j - start >= tc)
-            goto invalid;
-        for (unsigned k = 0; k < 3; ++k) {
-            uint32_t index = (word >> (k * 7u)) & 127u;
-            if (index >= vc)
-                goto invalid;
-            uint32_t v = rage_debug_u16(p + remap_off + (base + index) * 2u);
-            indices[j * 3u + k] = v;
-            if (v > max_index)
-                max_index = v;
+    uint32_t at = 0, max_index = 0;
+    for (uint32_t group = 0; group < groups; ++group) {
+        struct rage_debug_meshlet m;
+        uint32_t id = rage_debug_meshlet_id(selection, group, layout.meshlets);
+        if (!rage_debug_meshlet(p, &layout, id, &m)) {
+            free(indices);
+            return false;
+        }
+        uint32_t remap[RAGE_MESHLET_MAX_ITEMS];
+        for (uint32_t k = 0; k < m.vertices; ++k) {
+            remap[k] = rage_debug_u16(p + layout.remap_offset +
+                                      ((size_t)m.vertex_offset + k) * 2u);
+            if (remap[k] > max_index)
+                max_index = remap[k];
+        }
+        for (uint32_t k = 0; k < m.triangles; ++k) {
+            uint32_t word = rage_debug_u32(p + layout.triangle_offset +
+                                           ((size_t)m.triangle_offset + k) * 4u);
+            for (unsigned lane = 0; lane < 3; ++lane) {
+                uint32_t index = (word >> (lane * 7u)) & 127u;
+                /* Original primitive export clamps each local index to vc-1. */
+                if (index >= m.vertices)
+                    index = m.vertices - 1u;
+                indices[at++] = remap[index];
+            }
         }
     }
     mesh->indices = indices;
-    mesh->index_count = nt * 3u;
+    mesh->index_count = at;
     mesh->vertex_count = max_index + 1u;
     return true;
-invalid:
-    free(indices);
-    return false;
+}
+
+static inline bool rage_debug_topology(const void *data, size_t size, uint32_t groups,
+                                       struct rage_debug_mesh *mesh)
+{
+    return rage_debug_topology_selected(data, size, groups, NULL, mesh);
+}
+
+/* All ordinary vertex streams share these fields (ISA 0x024c..0x026c
+ * in 015a9df7b4d779ee). Bit 9 is the LOW OFFSET BIT. */
+struct rage_debug_vertex_stream {
+    uint32_t format, stride, offset;
+};
+
+static inline struct rage_debug_vertex_stream rage_debug_stream(uint32_t descriptor)
+{
+    return (struct rage_debug_vertex_stream){descriptor & 15u,
+        (descriptor >> 3u) & 60u, (descriptor >> 9u) * 4u};
+}
+
+/* The original mesh shader reads a packed orientation DWORD from stream 2
+ * (header + 8), independently of the position quantization axis. Its high
+ * bit selects the 8-bit or 10-bit octahedral representation. Format 1 is
+ * the verified packed orientation stream in captured scene geometry. */
+static inline bool rage_debug_normal_layout(const unsigned char *header,
+    size_t header_bytes, uint32_t count, uint64_t extent,
+    struct rage_debug_vertex_stream *stream, size_t *bytes)
+{
+    if (!header || header_bytes < 12u || !count || !stream || !bytes)
+        return false;
+    struct rage_debug_vertex_stream s = rage_debug_stream(rage_debug_u32(header + 8u));
+    if (s.format != 1u || s.stride < 4u || s.offset < header_bytes)
+        return false;
+    uint64_t n = (uint64_t)(count - 1u) * s.stride + 4u;
+    if (n > SIZE_MAX || s.offset > extent || n > extent - s.offset)
+        return false;
+    *stream = s;
+    *bytes = (size_t)n;
+    return true;
 }
 
 struct rage_debug_position_layout {
-    uint32_t offset, stride, format, axis;
-    unsigned permutation_config; /* One snapshot per decoded mesh. */
+    uint32_t offset, stride, format, axis, element_bytes;
     float bias[3], scale[3];
 };
 
@@ -122,66 +238,71 @@ static inline bool rage_debug_position_layout(const unsigned char *header, size_
                                               uint32_t count,
                                               struct rage_debug_position_layout *layout)
 {
-    if (bytes < 96 || !count || count > 65536u)
+    if (!header || !layout || bytes < 96u || !count || count > 65536u)
         return false;
-    uint32_t word = rage_debug_u32(header);
-    layout->format = word & 0x3ffu;
-    layout->offset = (word >> 10) * 8u;
-    layout->stride = layout->format == 0x42u ? 8u : layout->format == 0x63u ? 12u
-                                                                            : 0u;
-    if (!layout->stride || layout->offset < (layout->format == 0x42u ? 128u : 96u) ||
-        layout->offset > 16u * 1024u * 1024u)
+    struct rage_debug_vertex_stream stream = rage_debug_stream(rage_debug_u32(header));
+    uint32_t elem = stream.format == 2u ? 8u : stream.format == 3u ? 12u : 0u;
+    if (!elem || stream.stride < elem || stream.offset < (elem == 8u ? 128u : 96u))
         return false;
-    uint64_t end = (uint64_t)layout->offset + (uint64_t)layout->stride * count;
-    /* The next stream provides an independent upper bound on vertex reads. */
-    for (unsigned i = 1; i < 23; ++i) {
-        uint32_t desc = rage_debug_u32(header + i * 4u);
-        uint32_t off = (desc >> 10) * 8u;
-        if (desc && off > layout->offset && end > off)
+    *layout = (struct rage_debug_position_layout){.offset = stream.offset,
+        .stride = stream.stride, .format = stream.format, .element_bytes = elem};
+    /* Other streams are not independent allocation bounds: they may be
+     * interleaved or point elsewhere. The caller validates the actual read. */
+    if (elem == 8u) {
+        if (bytes < 128u)
             return false;
-    }
-    if (layout->format == 0x42u) {
-        if (bytes < 128)
-            return false;
-        layout->axis = rage_debug_u32(header + 0x6c);
-        /* Axis 2 is experimental: preserve the relative order of the two
-         * 24-bit components and put the 16-bit component on Z. */
-        if (layout->axis > 2u)
-            return false;
+        uint32_t axis = rage_debug_u32(header + 0x6c);
+        layout->axis = axis < 2u ? axis : 2u;
         for (unsigned j = 0; j < 3; ++j) {
             layout->bias[j] = rage_debug_f32(header + 0x60 + j * 4u);
             layout->scale[j] = rage_debug_f32(header + 0x70 + j * 4u);
-            if (!isfinite(layout->bias[j]) || !isfinite(layout->scale[j]) ||
-                layout->scale[j] < 0.0f)
+            if (!isfinite(layout->bias[j]) || !isfinite(layout->scale[j]))
                 return false;
         }
     }
     return true;
 }
 
-/* A bit per reduced-precision axis. Config 0 preserves the previous decoder. */
-static inline const unsigned char *rage_debug_axis_permutation(unsigned axis, unsigned config)
+/* The original compare/select sequence maps axis 0 to ZYX, 1 to YZX,
+ * and every other selector to XYZ. No runtime experimental permutation. */
+static inline const unsigned char *rage_debug_axis_permutation(unsigned axis)
 {
-    static const unsigned char permutations[3][2][3] = {
-        {{2, 1, 0}, {2, 0, 1}},
-        {{1, 2, 0}, {0, 2, 1}},
-        {{1, 0, 2}, {0, 1, 2}}};
-    return axis < 3u ? permutations[axis][(config >> axis) & 1u] : NULL;
+    static const unsigned char permutations[3][3] = {
+        {2, 1, 0}, {1, 2, 0}, {0, 1, 2}
+    };
+    return permutations[axis < 2u ? axis : 2u];
+}
+
+/* Only read through the last position element, not its trailing padding. */
+static inline size_t rage_debug_position_bytes(const struct rage_debug_position_layout *layout,
+                                                uint32_t count)
+{
+    if (!count || !layout->element_bytes || layout->stride < layout->element_bytes ||
+        (size_t)(count - 1u) > (SIZE_MAX - layout->element_bytes) / layout->stride)
+        return 0;
+    return (size_t)(count - 1u) * layout->stride + layout->element_bytes;
+}
+
+/* The preview SSBO expects dense packed positions. Strip any intervening
+ * attributes/padding in-place after reading the original strided stream. */
+static inline void rage_debug_compact_positions(unsigned char *data, uint32_t count,
+                                                 const struct rage_debug_position_layout *layout)
+{
+    if (layout->stride == layout->element_bytes)
+        return;
+    for (uint32_t i = 0; i < count; ++i)
+        memmove(data + (size_t)i * layout->element_bytes,
+                data + (size_t)i * layout->stride, layout->element_bytes);
 }
 
 static inline bool rage_debug_positions(const void *data, size_t bytes,
-                                        const struct rage_debug_position_layout *layout,
-                                        struct rage_debug_mesh *mesh)
+                                         const struct rage_debug_position_layout *layout,
+                                         struct rage_debug_mesh *mesh)
 {
-    if (!data || !mesh->vertex_count ||
-        bytes < (size_t)mesh->vertex_count * layout->stride)
+    size_t required = rage_debug_position_bytes(layout, mesh->vertex_count);
+    if (!data || !required || bytes < required || mesh->vertex_count > 65536u)
         return false;
-    const unsigned char *permutation = NULL;
-    if (layout->format == 0x42u) {
-        permutation = rage_debug_axis_permutation(layout->axis, layout->permutation_config);
-        if (!permutation)
-            return false;
-    }
+    const unsigned char *permutation = rage_debug_axis_permutation(layout->axis);
     float *positions = malloc((size_t)mesh->vertex_count * 3u * sizeof(float));
     if (!positions)
         return false;
@@ -189,14 +310,11 @@ static inline bool rage_debug_positions(const void *data, size_t bytes,
     for (uint32_t i = 0; i < mesh->vertex_count; ++i) {
         float *out = positions + i * 3u;
         const unsigned char *v = p + (size_t)i * layout->stride;
-        if (layout->format == 0x63u) {
+        if (layout->format == 3u) {
             memcpy(out, v, 3u * sizeof(float));
-        } else if (layout->format == 0x42u) {
-            uint64_t w;
-            memcpy(&w, v, sizeof(w));
-            uint32_t q[3] = {(uint32_t)((w >> 8) & 0xffffffu),
-                             (uint32_t)((w & 0xffu) | ((w >> 24) & 0xffff00u)),
-                             (uint32_t)(w >> 48)};
+        } else if (layout->format == 2u) {
+            uint32_t lo = rage_debug_u32(v), hi = rage_debug_u32(v + 4);
+            uint32_t q[3] = {lo >> 8u, (lo & 255u) | ((hi & 65535u) << 8u), hi >> 16u};
             float d[3];
             for (unsigned j = 0; j < 3; ++j)
                 d[j] = layout->bias[j] + layout->scale[j] * (float)q[j];
@@ -206,38 +324,10 @@ static inline bool rage_debug_positions(const void *data, size_t bytes,
             free(positions);
             return false;
         }
-        for (unsigned j = 0; j < 3; ++j) {
-            if (!isfinite(out[j]) || fabsf(out[j]) > 1.0e7f) {
-                free(positions);
-                return false;
-            }
-        }
+        /* Do not discard the entire draw because one vertex is nonfinite.
+         * replacement.vert handles invalid positions per vertex. */
     }
     mesh->positions = positions;
     return true;
-}
-
-/* Cable/ribbon geometry is shader-expanded and may have zero-area positions.
- * Keep ordinary triangles; do not invent width or normals for these ribbons. */
-static inline void rage_debug_remove_degenerate(struct rage_debug_mesh *mesh)
-{
-    uint32_t count = 0;
-    for (uint32_t i = 0; i < mesh->index_count; i += 3) {
-        uint32_t a = mesh->indices[i], b = mesh->indices[i + 1], c = mesh->indices[i + 2];
-        const float *p = mesh->positions + a * 3u, *q = mesh->positions + b * 3u,
-                    *r = mesh->positions + c * 3u;
-        float u[3], v[3];
-        for (unsigned j = 0; j < 3; ++j) {
-            u[j] = q[j] - p[j];
-            v[j] = r[j] - p[j];
-        }
-        float x = u[1] * v[2] - u[2] * v[1], y = u[2] * v[0] - u[0] * v[2], z = u[0] * v[1] - u[1] * v[0];
-        if (a == b || a == c || b == c || (x == 0 && y == 0 && z == 0))
-            continue;
-        mesh->indices[count++] = a;
-        mesh->indices[count++] = b;
-        mesh->indices[count++] = c;
-    }
-    mesh->index_count = count;
 }
 #endif

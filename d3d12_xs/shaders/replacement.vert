@@ -1,12 +1,14 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "replacement_common.glsl"
+#include "geometry_normal.glsl"
 
 layout(location = 0) out vec4 color;
 layout(location = 1) out vec4 uvCoverage;
 layout(location = 2) out vec4 addColor;
 layout(location = 3) out vec4 mulColor;
 layout(location = 4) out vec2 maskUV;
+layout(location = 5) out vec3 geometryNormal;
 
 struct Vary {
     vec4 pos;
@@ -74,6 +76,17 @@ Vary rawVertex(uint id)
         vec4 world = transform(vec4(localPosition, 1.0), modelOffset);
         outputVertex.pos = transform(world, 64u);
         outputVertex.uvCoverage = world;
+        uint normalStride=params.posStride;
+        uint normalBase=params.colorOffset/4u;
+        uint words=uint(vertexData.v.length());
+        if ((normalStride==4u || normalStride==12u) && normalBase<=words &&
+            id<(words-normalBase)/(normalStride/4u)) {
+            uint normalAddress=params.colorOffset+id*normalStride;
+            vec3 localNormal=normalStride==4u ? previewDecodeNormal(vl(normalAddress))
+                : vl3(normalAddress);
+            geometryNormal=previewModelNormal(localNormal,cb(modelOffset).xyz,
+                cb(modelOffset+16u).xyz,cb(modelOffset+32u).xyz);
+        }
         return outputVertex;
     }
 
@@ -248,6 +261,7 @@ Vary rawVertex(uint id)
 void main()
 {
     uint id = uint(gl_VertexIndex);
+    geometryNormal = vec3(0.0);
     Vary outputVertex;
     if (params.rectangle != 0) {
         // Xbox RECTLIST supplies three corners; reconstruct the fourth on GPU.
