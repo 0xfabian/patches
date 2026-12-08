@@ -18,6 +18,7 @@
  * consumers retire. Family B uses a separate captured batched position ABI.
  * Neither path reproduces the original guest orientation UAV. */
 #define SKIN_FAMILY_B_HASH UINT64_C(0x40e0db31b37693c8)
+#define SKIN_FACE_HASH UINT64_C(0xaa20b54d7712cd51)
 
 #define SKIN_MAX_VERTICES 65536u
 
@@ -59,6 +60,8 @@ static atomic_uint skin_rejected;
 static atomic_uint skin_inferred;
 
 static atomic_uint skin_missing;
+static atomic_uint skin_face_issues[6];
+static atomic_uint skin_face_modes[4];
 
 bool skin_enabled(void)
 {
@@ -77,9 +80,12 @@ static bool skin_permissive(void)
 static void skin_notice(atomic_uint *counter, const char *what, uint64_t hash, unsigned nvert)
 {
     unsigned n = atomic_fetch_add_explicit(counter, 1, memory_order_relaxed) + 1;
-    if (n <= 8 || !(n & (n - 1)))
-        log_dbg("[skinning] %s shader=%016llx vertices=%u total=%u",
-                what, (unsigned long long)hash, nvert, n);
+    if (n <= 8 || !(n & (n - 1))) {
+        if (hash == SKIN_FACE_HASH && counter == &skin_rejected)
+            log_warn("[skinning] %s shader=%016llx vertices=%u total=%u", what, (unsigned long long)hash, nvert, n);
+        else
+            log_dbg("[skinning] %s shader=%016llx vertices=%u total=%u", what, (unsigned long long)hash, nvert, n);
+    }
 }
 
 static bool skin_create_pipeline(void)
@@ -437,7 +443,7 @@ static bool skin_decode_job(struct xbox_command_list *list, uint32_t x, uint32_t
         break;
     case UINT64_C(0x4826f3608437e78e):
     case UINT64_C(0x6cc9e302914ef4c0):
-    case UINT64_C(0xaa20b54d7712cd51):
+    case SKIN_FACE_HASH:
         break;
     default:
         known = false;
@@ -470,12 +476,10 @@ static bool skin_decode_job(struct xbox_command_list *list, uint32_t x, uint32_t
     /* Family B uses a separate batched job ABI, not this direct CBV. */
     if (hash == UINT64_C(0x40e0db31b37693c8))
         return false;
-    if (hash == UINT64_C(0xaa20b54d7712cd51)) {
-        /* The observed four-weight branch is selected by bit zero being clear.
-         * The other branch has unverified auxiliary/deformation semantics. */
-        if (v[23] & 1u)
-            goto reject;
-        influences = 4;
+    if (hash == SKIN_FACE_HASH) {
+        influences = (v[23] & 1u) ? 8u : 4u;
+        /* ISA 11bc/11f4: bit zero selects 8 rather than 4 influences.
+         * Other flag bits do not select the position deformation mode. */
     }
     if (!influences) {
         bool second = v[5] && v[6];
@@ -495,11 +499,215 @@ static bool skin_decode_job(struct xbox_command_list *list, uint32_t x, uint32_t
         skin_notice(&skin_inferred, "inferred direct layout", hash, v[14]);
     *j = (struct skin_job){.dev = dev, .hash = hash, .vertex = src.va, .remap = remap.va, .matrices = mat.va, .allocation = v[13], .palette = {v[10], v[11]}, .remap_base = v[12], .count = v[14], .input_bytes = (uint32_t)src.bytes, .matrix_count = mat.count, .remap_count = remap.count, .influences = influences};
     memcpy(j->stream, v, sizeof(j->stream));
+    if (hash == SKIN_FACE_HASH && (v[3] & 255u) == 16u) {
+        /* The first index stream carries B6/54 tags. They are independent
+         * of the number of bone influences. A zero descriptor is legal. */
+        const uint64_t table = r[1].address;
+        j->face_control_known = geometry_debug_read_binding(dev, table, 9, &j->face_control);
+        geometry_debug_read_binding(dev, table, 5, &j->face_delta);
+        geometry_debug_read_binding(dev, table, 0, &j->face_pose[0]);
+        geometry_debug_read_binding(dev, table, 3, &j->face_pose[1]);
+    }
+
     return true;
 reject:
     if (known)
         skin_notice(&skin_rejected, "unsupported bindings", hash, 0);
     return false;
+}
+
+/* Native SSBO header word 18: 0 = base, 1 = additive float3,
+ * 2 = additive packed, 3 = dual replacement. Words 19..22 hold
+ * offset/length pairs in DWORDs. This is a private ABI, not a guest CBV. */
+enum skin_face_mode {
+    FACE_BASE,
+    FACE_ADD_FLOAT,
+    FACE_ADD_PACKED,
+    FACE_REPLACE
+};
+struct skin_face_data {
+    enum skin_face_mode mode;
+    unsigned char *data[2];
+    size_t bytes[2];
+};
+enum skin_face_issue {
+    FACE_CONTROL,
+    FACE_TABLE,
+    FACE_EMPTY,
+    FACE_RANGE,
+    FACE_READ,
+    FACE_STAGING
+};
+static void skin_face_warning(const struct skin_job *j, enum skin_face_issue issue,
+                              const char *why, uint64_t va, size_t bytes)
+{
+    unsigned n = atomic_fetch_add_explicit(&skin_face_issues[issue], 1, memory_order_relaxed) + 1;
+    if (n <= 8 || !(n & (n - 1)))
+        log_warn("[face] %s mesh=%#llx allocation=%#x palettes=%u/%u remap=%u vertices=%u table=%#llx bytes=%zu total=%u",
+                 why, (unsigned long long)j->vertex, j->allocation, j->palette[0], j->palette[1],
+                 j->remap_base, j->count, (unsigned long long)va, bytes, n);
+}
+static void skin_face_free(struct skin_face_data *f)
+{
+    free(f->data[0]);
+    free(f->data[1]);
+    *f = (struct skin_face_data){0};
+}
+static bool skin_face_read(const struct skin_job *j, const struct geometry_debug_binding *b,
+                           size_t offset, void *dst, size_t bytes)
+{
+    return b->va && b->va <= UINT64_MAX - b->bytes && offset <= b->bytes &&
+           bytes <= b->bytes - offset && native_guest_read(j->dev, b->va + offset, dst, bytes);
+}
+static bool skin_face_raw(const struct geometry_debug_binding *b)
+{
+    /* Raw SRV/UAV views. Descriptor length is bytes when stride is zero. */
+    return b->va && (b->encoding == 0x31016facu || b->encoding == 0x01016facu) &&
+           !(b->bytes & 3u) && b->va <= UINT64_MAX - b->bytes;
+}
+static bool skin_face_float_words(const uint32_t *p, unsigned n)
+{
+    for (unsigned k = 0; k < n; k++) {
+        float x;
+        memcpy(&x, p + k, 4);
+        if (!isfinite(x))
+            return false;
+    }
+    return true;
+}
+static bool skin_face_index(const uint32_t ix[4], bool replace, uint32_t *index)
+{
+    uint32_t tag = ix[3] >> 24;
+    if (!replace) {
+        uint32_t id = ix[2] >> 16;
+        if (tag != 0xb6u || !id)
+            return false;
+        *index = id - 1u;
+        return true;
+    }
+    if (tag == 0xb6u) {
+        /* 0c50..0c90: a different index word and a sentinel. */
+        uint32_t id = ix[1] >> 16;
+        if (ix[1] == 0xffffu || !id)
+            return false;
+        *index = id - 1u;
+        return true;
+    }
+    if (tag == 0x54u) {
+        /* 0f24..0f44: zero-based sixteen-bit index. */
+        *index = ((ix[2] >> 28) << 12) | ((ix[3] >> 12) & 4095u);
+        return true;
+    }
+    return false;
+}
+/* Stage only the prefix containing referenced entries of the selected table.
+ * Do not interpret mode-1 data as slot-5 additive deltas. A missing optional
+ * table leaves the skeletal position intact; genuine bone/stream errors
+ * remain fatal. Per-vertex bounds are checked again by the compute shader.
+ * This is a position preview, not a translation of the orientation UAV. */
+static struct skin_face_data skin_face_stage(const struct skin_job *j, const unsigned char *indices)
+{
+    struct skin_face_data f = {0};
+    if (j->hash != SKIN_FACE_HASH || (j->stream[3] & 255u) != 16u)
+        return f;
+    uint32_t control[4] = {0};
+    const struct geometry_debug_binding *c = &j->face_control;
+    if (!j->face_control_known || (c->va &&
+                                   ((c->encoding != 0x0002403cu && c->encoding != 0x31016facu && c->encoding != 0x01016facu) ||
+                                    !skin_face_read(j, c, 0, control, sizeof(control))))) {
+        skin_face_warning(j, FACE_CONTROL, "control unavailable; skeletal only", c->va, c->bytes);
+        return f;
+    }
+    const bool replace = control[3] != 0;
+    const size_t base = replace ? (control[0] & ~UINT32_C(3)) : 0;
+    const struct geometry_debug_binding *b[2] = {replace ? &j->face_pose[0] : &j->face_delta, &j->face_pose[1]};
+    const unsigned tables = replace ? 2u : 1u;
+    if (!replace && !b[0]->va)
+        return f; /* valid null additive descriptor */
+    uint32_t header[2][8] = {{0}};
+    size_t prefix = replace ? 28u : 32u, stride = 8u, capacity = SIZE_MAX;
+    for (unsigned t = 0; t < tables; t++) {
+        if (!skin_face_raw(b[t]) || base > b[t]->bytes || b[t]->bytes - base < prefix) {
+            skin_face_warning(j, FACE_TABLE, replace ? "dual position table unavailable; skeletal only" : "additive table unavailable; skeletal only", b[t]->va, b[t]->bytes);
+            return f;
+        }
+        if (!skin_face_read(j, b[t], base, header[t], prefix)) {
+            skin_face_warning(j, FACE_READ, "deformation header read failed; skeletal only", b[t]->va, b[t]->bytes);
+            return f;
+        }
+        if (replace) {
+            /* In the current loader both pose resources have been observed
+             * entirely zero. Decoding those as real positions collapses the
+             * mesh. This is a preview fallback for unavailable upstream data. */
+            bool empty = true;
+            for (unsigned k = 0; k < 7; k++)
+                if (header[t][k])
+                    empty = false;
+            if (empty) {
+                skin_face_warning(j, FACE_EMPTY, "dual position header zero; missing upstream data; skeletal only", b[t]->va + base, b[t]->bytes - base);
+                return f;
+            }
+            if (!skin_face_float_words(header[t], 3) || !skin_face_float_words(header[t] + 4, 3)) {
+                skin_face_warning(j, FACE_TABLE, "invalid dual position header; skeletal only", b[t]->va + base, b[t]->bytes - base);
+                return f;
+            }
+        } else {
+            /* 0b44..0b58: zero is float3; ANY nonzero selects packed. */
+            stride = header[t][0] ? 8u : 12u;
+            if (header[t][0] && !skin_face_float_words(header[t] + 1, 6)) {
+                skin_face_warning(j, FACE_TABLE, "invalid packed delta header; skeletal only", b[t]->va, b[t]->bytes);
+                return f;
+            }
+        }
+        size_t count = (b[t]->bytes - base - prefix) / stride;
+        if (count < capacity)
+            capacity = count;
+    }
+    size_t needed = 0;
+    unsigned invalid = 0;
+    for (uint32_t v = 0; v < j->count; v++) {
+        uint32_t ix[4], idx;
+        memcpy(ix, indices + (size_t)v * 16u, sizeof(ix));
+        if (!skin_face_index(ix, replace, &idx))
+            continue;
+        if (idx >= capacity) {
+            ++invalid;
+            continue;
+        }
+        if ((size_t)idx + 1u > needed)
+            needed = (size_t)idx + 1u;
+    }
+    if (invalid) {
+        /* A truncated/wrong table is not trustworthy for this instance.
+         * Keep the whole mesh skeletal instead of mixing unrelated face
+         * shapes or dropping the draw. Never touch original index bits. */
+        skin_face_warning(j, FACE_RANGE, "deformation indices outside selected table; skeletal only", b[0]->va + base, b[0]->bytes - base);
+        return f;
+    }
+    if (!needed)
+        return f;
+    const size_t size = prefix + needed * stride;
+    for (unsigned t = 0; t < tables; t++) {
+        f.data[t] = malloc(size);
+        if (!f.data[t] || !skin_face_read(j, b[t], base, f.data[t], size)) {
+            skin_face_warning(j, FACE_READ, "deformation table read failed; skeletal only", b[t]->va + base, size);
+            skin_face_free(&f);
+            return f;
+        }
+        f.bytes[t] = size;
+    }
+    /* Reject a zero/uninitialized dual snapshot, not a zero position. The
+     * header was checked before the payload copy; recheck the staged header
+     * in case the resource changed between reads. */
+    for (unsigned t = 0; t < tables; t++) {
+        if (memcmp(f.data[t], header[t], prefix) != 0) {
+            skin_face_warning(j, FACE_READ, "deformation header changed during staging; skeletal only", b[t]->va + base, size);
+            skin_face_free(&f);
+            return f;
+        }
+    }
+    f.mode = replace ? FACE_REPLACE : (stride == 8u ? FACE_ADD_PACKED : FACE_ADD_FLOAT);
+    return f;
 }
 
 /* Gather consecutive active palette indices once, then scatter them back to
@@ -582,6 +790,7 @@ static struct vulkan_upload_slice skin_record_job(struct vulkan_command_segment 
     uint32_t header[32];
     unsigned char *src = NULL;
     float *palette = NULL;
+    struct skin_face_data face = {0};
     uint32_t n = j->count, max_bone = 0;
     bool used[4096] = {false};
     const bool family_b = j->hash == SKIN_FAMILY_B_HASH;
@@ -598,7 +807,7 @@ static struct vulkan_upload_slice skin_record_job(struct vulkan_command_segment 
         float b, scale;
         memcpy(&b, header + 24 + k, 4);
         memcpy(&scale, header + 28 + k, 4);
-        if (!isfinite(b) || !isfinite(scale) || scale < 0.0f)
+        if (!isfinite(b) || !isfinite(scale) || (j->hash != SKIN_FACE_HASH && scale < 0.0f))
             goto out;
     }
     /* Stage only the streams actually read by the position shader. */
@@ -624,6 +833,7 @@ static struct vulkan_upload_slice skin_record_job(struct vulkan_command_segment 
     }
     if (!native_guest_gather(j->dev, streams, nstreams))
         goto out;
+    face = skin_face_stage(j, src + off[3]);
     if (position_stride == 12) {
         for (size_t k = 0; k < (size_t)n * 3u; k++) {
             float f;
@@ -672,8 +882,15 @@ static struct vulkan_upload_slice skin_record_job(struct vulkan_command_segment 
         goto out;
     /* One input SSBO and one output SSBO fit the existing descriptor allocator.
      * Raw source and compact matrices are independent aligned word ranges. */
-    size_t raw_words = raw_bytes / 4u, prefix = 20u;
-    struct vulkan_upload_slice input = command_segment_upload(segment, (prefix + raw_words + matrix_words) * 4u);
+    size_t raw_words = raw_bytes / 4u, prefix = 24u;
+    size_t face_words = (face.bytes[0] + face.bytes[1]) / 4u;
+    struct vulkan_upload_slice input = command_segment_upload(segment, (prefix + raw_words + face_words + matrix_words) * 4u);
+    if (!input.va && face.mode != FACE_BASE) {
+        skin_face_warning(j, FACE_STAGING, "deformation upload allocation failed; skeletal only", 0, face_words * 4u);
+        skin_face_free(&face);
+        face_words = 0;
+        input = command_segment_upload(segment, (prefix + raw_words + matrix_words) * 4u);
+    }
     struct vulkan_upload_slice output = command_segment_upload_from(segment, &segment->skin_uploads, (size_t)n * (family_b ? 12u : 24u));
     if (!input.va || !output.va)
         goto out;
@@ -684,12 +901,22 @@ static struct vulkan_upload_slice skin_record_job(struct vulkan_command_segment 
     h[3] = position_stride / 4u;
     h[9] = 0;
     h[11] = family_b ? 1u : 0u;
+    h[18] = (uint32_t)face.mode;
+    size_t cursor = prefix + raw_words;
+    for (unsigned t = 0; t < 2; t++) {
+        h[19 + 2 * t] = face.bytes[t] ? (uint32_t)cursor : 0u;
+        h[20 + 2 * t] = (uint32_t)(face.bytes[t] / 4u);
+        if (face.bytes[t])
+            memcpy(h + cursor, face.data[t], face.bytes[t]);
+        cursor += face.bytes[t] / 4u;
+    }
+    h[23] = 0;
     for (unsigned s = 0; s < j->influences / 4; s++) {
         h[4 + 2 * s] = prefix + off[4 + 2 * s] / 4u;
         h[5 + 2 * s] = prefix + off[3 + 2 * s] / 4u;
         h[9] |= ((j->stream[3 + 2 * s] & 255u) / 4u) << (8u * s);
     }
-    h[8] = (uint32_t)(prefix + raw_words);
+    h[8] = (uint32_t)(prefix + raw_words + face_words);
     h[10] = position_stride == 8 ? header[27] : 2u;
     if (position_stride == 8) {
         memcpy(h + 12, header + 24, 12);
@@ -727,13 +954,23 @@ static struct vulkan_upload_slice skin_record_job(struct vulkan_command_segment 
     vkCmdPipelineBarrier(segment->command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &barrier, 0, NULL);
     segment->work = true;
+    if (j->hash == SKIN_FACE_HASH) {
+        unsigned hits = atomic_fetch_add_explicit(&skin_face_modes[face.mode], 1, memory_order_relaxed) + 1;
+        if (hits <= 4 || !(hits & (hits - 1)))
+            log_warn("[face] staged position mode=%u mesh=%#llx allocation=%#x vertices=%u total=%u",
+                     (unsigned)face.mode, (unsigned long long)j->vertex, j->allocation, n, hits);
+    }
+    skin_face_free(&face);
     free(src);
     free(palette);
     skin_notice(&skin_recorded, "native compute", j->hash, n);
     return output;
 out:
+    skin_face_free(&face);
     free(src);
     free(palette);
+    if (j->hash == SKIN_FACE_HASH)
+        skin_face_warning(j, FACE_STAGING, "required skeletal input/staging failed", j->vertex, j->input_bytes);
     skin_notice(&skin_rejected, "staging failed", j->hash, j->count);
     return fail;
 }
@@ -840,12 +1077,12 @@ static void skin_missing_notice(const struct skin_action *a, const char *why)
     unsigned n = atomic_fetch_add_explicit(&skin_missing, 1, memory_order_relaxed) + 1;
     if (n <= 24 || !(n & (n - 1))) {
         const struct skin_draw_key *k = &a->keys[0];
-        log_dbg("[skinning] %s vertex=%#llx model=%#llx metadata=%#llx "
-                "keys=%u allocation=%#x palettes=%u/%u remap=%u/%u vertices=%u total=%u",
-                why,
-                (unsigned long long)a->job.vertex, (unsigned long long)a->model_va,
-                (unsigned long long)k->descriptor, a->key_count, k->allocation, k->palette[0],
-                k->palette[1], k->remap[0], k->remap[1], a->job.count, n);
+        log_warn("[skinning] %s vertex=%#llx model=%#llx metadata=%#llx "
+                 "keys=%u allocation=%#x palettes=%u/%u remap=%u/%u vertices=%u total=%u",
+                 why,
+                 (unsigned long long)a->job.vertex, (unsigned long long)a->model_va,
+                 (unsigned long long)k->descriptor, a->key_count, k->allocation, k->palette[0],
+                 k->palette[1], k->remap[0], k->remap[1], a->job.count, n);
     }
 }
 

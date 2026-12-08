@@ -77,6 +77,10 @@ struct skin_job {
     uint32_t allocation, palette[2], remap_base, count, input_bytes;
     uint32_t matrix_count, remap_count, stream[7], influences;
     uint32_t bone_bias; /* Family B: float-to-uint job word at 0x74 */
+    /* aa20 root-1 descriptors captured with the dispatch. Control and
+     * payload bytes are read in queue submission order, not at recording. */
+    struct geometry_debug_binding face_control, face_delta, face_pose[2];
+    bool face_control_known;
 };
 
 struct skin_draw_key {

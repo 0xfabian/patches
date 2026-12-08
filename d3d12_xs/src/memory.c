@@ -18,7 +18,7 @@ struct owned_host_range {
 
 /* A wait can depend on another queue or a guest CPU thread. Never hold
  * page_mapping_lock while waiting for the producer to make progress. */
-#define GPU_WAIT_TIMEOUT_NS UINT64_C(5000000000)
+#define GPU_WAIT_TIMEOUT_NS UINT64_C(120000000000)
 
 #define GPU_WAIT_POLL_NS 1000000L
 
@@ -354,7 +354,7 @@ static bool gpu_memory_transfer_locked(
         if (device->mapping_capacity) {
             size_t slot = page_mapping_slot(device->mappings, device->mapping_capacity, page);
             const struct xbox_page_mapping *entry = &device->mappings[slot];
-            if (entry->destination == page) {
+            if (entry->destination && entry->destination == page) {
                 if (!entry->source || entry->source > UINT64_MAX - offset) {
                     log_err("GPU VA unmapped: address=0x%llx", (unsigned long long)address);
                     return false;
@@ -371,7 +371,7 @@ static bool gpu_memory_transfer_locked(
             if (device->mapping_capacity) {
                 size_t slot = page_mapping_slot(device->mappings, device->mapping_capacity, next);
                 const struct xbox_page_mapping *entry = &device->mappings[slot];
-                if (entry->destination == next) {
+                if (entry->destination && entry->destination == next) {
                     if (!entry->source)
                         break;
                     nhost = entry->source;
@@ -418,7 +418,7 @@ static bool execute_gpu_wait(struct xbox_device *device, const struct deferred_g
     }
 
     const uint64_t reference = op->value & op->mask;
-    const uint64_t start = gpu_timestamp_now();
+    uint64_t polls = 0;
     const struct timespec delay = {.tv_sec = 0, .tv_nsec = GPU_WAIT_POLL_NS};
 
     for (;;) {
@@ -473,7 +473,7 @@ static bool execute_gpu_wait(struct xbox_device *device, const struct deferred_g
             return true;
         }
 
-        if (op->comparison == 1 || gpu_timestamp_now() - start >= GPU_WAIT_TIMEOUT_NS) {
+        if (op->comparison == 1 || ++polls >= GPU_WAIT_TIMEOUT_NS / GPU_WAIT_POLL_NS) {
             log_err("GPU wait %s: address=0x%llx current=0x%llx "
                     "reference=0x%llx comparison=%u mask=0x%llx",
                     op->comparison == 1 ? "never satisfied" : "timed out",
@@ -644,7 +644,7 @@ bool native_guest_gather(struct xbox_device *dev, const struct native_read_range
             if (dev->mapping_capacity) {
                 size_t slot = page_mapping_slot(dev->mappings, dev->mapping_capacity, page);
                 const struct xbox_page_mapping *e = &dev->mappings[slot];
-                if (e->destination == page) {
+                if (e->destination && e->destination == page) {
                     if (!e->source || e->source > UINT64_MAX - off)
                         goto done;
                     host = e->source + off;

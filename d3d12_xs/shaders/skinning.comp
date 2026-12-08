@@ -11,6 +11,74 @@ layout(std430,set=0,binding=1) writeonly buffer Output { float p[]; } dst;
 vec4 row(uint a) {
     return uintBitsToFloat(uvec4(src.d[a],src.d[a+1u],src.d[a+2u],src.d[a+3u]));
 }
+// Original aa20b54d7712cd51 position paths, ISA 0ae4..1108.
+// Header word 18 selects the native mode. Offsets and lengths are DWORDs.
+vec3 face_floats(uint at) {
+    return uintBitsToFloat(uvec3(src.d[at],src.d[at+1u],src.d[at+2u]));
+}
+bool face_finite(vec3 p) {
+    return !any(isnan(p)) && !any(isinf(p));
+}
+vec3 face_quantized(uint at, uint bias, uint scale) {
+    uint lo=src.d[at], hi=src.d[at+1u];
+    uvec3 q=uvec3(lo>>8u,(lo&255u)|((hi&65535u)<<8u),hi>>16u);
+    return fma(vec3(q),face_floats(scale),face_floats(bias));
+}
+vec3 face_permute(vec3 p,uint axis) {
+    if(axis==0u) return p.zyx;
+    if(axis==1u) return p.yzx;
+    return p;
+}
+bool face_table_range(uint base,uint size,uint off,uint words) {
+    uint length=uint(src.d.length());
+    return base!=0u && base<=length && size<=length-base &&
+           off<=size && words<=size-off;
+}
+void deform_face(uint id,inout vec3 v,inout vec3 oldv) {
+    uint mode=src.d[18];
+    if(mode==0u || (src.d[9]&255u)!=4u) return;
+    uint ix=src.d[5]+id*4u;
+    uvec4 bone= uvec4(src.d[ix],src.d[ix+1u],src.d[ix+2u],src.d[ix+3u]);
+    uint tag=bone.w>>24u, b0=src.d[19], n0=src.d[20];
+    if(mode==1u || mode==2u) {
+        // B6 additive: high half of the THIRD index word, one-based.
+        uint index=bone.z>>16u;
+        if(tag!=0xb6u || index==0u) return;
+        uint stride=mode==1u?3u:2u;
+        uint off=8u+(index-1u)*stride;
+        if(!face_table_range(b0,n0,0u,8u) || !face_table_range(b0,n0,off,stride)) return;
+        vec3 delta=mode==1u?face_floats(b0+off):face_quantized(b0+off,b0+1u,b0+4u);
+        if(face_finite(delta) && face_finite(v+delta)) {v+=delta;oldv=v;}
+        return;
+    }
+    if(mode!=3u) return;
+    uint index;
+    if(tag==0xb6u) {
+        // B6 replacement: high half of the SECOND index word.
+        uint encoded=bone.y>>16u;
+        if(bone.y==0xffffu || encoded==0u) return;
+        index=encoded-1u;
+    } else if(tag==0x54u) {
+        // Tag 54 replacement: packed 16-bit index, zero-based.
+        index=((bone.z>>28u)<<12u)|((bone.w>>12u)&4095u);
+    } else return;
+    // Host copied each view from control[0]&~3. Header is 28 bytes
+    // (bias.xyz, axis, scale.xyz), followed by 8-byte packed positions.
+    uint b1=src.d[21], n1=src.d[22], off=7u+index*2u;
+    if(!face_table_range(b0,n0,0u,7u) || !face_table_range(b1,n1,0u,7u) ||
+       !face_table_range(b0,n0,off,2u) || !face_table_range(b1,n1,off,2u)) return;
+    vec3 cur=face_permute(face_quantized(b0+off,b0,b0+4u),src.d[b0+3u]);
+    vec3 prev=face_permute(face_quantized(b1+off,b1,b1+4u),src.d[b1+3u]);
+    if(tag==0x54u) {
+        // ISA 0fbc..10ec: three FP16 residuals, scaled by 0.001.
+        vec3 residual=vec3(unpackHalf2x16((bone.x>>12u)&65535u).x,
+                           unpackHalf2x16((bone.y>>12u)&65535u).x,
+                           unpackHalf2x16((bone.z>>12u)&65535u).x);
+        cur=fma(vec3(0.001),residual,cur);
+        prev=fma(vec3(0.001),residual,prev);
+    }
+    if(face_finite(cur) && face_finite(prev)) {v=cur;oldv=prev;}
+}
 void main() {
     uint id=gl_GlobalInvocationID.x, n=src.d[0];
     if(id>=n) return;
@@ -61,7 +129,9 @@ void main() {
         uint o=id*3u;dst.p[o]=p.x;dst.p[o+1u]=p.y;dst.p[o+2u]=p.z;
         return;
     }
-    vec4 pos=vec4(v,1.0);
+    vec3 oldv=v;
+    deform_face(id,v,oldv);
+    vec4 pos=vec4(v,1.0), oldpos=vec4(oldv,1.0);
     vec3 current=vec3(0), previous=vec3(0);
     float total=0.0;
     for(uint i=0u;i<src.d[1];++i) {
@@ -78,11 +148,11 @@ void main() {
         uint m=src.d[8]+bone*24u;
         float weight=float(w);
         current+=weight*vec3(dot(row(m),pos),dot(row(m+4u),pos),dot(row(m+8u),pos));
-        previous+=weight*vec3(dot(row(m+12u),pos),dot(row(m+16u),pos),dot(row(m+20u),pos));
+        previous+=weight*vec3(dot(row(m+12u),oldpos),dot(row(m+16u),oldpos),dot(row(m+20u),oldpos));
         total+=weight;
     }
     if(total>0.0) {current/=total;previous/=total;}
-    else {current=v;previous=v;}
+    else {current=v;previous=oldv;}
     // Float3 streams, current first; old replacement.vert reads the first stream.
     uint o=id*3u, old=n*3u+o;
     dst.p[o]=current.x;dst.p[o+1u]=current.y;dst.p[o+2u]=current.z;
