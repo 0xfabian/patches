@@ -817,7 +817,9 @@ static uint32_t PE_MS_ABI xgame_query_api_impl(
         return 0;
     }
 
-    PATCH_RETURN_WARN(UINT32_C(0x80004002));
+    // TODO: look at this, for now suppress warning
+    // PATCH_RETURN_WARN(UINT32_C(0x80004002));
+    return UINT32_C(0x80004002);
 }
 
 static uint32_t PE_MS_ABI xgame_initialize_api_impl(uint64_t first, uint64_t second)
