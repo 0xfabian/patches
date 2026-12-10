@@ -1,5 +1,5 @@
-#ifndef PATCH_HRESULT_H
-#define PATCH_HRESULT_H
+#ifndef __HRESULT_H__
+#define __HRESULT_H__
 
 #include <stdint.h>
 
@@ -21,4 +21,4 @@ typedef int32_t HRESULT;
 #define SUCCEEDED(hr) ((HRESULT)(hr) >= 0)
 #define FAILED(hr) ((HRESULT)(hr) < 0)
 
-#endif
+#endif /* __HRESULT_H__ */

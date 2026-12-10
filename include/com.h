@@ -1,22 +1,52 @@
-#ifndef PATCH_COM_H
-#define PATCH_COM_H
+#ifndef __COM_H__
+#define __COM_H__
 
+#include <stdatomic.h>
 #include <stddef.h>
-#include <stdint.h>
-#include <iat_patch.h>
 
-struct guid {
-    uint32_t a;
-    uint16_t b, c;
-    uint8_t d[8];
-};
-_Static_assert(sizeof(struct guid) == 16, "GUID ABI");
-
-/* The COM ABI exposes the vtable pointer first. Reference counts and other
- * host metadata are deliberately owned by each concrete implementation. */
-struct com_interface {
+struct com_object {
     const void *vtable;
+    atomic_uint refs;
 };
-_Static_assert(offsetof(struct com_interface, vtable) == 0, "COM vtable ABI");
 
-#endif
+_Static_assert(offsetof(struct com_object, vtable) == 0, "COM vtable ABI");
+
+/**
+ * @brief Initialize a COM object with one reference.
+ *
+ * @param object Object to initialize.
+ * @param vtable Shared vtable.
+ */
+static inline void com_object_init(struct com_object *object, const void *vtable)
+{
+    object->vtable = vtable;
+    atomic_init(&object->refs, 1);
+}
+
+/**
+ * @brief Acquire an object reference.
+ *
+ * @param object Object with a valid reference.
+ *
+ * @return Updated reference count.
+ */
+static inline unsigned int com_object_add_ref(struct com_object *object)
+{
+    return atomic_fetch_add_explicit(&object->refs, 1, memory_order_relaxed) + 1;
+}
+
+/**
+ * @brief Release an object reference.
+ *
+ * @param object Object with an owned reference.
+ *
+ * @return Remaining reference count.
+ *
+ * @note The caller must destroy the object when the count reaches zero.
+ */
+static inline unsigned int com_object_release(struct com_object *object)
+{
+    return atomic_fetch_sub_explicit(&object->refs, 1, memory_order_acq_rel) - 1;
+}
+
+#endif /* __COM_H__ */

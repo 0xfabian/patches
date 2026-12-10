@@ -16,10 +16,23 @@
 #include <SDL3/SDL.h>
 
 #include <iat_patch.h>
-#include "com.h"
 #include <host.h>
 #include <log.h>
 #include "patch_diagnostics.h"
+
+struct guid {
+    uint32_t a;
+    uint16_t b, c;
+    uint8_t d[8];
+};
+_Static_assert(sizeof(struct guid) == 16, "GUID ABI");
+
+/* The COM ABI exposes the vtable pointer first. Reference counts and other
+ * host metadata are deliberately owned by each concrete implementation. */
+struct com_interface {
+    const void *vtable;
+};
+_Static_assert(offsetof(struct com_interface, vtable) == 0, "COM vtable ABI");
 
 #define OK ((int32_t)0)
 #define FALSE_HR ((int32_t)1)

@@ -1,91 +1,177 @@
-#define _GNU_SOURCE
-#include "internal/types.h"
-#include "internal/com.h"
-#include "internal/fence.h"
+#include <vulkan/vulkan.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
 
-static const uint8_t fence_iid[16] = {
-    0xcf,
-    0x3d,
-    0x75,
-    0x0a,
-    0xd8,
-    0xc4,
-    0x91,
-    0x4b,
-    0xad,
-    0xf6,
-    0xbe,
-    0x5a,
-    0x60,
-    0xd9,
-    0x5a,
-    0x76,
+#include <iat_patch.h>
+#include <com.h>
+#include <log.h>
+
+#include "device.h"
+#include "fence.h"
+
+struct vkxs_fence {
+    struct com_object base;
+
+    struct vkxs_device *device;
+    enum d3d12_fence_flags flags;
+
+    VkSemaphore semaphore;
 };
 
-static uint64_t PE_MS_ABI fence_get_completed_value(struct xbox_fence *fence)
+struct vkxs_fence_vtable {
+    HRESULT (PE_MS_ABI *query_interface)(struct vkxs_fence *, const IID *, void **);
+    ULONG (PE_MS_ABI *add_ref)(struct vkxs_fence *);
+    ULONG (PE_MS_ABI *release)(struct vkxs_fence *);
+
+    void (PE_MS_ABI *reserved_3_7[5])(void);
+
+    UINT64 (PE_MS_ABI *get_completed_value)(struct vkxs_fence *);
+
+    void (PE_MS_ABI *reserved_9_12[4])(void);
+};
+
+_Static_assert(offsetof(struct vkxs_fence, base) == 0, "COM object ABI");
+_Static_assert(offsetof(struct vkxs_fence_vtable, get_completed_value) == 8 * sizeof(void *), "Invalid fence vtable offset");
+_Static_assert(sizeof(struct vkxs_fence_vtable) == 13 * sizeof(void *), "Invalid fence vtable size");
+
+static const IID iunknown_iid = GUID_INIT(0x00000000, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+static const IID fence_iid = GUID_INIT(0x0a753dcf, 0xc4d8, 0x4b91, 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76);
+
+static bool vkxs_fence_supports_interface(const IID *iid)
 {
-    return atomic_load(&fence->value);
+    return guid_equal(iid, &iunknown_iid) ||
+           guid_equal(iid, &fence_iid);
 }
 
-int32_t PE_MS_ABI fence_signal(struct xbox_fence *fence, uint64_t value)
+static void vkxs_fence_destroy(struct vkxs_fence *fence)
 {
-    atomic_store(&fence->value, value);
-    log_dbg("D3D12Fence::Signal: fence=%p value=%llu", (void *)fence, (unsigned long long)value);
+    /* TODO: Retain fences referenced by outstanding submissions. */
+    vkDestroySemaphore(vkxs_device_get_handle(fence->device), fence->semaphore, NULL);
+    vkxs_device_unref(fence->device);
+
+    free(fence);
+}
+
+static HRESULT PE_MS_ABI vkxs_fence_query_interface(struct vkxs_fence *fence, const IID *iid, void **out)
+{
+    log_dbg("ID3D12Fence::QueryInterface: this=%p iid=%p out=%p", (void *)fence, (void *)iid, (void *)out);
+
+    if (out == NULL)
+        return E_POINTER;
+
+    *out = NULL;
+
+    if (!vkxs_fence_supports_interface(iid))
+        return E_NOINTERFACE;
+
+    com_object_add_ref(&fence->base);
+    *out = fence;
+
     return S_OK;
 }
 
-static void *PE_MS_ABI fence_get_completed_value_address_x(struct xbox_fence *fence,
-                                                           uint64_t target,
-                                                           const void *descriptor,
-                                                           uint32_t flags)
+static ULONG PE_MS_ABI vkxs_fence_add_ref(struct vkxs_fence *fence)
 {
-    log_info("D3D12Fence::GetCompletedValueAddressX: "
-             "caller=%p fence=%p target=%llu "
-             "completed=%llu address=%p "
-             "descriptor=%p flags=0x%x",
-             __builtin_return_address(0),
-             (void *)fence,
-             (unsigned long long)target,
-             (unsigned long long)atomic_load(&fence->value),
-             (void *)&fence->value,
-             descriptor,
-             flags);
+    unsigned int refs = com_object_add_ref(&fence->base);
 
-    return &fence->value;
+    log_dbg("ID3D12Fence::AddRef: this=%p refs=%u", (void *)fence, refs);
+
+    return refs;
 }
 
-int32_t PE_MS_ABI device_create_fence(struct xbox_device *device,
-                                      uint64_t initial_value,
-                                      uint32_t flags,
-                                      const uint8_t *iid,
-                                      void **out)
+static ULONG PE_MS_ABI vkxs_fence_release(struct vkxs_fence *fence)
+{
+    log_dbg("ID3D12Fence::Release: this=%p", (void *)fence);
+
+    unsigned int refs = com_object_release(&fence->base);
+
+    if (refs == 0)
+        vkxs_fence_destroy(fence);
+
+    return refs;
+}
+
+static UINT64 PE_MS_ABI vkxs_fence_get_completed_value(struct vkxs_fence *fence)
+{
+    log_dbg("ID3D12Fence::GetCompletedValue: this=%p", (void *)fence);
+
+    uint64_t value = 0;
+    VkResult result = vkGetSemaphoreCounterValue(vkxs_device_get_handle(fence->device), fence->semaphore, &value);
+
+    if (result != VK_SUCCESS) {
+        log_err("vkGetSemaphoreCounterValue failed: %d", (int)result);
+        return UINT64_MAX;
+    }
+
+    return value;
+}
+
+static const struct vkxs_fence_vtable fence_vtable = {
+    .query_interface = vkxs_fence_query_interface,
+    .add_ref = vkxs_fence_add_ref,
+    .release = vkxs_fence_release,
+    .get_completed_value = vkxs_fence_get_completed_value,
+};
+
+HRESULT vkxs_fence_create(struct vkxs_device *device,
+                          UINT64 initial_value,
+                          enum d3d12_fence_flags flags,
+                          const IID *iid,
+                          void **out)
 {
     if (out == NULL)
-        PATCH_RETURN_ERROR(E_POINTER);
+        return E_POINTER;
+
     *out = NULL;
-    if (iid == NULL)
-        PATCH_RETURN_ERROR(E_POINTER);
 
-    log_iid("CreateFence", iid);
-    log_info("D3D12Device::CreateFence: caller=%p initial_value=%llu flags=0x%x",
-             __builtin_return_address(0),
-             (unsigned long long)initial_value,
-             flags);
-    if (!iid_equal(iid, fence_iid))
-        PATCH_RETURN_WARN(E_NOINTERFACE);
+    if (!vkxs_fence_supports_interface(iid))
+        return E_NOINTERFACE;
 
-    struct xbox_fence *fence =
-        (struct xbox_fence *)com_create(sizeof(*fence), "Fence", fence_iid, &device->base, true);
+    if (flags != D3D12_FENCE_FLAG_NONE && flags != D3D12_FENCE_FLAG_SHARED) {
+        log_warn("Unsupported fence flags: %#x", (unsigned int)flags);
+        return E_NOTIMPL;
+    }
+
+    struct vkxs_fence *fence = calloc(1, sizeof(*fence));
+
     if (fence == NULL)
-        PATCH_RETURN_ERROR(E_OUTOFMEMORY);
+        return E_OUTOFMEMORY;
 
-    atomic_init(&fence->value, initial_value);
+    /*
+     * Unlike a binary VkFence, a timeline semaphore supports counter-valued
+     * waits and signals across queues. D3D12 also permits counter rewinds;
+     * TODO: Translate those semantics before implementing guest signaling.
+     */
+    const VkSemaphoreTypeCreateInfo type_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+        .initialValue = initial_value,
+    };
+    const VkSemaphoreCreateInfo semaphore_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        .pNext = &type_info,
+    };
+
+    VkResult result = vkCreateSemaphore(vkxs_device_get_handle(device), &semaphore_info, NULL, &fence->semaphore);
+
+    if (result != VK_SUCCESS) {
+        log_err("vkCreateSemaphore failed: %d", (int)result);
+        free(fence);
+        return result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY ? E_OUTOFMEMORY : E_FAIL;
+    }
+
+    com_object_init(&fence->base, &fence_vtable);
+    vkxs_device_ref(device);
+
+    fence->device = device;
     fence->flags = flags;
-    COM_METHOD(&fence->base, 8, fence_get_completed_value);
-    COM_METHOD(&fence->base, 10, fence_signal);
-    COM_METHOD(&fence->base, 12, fence_get_completed_value_address_x);
-    /* Slot 9 (SetEventOnCompletion) remains an intentional sentinel. */
+
     *out = fence;
-    com_log_created(&fence->base);
+
+    log_dbg("Created fence: object=%p initial_value=%llu flags=%#x", (void *)fence,
+            (unsigned long long)initial_value, (unsigned int)flags);
+
     return S_OK;
 }
