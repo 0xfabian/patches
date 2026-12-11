@@ -46,6 +46,15 @@ unsigned int vkxs_device_unref(struct vkxs_device *device);
 VkDevice vkxs_device_get_handle(struct vkxs_device *device);
 
 /**
+ * @brief Get the native physical device for capability queries.
+ *
+ * @param device Parent device.
+ *
+ * @return Borrowed Vulkan physical device handle.
+ */
+VkPhysicalDevice vkxs_device_get_physical_handle(struct vkxs_device *device);
+
+/**
  * @brief Get the native queue family associated with a guest command list type.
  *
  * @param device Parent device.

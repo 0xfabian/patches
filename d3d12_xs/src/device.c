@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <win_types.h>
 #include <com.h>
@@ -17,6 +18,8 @@
 #include "fence.h"
 #include "frame.h"
 #include "heap.h"
+#include "memory.h"
+#include "resource.h"
 
 struct vkxs_queue_slot {
     uint32_t family_index;
@@ -38,6 +41,7 @@ struct vkxs_device {
     size_t queue_slot_count;
 
     struct vkxs_frame frame;
+    struct vkxs_memory_pool *memory;
 };
 
 struct vkxs_device_vtable {
@@ -53,11 +57,25 @@ struct vkxs_device_vtable {
 
     HRESULT (PE_MS_ABI *create_command_allocator)(struct vkxs_device *, enum d3d12_command_list_type, const IID *, void **);
 
-    void (PE_MS_ABI *reserved_10_14[5])(void);
+    void (PE_MS_ABI *reserved_10_13[4])(void);
+
+    HRESULT (PE_MS_ABI *create_descriptor_heap)(struct vkxs_device *, const struct d3d12_descriptor_heap_desc *, const IID *, void **);
 
     UINT (PE_MS_ABI *get_descriptor_handle_increment_size)(struct vkxs_device *, enum d3d12_descriptor_heap_type);
 
-    void (PE_MS_ABI *reserved_16_25[10])(void);
+    void (PE_MS_ABI *reserved_16)(void);
+
+    void (PE_MS_ABI *create_constant_buffer_view)(struct vkxs_device *, const struct d3d12_constant_buffer_view_desc *, UINT64);
+
+    void (PE_MS_ABI *create_shader_resource_view)(struct vkxs_device *, struct vkxs_resource *, const struct d3d12_shader_resource_view_desc *, UINT64);
+
+    void (PE_MS_ABI *create_unordered_access_view)(struct vkxs_device *, struct vkxs_resource *, struct vkxs_resource *, const struct d3d12_unordered_access_view_desc *, UINT64);
+
+    void (PE_MS_ABI *create_render_target_view)(struct vkxs_device *, struct vkxs_resource *, const struct d3d12_render_target_view_desc *, UINT64);
+
+    void (PE_MS_ABI *reserved_21_24[4])(void);
+
+    struct d3d12_resource_allocation_info (PE_MS_ABI *get_resource_allocation_info)(struct vkxs_device *, UINT, UINT, const struct d3d12_resource_desc *);
 
     struct d3d12_heap_properties (PE_MS_ABI *get_custom_heap_properties)(struct vkxs_device *, UINT, enum d3d12_heap_type);
 
@@ -69,7 +87,11 @@ struct vkxs_device_vtable {
 
     HRESULT (PE_MS_ABI *create_command_queue_x)(struct vkxs_device *, const struct d3d12_command_queue_desc_x *, const IID *, void **);
 
-    void (PE_MS_ABI *reserved_49_72[24])(void);
+    void (PE_MS_ABI *reserved_49_69[21])(void);
+
+    void (PE_MS_ABI *create_shader_resource_view_from_raw_x)(struct vkxs_device *, const struct d3d12_resource_desc *, const struct d3d12_shader_resource_view_desc_x *, UINT64);
+
+    void (PE_MS_ABI *reserved_71_72[2])(void);
 
     HRESULT (PE_MS_ABI *create_command_list_x)(struct vkxs_device *, const struct d3d12_command_list_desc_x *, struct vkxs_command_allocator *, struct vkxs_pipeline *, const IID *, void **);
 
@@ -79,7 +101,13 @@ struct vkxs_device_vtable {
 
     HRESULT (PE_MS_ABI *schedule_frame_event_x)(struct vkxs_device *, enum d3d12_frame_event, UINT, const struct d3d12_schedule_frame_object_list *, enum d3d12_schedule_frame_event_flags);
 
-    void (PE_MS_ABI *reserved_80_133[54])(void);
+    void (PE_MS_ABI *reserved_80_126[47])(void);
+
+    HRESULT (PE_MS_ABI *create_committed_resource3)(struct vkxs_device *, const struct d3d12_heap_properties *, UINT, const struct d3d12_resource_desc1 *, enum d3d12_barrier_layout, const struct d3d12_clear_value *, void *, UINT, const enum dxgi_format *, const IID *, void **);
+
+    void (PE_MS_ABI *reserved_128_132[5])(void);
+
+    HRESULT (PE_MS_ABI *create_placed_resource_x)(struct vkxs_device *, UINT64, const struct d3d12_resource_desc *, enum d3d12_barrier_layout, const struct d3d12_clear_value *, const IID *, void **);
 };
 
 _Static_assert(offsetof(struct vkxs_device_vtable, schedule_frame_event_x) == 0x278, "Invalid ScheduleFrameEventX vtable offset");
@@ -104,6 +132,8 @@ static bool vkxs_device_supports_interface(const IID *iid)
 
 static void vkxs_device_destroy(struct vkxs_device *device)
 {
+    vkxs_memory_pool_destroy(device->memory);
+
     if (device->device != VK_NULL_HANDLE)
         vkDestroyDevice(device->device, NULL);
 
@@ -133,6 +163,11 @@ unsigned int vkxs_device_unref(struct vkxs_device *device)
 VkDevice vkxs_device_get_handle(struct vkxs_device *device)
 {
     return device->device;
+}
+
+VkPhysicalDevice vkxs_device_get_physical_handle(struct vkxs_device *device)
+{
+    return device->physical_device;
 }
 
 static HRESULT PE_MS_ABI vkxs_device_query_interface(struct vkxs_device *device,
@@ -218,6 +253,23 @@ static UINT PE_MS_ABI vkxs_device_get_node_count(struct vkxs_device *device)
     return 1;
 }
 
+static struct d3d12_resource_allocation_info PE_MS_ABI vkxs_device_get_resource_allocation_info(struct vkxs_device *device,
+                                                                                               UINT visible_mask,
+                                                                                               UINT count,
+                                                                                               const struct d3d12_resource_desc *descs)
+{
+    log_dbg("ID3D12Device::GetResourceAllocationInfo: this=%p visible_mask=%#x count=%u descs=%p",
+            (void *)device, visible_mask, count, (const void *)descs);
+
+    /* The Microsoft x64 ABI supplies the hidden return buffer before this. */
+    struct d3d12_resource_allocation_info info;
+
+    if (vkxs_resource_get_allocation_info(visible_mask, count, descs, &info) != 0)
+        abort();
+
+    return info;
+}
+
 static struct d3d12_heap_properties PE_MS_ABI vkxs_device_get_custom_heap_properties(struct vkxs_device *device,
                                                                                    UINT node_mask,
                                                                                    enum d3d12_heap_type heap_type)
@@ -250,6 +302,17 @@ static HRESULT PE_MS_ABI vkxs_device_create_command_allocator(struct vkxs_device
     return vkxs_command_allocator_create(device, type, iid, out);
 }
 
+static HRESULT PE_MS_ABI vkxs_device_create_descriptor_heap(struct vkxs_device *device,
+                                                            const struct d3d12_descriptor_heap_desc *desc,
+                                                            const IID *iid,
+                                                            void **out)
+{
+    log_dbg("ID3D12Device::CreateDescriptorHeap: this=%p desc=%p iid=%p out=%p",
+            (void *)device, (const void *)desc, (const void *)iid, (void *)out);
+
+    return vkxs_descriptor_heap_create(device, desc, iid, out);
+}
+
 static UINT PE_MS_ABI vkxs_device_get_descriptor_handle_increment_size(struct vkxs_device *device,
                                                                      enum d3d12_descriptor_heap_type type)
 {
@@ -259,6 +322,61 @@ static UINT PE_MS_ABI vkxs_device_get_descriptor_handle_increment_size(struct vk
             (void *)device, (unsigned int)type, size);
 
     return size;
+}
+
+static void PE_MS_ABI vkxs_device_create_constant_buffer_view(struct vkxs_device *device,
+                                                               const struct d3d12_constant_buffer_view_desc *desc, UINT64 destination)
+{
+    log_dbg("ID3D12Device::CreateConstantBufferView: this=%p desc=%p destination=%#llx",
+            (void *)device, (const void *)desc, (unsigned long long)destination);
+
+    /* The void guest API cannot return a failure for an unsupported view. */
+    if (vkxs_descriptor_create_cbv(desc, destination) != 0)
+        abort();
+}
+
+static void PE_MS_ABI vkxs_device_create_shader_resource_view(struct vkxs_device *device, struct vkxs_resource *resource,
+                                                               const struct d3d12_shader_resource_view_desc *desc, UINT64 destination)
+{
+    log_dbg("ID3D12Device::CreateShaderResourceView: this=%p resource=%p desc=%p destination=%#llx",
+            (void *)device, (void *)resource, (const void *)desc, (unsigned long long)destination);
+
+    /* The guest API returns void; stop on unsupported views instead of silently publishing stale descriptors. */
+    if (vkxs_descriptor_create_srv(resource, desc, destination) != 0)
+        abort();
+}
+
+static void PE_MS_ABI vkxs_device_create_shader_resource_view_from_raw_x(struct vkxs_device *device,
+                                                                          const struct d3d12_resource_desc *resource_desc,
+                                                                          const struct d3d12_shader_resource_view_desc_x *view_desc, UINT64 destination)
+{
+    log_dbg("ID3D12Device::CreateShaderResourceViewFromRawX: this=%p resource_desc=%p view_desc=%p destination=%#llx",
+            (void *)device, (const void *)resource_desc, (const void *)view_desc, (unsigned long long)destination);
+
+    if (vkxs_descriptor_create_srv_from_raw_x(resource_desc, view_desc, destination) != 0)
+        abort();
+}
+
+static void PE_MS_ABI vkxs_device_create_unordered_access_view(struct vkxs_device *device, struct vkxs_resource *resource,
+                                                                struct vkxs_resource *counter_resource,
+                                                                const struct d3d12_unordered_access_view_desc *desc, UINT64 destination)
+{
+    log_dbg("ID3D12Device::CreateUnorderedAccessView: this=%p resource=%p counter=%p desc=%p destination=%#llx",
+            (void *)device, (void *)resource, (void *)counter_resource, (const void *)desc, (unsigned long long)destination);
+
+    /* A void guest API cannot report unsupported storage views as an HRESULT. */
+    if (vkxs_descriptor_create_uav(resource, counter_resource, desc, destination) != 0)
+        abort();
+}
+
+static void PE_MS_ABI vkxs_device_create_render_target_view(struct vkxs_device *device, struct vkxs_resource *resource,
+                                                             const struct d3d12_render_target_view_desc *desc, UINT64 destination)
+{
+    log_dbg("ID3D12Device::CreateRenderTargetView: this=%p resource=%p desc=%p destination=%#llx",
+            (void *)device, (void *)resource, (const void *)desc, (unsigned long long)destination);
+
+    if (vkxs_descriptor_create_rtv(resource, desc, destination) != 0)
+        abort();
 }
 
 static HRESULT PE_MS_ABI vkxs_device_create_fence(struct vkxs_device *device,
@@ -321,6 +439,40 @@ static HRESULT PE_MS_ABI vkxs_device_schedule_frame_event_x(struct vkxs_device *
     return vkxs_frame_schedule_event(&device->frame, event, offset_us, objects, flags);
 }
 
+static HRESULT PE_MS_ABI vkxs_device_create_committed_resource3(struct vkxs_device *device,
+                                                               const struct d3d12_heap_properties *heap,
+                                                               UINT heap_flags,
+                                                               const struct d3d12_resource_desc1 *desc,
+                                                               enum d3d12_barrier_layout initial_layout,
+                                                               const struct d3d12_clear_value *clear_value,
+                                                               void *protected_session,
+                                                               UINT castable_format_count,
+                                                               const enum dxgi_format *castable_formats,
+                                                               const IID *iid, void **out)
+{
+    log_dbg("ID3D12Device::CreateCommittedResource3: this=%p heap=%p flags=%#x desc=%p layout=%#x clear=%p session=%p formats=%u iid=%p out=%p",
+            (void *)device, (const void *)heap, heap_flags, (const void *)desc, (unsigned int)initial_layout,
+            (const void *)clear_value, protected_session, castable_format_count, (const void *)iid, (void *)out);
+
+    return vkxs_resource_create_committed3(device, heap, heap_flags, desc, initial_layout, clear_value,
+                                           protected_session, castable_format_count, castable_formats, iid, out);
+}
+
+static HRESULT PE_MS_ABI vkxs_device_create_placed_resource_x(struct vkxs_device *device,
+                                                               UINT64 address,
+                                                               const struct d3d12_resource_desc *desc,
+                                                               enum d3d12_barrier_layout initial_layout,
+                                                               const struct d3d12_clear_value *clear_value,
+                                                               const IID *iid,
+                                                               void **out)
+{
+    log_dbg("ID3D12Device::CreatePlacedResourceX: this=%p address=%#llx desc=%p layout=%#x clear=%p iid=%p out=%p",
+            (void *)device, (unsigned long long)address, (void *)desc, (unsigned int)initial_layout,
+            (void *)clear_value, (void *)iid, (void *)out);
+
+    return vkxs_resource_create_placed_x(device, device->memory, address, desc, initial_layout, clear_value, iid, out);
+}
+
 static const struct vkxs_device_vtable device_vtable = {
     .query_interface = vkxs_device_query_interface,
     .add_ref = vkxs_device_add_ref,
@@ -332,18 +484,36 @@ static const struct vkxs_device_vtable device_vtable = {
     .get_node_count = vkxs_device_get_node_count,
     .create_command_queue = vkxs_device_create_command_queue,
     .create_command_allocator = vkxs_device_create_command_allocator,
+    .create_descriptor_heap = vkxs_device_create_descriptor_heap,
     .get_descriptor_handle_increment_size = vkxs_device_get_descriptor_handle_increment_size,
+    .create_constant_buffer_view = vkxs_device_create_constant_buffer_view,
+    .create_shader_resource_view = vkxs_device_create_shader_resource_view,
+    .create_unordered_access_view = vkxs_device_create_unordered_access_view,
+    .create_render_target_view = vkxs_device_create_render_target_view,
+    .get_resource_allocation_info = vkxs_device_get_resource_allocation_info,
     .get_custom_heap_properties = vkxs_device_get_custom_heap_properties,
     .create_fence = vkxs_device_create_fence,
     .create_command_queue_x = vkxs_device_create_command_queue_x,
+    .create_shader_resource_view_from_raw_x = vkxs_device_create_shader_resource_view_from_raw_x,
     .create_command_list_x = vkxs_device_create_command_list_x,
     .set_frame_interval_x = vkxs_device_set_frame_interval_x,
     .schedule_frame_event_x = vkxs_device_schedule_frame_event_x,
+    .create_committed_resource3 = vkxs_device_create_committed_resource3,
+    .create_placed_resource_x = vkxs_device_create_placed_resource_x,
 };
 
+_Static_assert(offsetof(struct vkxs_device_vtable, create_shader_resource_view_from_raw_x) == 0x230, "Invalid CreateShaderResourceViewFromRawX vtable offset");
+_Static_assert(offsetof(struct vkxs_device_vtable, create_committed_resource3) == 0x3f8, "Invalid CreateCommittedResource3 vtable offset");
+_Static_assert(offsetof(struct vkxs_device_vtable, create_placed_resource_x) == 0x428, "Invalid CreatePlacedResourceX vtable offset");
 _Static_assert(offsetof(struct vkxs_device_vtable, create_command_queue) == 0x40, "Invalid CreateCommandQueue vtable offset");
 _Static_assert(offsetof(struct vkxs_device_vtable, create_command_allocator) == 0x48, "Invalid CreateCommandAllocator vtable offset");
+_Static_assert(offsetof(struct vkxs_device_vtable, create_descriptor_heap) == 0x70, "Invalid CreateDescriptorHeap vtable offset");
 _Static_assert(offsetof(struct vkxs_device_vtable, get_descriptor_handle_increment_size) == 0x78, "Invalid GetDescriptorHandleIncrementSize vtable offset");
+_Static_assert(offsetof(struct vkxs_device_vtable, create_constant_buffer_view) == 0x88, "Invalid CreateConstantBufferView vtable offset");
+_Static_assert(offsetof(struct vkxs_device_vtable, create_shader_resource_view) == 0x90, "Invalid CreateShaderResourceView vtable offset");
+_Static_assert(offsetof(struct vkxs_device_vtable, create_unordered_access_view) == 0x98, "Invalid CreateUnorderedAccessView vtable offset");
+_Static_assert(offsetof(struct vkxs_device_vtable, create_render_target_view) == 0xa0, "Invalid CreateRenderTargetView vtable offset");
+_Static_assert(offsetof(struct vkxs_device_vtable, get_resource_allocation_info) == 0xc8, "Invalid GetResourceAllocationInfo vtable offset");
 _Static_assert(offsetof(struct vkxs_device_vtable, get_custom_heap_properties) == 0xd0, "Invalid GetCustomHeapProperties vtable offset");
 _Static_assert(sizeof(struct vkxs_device_vtable) == 134 * sizeof(void *), "Invalid device vtable size");
 
@@ -435,10 +605,45 @@ static int vkxs_device_select_physical_device(struct vkxs_device *device)
     return 0;
 }
 
+static bool vkxs_device_has_dma_buf_import(struct vkxs_device *device)
+{
+    uint32_t count = 0;
+
+    if (vkEnumerateDeviceExtensionProperties(device->physical_device, NULL, &count, NULL) != VK_SUCCESS || count == 0)
+        return false;
+
+    VkExtensionProperties *extensions = calloc(count, sizeof(*extensions));
+
+    if (extensions == NULL)
+        return false;
+
+    VkResult result = vkEnumerateDeviceExtensionProperties(device->physical_device, NULL, &count, extensions);
+    bool dma_buf = false;
+    bool memory_fd = false;
+
+    if (result == VK_SUCCESS) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (strcmp(extensions[i].extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0)
+                dma_buf = true;
+
+            if (strcmp(extensions[i].extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0)
+                memory_fd = true;
+        }
+    }
+
+    free(extensions);
+
+    return dma_buf && memory_fd;
+}
+
 static int vkxs_device_create_native_device(struct vkxs_device *device)
 {
+    VkPhysicalDeviceBufferDeviceAddressFeatures address_features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+    };
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline_features = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+        .pNext = &address_features,
     };
     VkPhysicalDeviceFeatures2 features = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
@@ -451,6 +656,15 @@ static int vkxs_device_create_native_device(struct vkxs_device *device)
         log_err("Vulkan timeline semaphores are not supported");
         return -1;
     }
+
+    if (!address_features.bufferDeviceAddress || !vkxs_device_has_dma_buf_import(device)) {
+        log_err("Vulkan DMA-BUF import and buffer device addresses are required");
+        return -1;
+    }
+
+    /* Enable only the address feature we actually use, not capture/replay. */
+    address_features.bufferDeviceAddressCaptureReplay = VK_FALSE;
+    address_features.bufferDeviceAddressMultiDevice = VK_FALSE;
 
     uint32_t family_count = 0;
 
@@ -549,11 +763,18 @@ static int vkxs_device_create_native_device(struct vkxs_device *device)
         }
     }
 
+    const char *extensions[] = {
+        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+    };
+
     const VkDeviceCreateInfo device_info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &timeline_features,
         .queueCreateInfoCount = queue_info_count,
         .pQueueCreateInfos = queue_infos,
+        .enabledExtensionCount = sizeof(extensions) / sizeof(extensions[0]),
+        .ppEnabledExtensionNames = extensions,
     };
 
     VkResult result = vkCreateDevice(device->physical_device, &device_info, NULL, &device->device);
@@ -680,6 +901,11 @@ static int vkxs_device_initialize(struct vkxs_device *device)
 
     if (vkxs_device_create_native_device(device) != 0)
         return -1;
+
+    if (vkxs_memory_pool_create(device->physical_device, device->device, &device->memory) != 0) {
+        log_err("Failed to initialize DMA-BUF import registry");
+        return -1;
+    }
 
     VkPhysicalDeviceProperties properties;
 

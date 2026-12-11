@@ -9,10 +9,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
+#include <linux/udmabuf.h>
 #include <unistd.h>
 
 #include <iat_patch.h>
 #include "virtual_memory.h"
+#include "xmem_dma_buf.h"
 #include <log.h>
 #include "patch_diagnostics.h"
 
@@ -26,12 +29,12 @@
 #define XMEM_MEM_RESERVE_PLACEHOLDER 0x40000u
 
 /*
- * CPU-only implementation of Xbox physical memory. A synthetic PFN is
+ * Host-backed implementation of Xbox physical memory. A synthetic PFN is
  * expressed in 4 KiB units, while each allocation entry represents 64 KiB.
  * PFNs identify offsets in a shared, sparse memfd, not host physical RAM.
  *
- * The observed 0x280 allocation mode is supported. Other modes, GPU memory,
- * cache attributes and GPU-specific allocation flags are not implemented.
+ * GPU-visible buffers can import selected physical backing through DMA-BUF.
+ * Cache attributes and GPU-specific allocation policies are not implemented.
  * Untouched placeholders can be split, replaced in place and released.
  * Reserve-only replacements remain inaccessible until mapped or committed.
  * Freed PFNs are invalidated and their sparse backing is punched out after
@@ -49,7 +52,17 @@ struct xmem_region {
     struct xmem_region *next;
 };
 
+/* An exported DMA-BUF has a fixed physical page list. Until its importer
+ * releases it, remapping these virtual addresses would break guest aliasing. */
+struct xmem_dma_buf {
+    uintptr_t address;
+    size_t size;
+    struct xmem_dma_buf *next;
+};
+
 static pthread_mutex_t xmem_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct xmem_dma_buf *dma_bufs;
+static size_t dma_buf_bytes;
 static struct xmem_region *xmem_regions;
 static int physical_fd = -1;
 static unsigned char *physical_live;
@@ -123,6 +136,22 @@ static struct xmem_region *find_region(uintptr_t address, size_t size)
             return r;
     }
     return NULL;
+}
+
+/* Caller holds xmem_lock. Reject rather than silently invalidate GPU backing. */
+static bool dma_buf_range_busy_locked(uintptr_t address, size_t size)
+{
+    for (struct xmem_dma_buf *buffer = dma_bufs; buffer != NULL; buffer = buffer->next) {
+        bool overlap = address < buffer->address ? buffer->address - address < size : address - buffer->address < buffer->size;
+
+        if (overlap) {
+            log_err("XMem range overlaps active DMA-BUF: address=%p size=%#zx export=%p export_size=%#zx",
+                    (void *)address, size, (void *)buffer->address, buffer->size);
+            return true;
+        }
+    }
+
+    return false;
 }
 
 static void *reserve_aligned(void *address, size_t size, int protection)
@@ -324,9 +353,19 @@ static __attribute__((sysv_abi, noipa)) int32_t host_allocate_physical(
         goto done;
 
     if (physical_fd == -1) {
-        physical_fd = memfd_create("xmem-physical", MFD_CLOEXEC);
+        physical_fd = memfd_create("xmem-physical", MFD_CLOEXEC | MFD_ALLOW_SEALING);
         if (physical_fd == -1)
             goto done;
+
+        /* udmabuf requires a non-shrinkable memfd. Growth and hole punching
+         * of unused, unexported physical pages must remain possible. */
+        if (fcntl(physical_fd, F_ADD_SEALS, F_SEAL_SHRINK) == -1) {
+            int error = errno;
+            close(physical_fd);
+            physical_fd = -1;
+            errno = error;
+            goto done;
+        }
     }
 
     size_t end = physical_count + count;
@@ -382,7 +421,190 @@ static int valid_pfn(uintptr_t pfn)
            physical_live[pfn / XMEM_PFN_STRIDE - 1];
 }
 
-/* Caller holds xmem_lock. Keep backing alive while any mapped alias exists. */
+/* Caller holds xmem_lock. Build the scatter/gather list in guest virtual
+ * order, not PFN allocation order. Adjacent backing offsets can be coalesced
+ * even when the guest range crosses two reservation boundaries. */
+static int build_dma_buf_list_locked(uintptr_t address, size_t size, struct udmabuf_create_list **out)
+{
+    *out = NULL;
+
+    size_t capacity = 8;
+    struct udmabuf_create_list *list = calloc(1, sizeof(*list) + capacity * sizeof(list->list[0]));
+
+    if (list == NULL)
+        return -1;
+
+    list->flags = UDMABUF_FLAGS_CLOEXEC;
+    size_t remaining = size;
+    uintptr_t cursor = address;
+
+    while (remaining != 0) {
+        struct xmem_region *region = find_region(cursor, 1);
+
+        if (region == NULL || region->mapped_pfns == NULL) {
+            errno = EFAULT;
+            goto fail;
+        }
+
+        size_t region_offset = cursor - region->base;
+        size_t page_offset = region_offset % XMEM_PAGE_SIZE;
+        uintptr_t pfn = region->mapped_pfns[region_offset / XMEM_PAGE_SIZE];
+
+        if (!valid_pfn(pfn)) {
+            errno = EFAULT;
+            goto fail;
+        }
+
+        size_t chunk = XMEM_PAGE_SIZE - page_offset;
+
+        if (chunk > remaining)
+            chunk = remaining;
+
+        uint64_t offset = (uint64_t)(pfn / XMEM_PFN_STRIDE - 1) * XMEM_PAGE_SIZE + page_offset;
+        struct udmabuf_create_item *previous = list->count != 0 ? &list->list[list->count - 1] : NULL;
+
+        if (previous != NULL && previous->offset + previous->size == offset) {
+            previous->size += chunk;
+        } else {
+            if (list->count == capacity) {
+                if (capacity > UINT32_MAX / 2 || capacity > (SIZE_MAX - sizeof(*list)) / sizeof(list->list[0]) / 2) {
+                    errno = EOVERFLOW;
+                    goto fail;
+                }
+
+                capacity *= 2;
+                struct udmabuf_create_list *expanded = realloc(list, sizeof(*list) + capacity * sizeof(list->list[0]));
+
+                if (expanded == NULL)
+                    goto fail;
+
+                list = expanded;
+            }
+
+            list->list[list->count++] = (struct udmabuf_create_item) {
+                .memfd = (uint32_t)physical_fd,
+                .offset = offset,
+                .size = chunk,
+            };
+        }
+
+        cursor += chunk;
+        remaining -= chunk;
+    }
+
+    *out = list;
+    return 0;
+
+fail:
+    free(list);
+    return -1;
+}
+
+__attribute__((visibility("default")))
+int xmem_dma_buf_export(uintptr_t address, size_t size, int *fd, struct xmem_dma_buf **out)
+{
+    if (fd == NULL || out == NULL)
+        return -1;
+
+    *fd = -1;
+    *out = NULL;
+
+    long page_size = sysconf(_SC_PAGESIZE);
+
+    if (page_size <= 0 || address == 0 || size == 0 || size > UINTPTR_MAX - address ||
+        address % (size_t)page_size != 0 || size % (size_t)page_size != 0) {
+        log_err("XMem DMA-BUF: invalid range address=%p size=%#zx", (void *)address, size);
+        return -1;
+    }
+
+    int result = -1;
+    int control = -1;
+    int exported = -1;
+    struct udmabuf_create_list *list = NULL;
+    struct xmem_dma_buf *buffer = NULL;
+    pthread_mutex_lock(&xmem_lock);
+
+    if (physical_fd == -1 || size > SIZE_MAX - dma_buf_bytes) {
+        errno = physical_fd == -1 ? ENODEV : EOVERFLOW;
+        goto done;
+    }
+
+    if (build_dma_buf_list_locked(address, size, &list) != 0)
+        goto done;
+
+    buffer = malloc(sizeof(*buffer));
+
+    if (buffer == NULL)
+        goto done;
+
+    control = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+
+    if (control == -1)
+        goto done;
+
+    /* Export only the requested resource range. Pinning all sparse xmem
+     * backing would unnecessarily commit CPU-only pages and unused pools. */
+    exported = ioctl(control, UDMABUF_CREATE_LIST, list);
+
+    if (exported == -1)
+        goto done;
+
+    buffer->address = address;
+    buffer->size = size;
+    buffer->next = dma_bufs;
+    dma_bufs = buffer;
+    dma_buf_bytes += size;
+    *fd = exported;
+    *out = buffer;
+    result = 0;
+
+    log_info("XMem DMA-BUF: exported address=%p size=%#zx runs=%u active_exported_bytes=%zu MiB",
+             (void *)address, size, list->count, dma_buf_bytes / (1024u * 1024u));
+
+done:
+    {
+        int error = errno;
+        if (control != -1)
+            close(control);
+        if (result != 0) {
+            free(buffer);
+            log_err("XMem DMA-BUF export failed: address=%p size=%#zx runs=%u errno=%d (%s)",
+                    (void *)address, size, list != NULL ? list->count : 0, error, strerror(error));
+        }
+        free(list);
+        pthread_mutex_unlock(&xmem_lock);
+        return result;
+    }
+}
+
+__attribute__((visibility("default")))
+void xmem_dma_buf_release(struct xmem_dma_buf *buffer)
+{
+    if (buffer == NULL)
+        return;
+
+    pthread_mutex_lock(&xmem_lock);
+    struct xmem_dma_buf **link = &dma_bufs;
+
+    while (*link != NULL && *link != buffer)
+        link = &(*link)->next;
+
+    if (*link == NULL) {
+        log_err("XMem DMA-BUF: unknown mapping lease %p", (void *)buffer);
+        pthread_mutex_unlock(&xmem_lock);
+        return;
+    }
+
+    *link = buffer->next;
+    dma_buf_bytes -= buffer->size;
+    log_dbg("XMem DMA-BUF: released address=%p size=%#zx active_exported_bytes=%zu MiB",
+            (void *)buffer->address, buffer->size, dma_buf_bytes / (1024u * 1024u));
+    pthread_mutex_unlock(&xmem_lock);
+    free(buffer);
+}
+
+/* Caller holds xmem_lock. Keep backing alive while any mapped alias exists.
+ * An active DMA-BUF lease prevents removing its virtual aliases. */
 static void reclaim_physical_page_locked(size_t page_index)
 {
     if (physical_live[page_index] || physical_alias_count[page_index] != 0 ||
@@ -529,7 +751,7 @@ static __attribute__((sysv_abi, noipa)) void *host_map_physical(
     pthread_mutex_lock(&xmem_lock);
 
     struct xmem_region *r = find_region((uintptr_t)address, size);
-    if (!r)
+    if (!r || dma_buf_range_busy_locked((uintptr_t)address, size))
         goto done;
 
     if (!pages) {
@@ -631,6 +853,9 @@ host_map_physical_scatter(
                 i, addresses[i]);
             goto done;
         }
+
+        if (dma_buf_range_busy_locked(address, XMEM_PAGE_SIZE))
+            goto done;
 
         if (pages && pages[i] && !valid_pfn(pages[i])) {
             log_err(
@@ -827,7 +1052,7 @@ static __attribute__((sysv_abi, noipa)) int32_t host_virtual_free(
         int32_t result = 0;
         if (*link) {
             struct xmem_region *region = *link;
-            if (munmap(address, region->size) == 0) {
+            if (!dma_buf_range_busy_locked(region->base, region->size) && munmap(address, region->size) == 0) {
                 clear_region_mapping_locked(region,
                                             region->base,
                                             region->size / XMEM_PAGE_SIZE);

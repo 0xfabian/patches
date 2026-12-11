@@ -12,5 +12,6 @@ deps_core/sysinfo := core/errorhandling
 deps_core/timezone := core/errorhandling
 deps_crt/filesystem := core/file
 deps_crt/runtime := core/processenvironment
+deps_d3d12_xs := xmem
 deps_window := gameinput
 deps_xcrdapi := xmem

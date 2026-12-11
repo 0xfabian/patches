@@ -12,6 +12,11 @@ enum d3d12_heap_type {
     D3D12_HEAP_TYPE_CUSTOM = 4,
 };
 
+enum d3d12_heap_flags {
+    D3D12_HEAP_FLAG_NONE = 0,
+    D3D12_HEAP_FLAG_ALLOW_DISPLAY = 0x8,
+};
+
 enum d3d12_cpu_page_property {
     D3D12_CPU_PAGE_PROPERTY_UNKNOWN = 0,
     D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE = 1,
